@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { SESSION_ENV_VARS, type SessionEnvVar } from "./state.ts";
 
 export type FlagValuesArity = 0 | 1 | "optional";
@@ -185,6 +187,14 @@ function isRelativePathValue(value: string): boolean {
 	return value.length > 0 && !value.startsWith("/") && !value.startsWith("~");
 }
 
+function canonicalizePath(p: string): string {
+	try {
+		return fs.realpathSync(p);
+	} catch {
+		return path.resolve(p);
+	}
+}
+
 interface ParsedFlag {
 	name: string;
 	tokens: string[];
@@ -290,7 +300,7 @@ export function filterLaunchArgsForResume(params: {
 
 	const minimalMode = activeRule !== null && activeRule !== undefined && !activeRule.hasFlagsTable;
 	const keptTokens: string[] = [];
-	const cwdChanged = sessionCwd !== launchCwd;
+	const cwdChanged = canonicalizePath(sessionCwd) !== canonicalizePath(launchCwd);
 
 	for (const item of parsed) {
 		if (!item.spec) {

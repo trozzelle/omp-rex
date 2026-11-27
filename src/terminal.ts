@@ -3,7 +3,7 @@ import fs from "node:fs";
 export type TerminalWriteSink = (sequence: string) => boolean;
 
 export function hasInteractiveTty(): boolean {
-	return Boolean(process.stderr.isTTY || process.stdout.isTTY);
+	return Boolean(process.stdout.isTTY || process.stderr.isTTY);
 }
 
 export function writeOscAtomic(sequence: string, sink?: TerminalWriteSink): boolean {
@@ -15,10 +15,13 @@ export function writeOscAtomic(sequence: string, sink?: TerminalWriteSink): bool
 		}
 	}
 
-	const fd = process.stderr.isTTY
-		? process.stderr.fd
-		: process.stdout.isTTY
-			? process.stdout.fd
+	// OMP redirects OS fd 2 (stderr) in interactive TUI mode to keep native logs
+	// off-screen while keeping process.stderr.isTTY true. Always prefer stdout
+	// (fd 1), matching OMP's own OSC 7501 emitter.
+	const fd = process.stdout.isTTY
+		? process.stdout.fd
+		: process.stderr.isTTY
+			? process.stderr.fd
 			: -1;
 	if (fd < 0) return false;
 
