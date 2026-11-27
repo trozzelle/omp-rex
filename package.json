@@ -1,0 +1,39 @@
+{
+  "name": "omp-rex",
+  "version": "0.1.0",
+  "description": "Rex terminal multiplexer integration for OMP: Program Resume (OSC 7577), synced trust rule generation, Rex context awareness, and /rex diagnostics.",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "keywords": [
+    "omp",
+    "oh-my-pi",
+    "pi-extension",
+    "rex",
+    "osc7577",
+    "terminal"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/trozzelle/omp-rex.git"
+  },
+  "homepage": "https://github.com/trozzelle/omp-rex#readme",
+  "bugs": {
+    "url": "https://github.com/trozzelle/omp-rex/issues"
+  },
+  "omp": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "smoke:omp": "bash scripts/omp/smoke-load.sh"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}

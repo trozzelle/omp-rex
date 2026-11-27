@@ -1,0 +1,118 @@
+import path from "node:path";
+
+export const STATE_SYMBOL = Symbol.for("omp-rex");
+
+export const SESSION_ENV_VARS = [
+	"OMP_PROFILE",
+	"PI_PROFILE",
+	"PI_CODING_AGENT_DIR",
+	"PI_CONFIG_DIR",
+	"PI_CONFIG_FILES",
+] as const;
+
+export type SessionEnvVar = (typeof SESSION_ENV_VARS)[number];
+
+const TOKEN_RE = /^[A-Za-z0-9_-]{22,64}$/;
+
+export interface ResumeReportRecord {
+	argv: string[];
+	cwd: string;
+	timestamp: number;
+	sessionId: string;
+	sequenceBytes: number;
+}
+
+export interface OmpRexState {
+	token: string | null;
+	tokenCaptured: boolean;
+	tokenInvalid: boolean;
+	launchCwd: string;
+	launchExecBasename: string;
+	launchArgv: string[];
+	launchEnvFlags: Record<SessionEnvVar, boolean>;
+	nestedTerminal: string | null;
+	lastTime: number;
+	hasReported: boolean;
+	lastReport: ResumeReportRecord | null;
+	lastSkipReason: string | null;
+	pendingSessionId: string | null;
+	warnedUntrusted: boolean;
+	inlinePromptWarning: boolean;
+}
+
+function detectNestedTerminal(env: NodeJS.ProcessEnv): string | null {
+	if (env.TMUX) return "tmux";
+	if (env.STY) return "screen";
+	if (env.SCRIPT) return "script";
+	return null;
+}
+
+export function captureAndScrubState(
+	env: NodeJS.ProcessEnv = process.env,
+	cwd: string = process.cwd(),
+	execPath: string = process.execPath,
+	argv: string[] = process.argv,
+): OmpRexState {
+	const rawToken = env.OSC7577_TOKEN;
+	if (rawToken !== undefined) {
+		delete env.OSC7577_TOKEN;
+	}
+
+	let token: string | null = null;
+	let tokenCaptured = false;
+	let tokenInvalid = false;
+
+	if (typeof rawToken === "string" && rawToken.length > 0) {
+		if (TOKEN_RE.test(rawToken)) {
+			token = rawToken;
+			tokenCaptured = true;
+		} else {
+			tokenInvalid = true;
+		}
+	}
+
+	const launchEnvFlags = {} as Record<SessionEnvVar, boolean>;
+	for (const key of SESSION_ENV_VARS) {
+		launchEnvFlags[key] = typeof env[key] === "string" && env[key]!.length > 0;
+	}
+
+	return {
+		token,
+		tokenCaptured,
+		tokenInvalid,
+		launchCwd: cwd,
+		launchExecBasename: path.basename(execPath),
+		launchArgv: [...argv],
+		launchEnvFlags,
+		nestedTerminal: detectNestedTerminal(env),
+		lastTime: 0,
+		hasReported: false,
+		lastReport: null,
+		lastSkipReason: null,
+		pendingSessionId: null,
+		warnedUntrusted: false,
+		inlinePromptWarning: false,
+	};
+}
+
+export function getOrInitState(): OmpRexState {
+	const host = globalThis as Record<symbol, OmpRexState | undefined>;
+	const existing = host[STATE_SYMBOL];
+	if (existing) return existing;
+
+	const created = captureAndScrubState();
+	Object.defineProperty(globalThis, STATE_SYMBOL, {
+		value: created,
+		writable: false,
+		enumerable: false,
+		configurable: false,
+	});
+	return created;
+}
+
+export function nextMonotonicTime(state: OmpRexState, nowMs: number = Date.now()): number {
+	const sec = Math.floor(nowMs / 1000);
+	const clamped = sec >= state.lastTime ? sec : state.lastTime;
+	state.lastTime = clamped;
+	return clamped;
+}
