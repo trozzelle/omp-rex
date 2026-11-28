@@ -1,6 +1,6 @@
 {
   "name": "omp-rex",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Rex terminal multiplexer integration for OMP: Program Resume (OSC 7577), synced trust rule generation, Rex context awareness, and /rex diagnostics.",
   "type": "module",
   "private": true,
