@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OMP_VERSION: "19.1.0"
+  BUN_VERSION: "1.4.5"
+  NODE_VERSION: "22"
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install dev dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bunx tsc --noEmit
+
+      - name: Install omp ${{ env.OMP_VERSION }}
+        run: |
+          bun install -g "@oh-my-pi/pi-coding-agent@${OMP_VERSION}"
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+
+      - name: Test (unit + real OMP PTY)
+        run: bun test
+
+      - name: Load smoke and CLI flag drift check
+        run: bash scripts/omp/smoke-load.sh
+
+      - name: Validate marketplace catalog generator
+        run: |
+          node scripts/omp/marketplace-catalog.mjs \
+            --version "v$(node -p 'require("./package.json").version')" \
+            --ref "v$(node -p 'require("./package.json").version')" \
+            --sha "${{ github.sha }}" \
+            --out "$RUNNER_TEMP/marketplace.json"
+          jq -e --arg repo "trozzelle/omp-rex" '
+            (.plugins | type == "array" and length == 1) and
+            all(.plugins[];
+              (.name == "omp-rex") and
+              (.version | type == "string" and length > 0) and
+              .source.source == "github" and
+              .source.repo == $repo and
+              (.source.ref | type == "string" and length > 0) and
+              (.source.sha | type == "string" and test("^[0-9a-f]{40}$")))
+          ' "$RUNNER_TEMP/marketplace.json" >/dev/null

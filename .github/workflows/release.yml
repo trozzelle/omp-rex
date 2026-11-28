@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing semver tag to publish (e.g. v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  OMP_VERSION: "19.1.0"
+  BUN_VERSION: "1.4.5"
+  NODE_VERSION: "22"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Validate release tag matches package.json version
+        id: meta
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$TAG' is not a valid semver release tag (vX.Y.Z)"
+            exit 1
+          fi
+          pkg_version="$(node -p 'require("./package.json").version')"
+          expected="v${pkg_version}"
+          if [[ "$TAG" != "$expected" ]]; then
+            echo "::error::Tag '$TAG' does not match package.json version '$pkg_version' (expected '$expected')"
+            exit 1
+          fi
+          sha="$(git rev-parse "${TAG}^{commit}")"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install dev dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bunx tsc --noEmit
+
+      - name: Install omp ${{ env.OMP_VERSION }}
+        run: |
+          bun install -g "@oh-my-pi/pi-coding-agent@${OMP_VERSION}"
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+
+      - name: Test (unit + real OMP PTY)
+        run: bun test
+
+      - name: Load smoke and CLI flag drift check
+        run: bash scripts/omp/smoke-load.sh
+
+      - name: Generate and validate marketplace.json
+        env:
+          SHA: ${{ steps.meta.outputs.sha }}
+        run: |
+          node scripts/omp/marketplace-catalog.mjs \
+            --version "$TAG" \
+            --ref "$TAG" \
+            --sha "$SHA" \
+            --out "$RUNNER_TEMP/marketplace.json"
+          jq -e --arg repo "trozzelle/omp-rex" '
+            (.plugins | type == "array" and length == 1) and
+            all(.plugins[];
+              (.name == "omp-rex") and
+              (.version | type == "string" and length > 0) and
+              .source.source == "github" and
+              .source.repo == $repo and
+              (.source.ref | type == "string" and length > 0) and
+              (.source.sha | type == "string" and test("^[0-9a-f]{40}$")))
+          ' "$RUNNER_TEMP/marketplace.json" >/dev/null
+
+      - name: Move latest tag
+        env:
+          SHA: ${{ steps.meta.outputs.sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f -a latest -m "latest: $TAG" "$SHA"
+          git push --force origin refs/tags/latest
+
+      - name: Publish GitHub Release and upload marketplace.json
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RUNNER_TEMP/marketplace.json" --clobber
+          else
+            gh release create "$TAG" "$RUNNER_TEMP/marketplace.json" \
+              --verify-tag \
+              --latest \
+              --title "$TAG" \
+              --generate-notes
+          fi
