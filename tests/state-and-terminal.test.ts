@@ -1,65 +1,138 @@
 import { describe, expect, test } from "bun:test";
 import {
 	STATE_SYMBOL,
-	captureAndScrubState,
+	createProcessLedger,
 	getLibcCandidates,
-	getOrInitState,
-	nextMonotonicTime,
+	getProcessLedger,
 } from "../src/state.ts";
-import { writeBufferToFd, writeOscAtomic } from "../src/terminal.ts";
+import { nodeTerminalAdapter, writeBufferToFd, writeOscAtomic } from "../src/terminal.ts";
 
-describe("state capture and scrubbing", () => {
-	test("captures valid OSC7577_TOKEN and deletes it from env", () => {
+describe("Process Ledger capture, scrubbing, and sequence minting", () => {
+	test("captures valid OSC7577_TOKEN, scrubs env, and hides token inside closure", () => {
 		const env: NodeJS.ProcessEnv = {
 			OSC7577_TOKEN: "dummy-token-replace-me-1234",
 			OMP_PROFILE: "work",
 			TMUX: "/tmp/tmux-1000/default,123,0",
 		};
-		const state = captureAndScrubState(
+		const ledger = createProcessLedger({
 			env,
-			"/tmp/project",
-			"/usr/local/bin/omp",
-			["bun", "/$bunfs/root/omp", "--model", "opus"],
-		);
-		expect(state.token).toBe("dummy-token-replace-me-1234");
-		expect(state.tokenCaptured).toBe(true);
-		expect(state.tokenInvalid).toBe(false);
+			cwd: "/tmp/project",
+			execPath: "/usr/local/bin/omp",
+			argv: ["bun", "/$bunfs/root/omp", "--model", "opus"],
+		});
+
+		const snap = ledger.snapshot();
+		expect(ledger.tokenCaptured).toBe(true);
+		expect(snap.tokenCaptured).toBe(true);
+		expect(snap.tokenInvalid).toBe(false);
+		expect(snap.tokenStatus).toBe("js_only");
 		expect(env.OSC7577_TOKEN).toBeUndefined();
-		expect(state.launchCwd).toBe("/tmp/project");
-		expect(state.launchExecBasename).toBe("omp");
-		expect(state.launchEnvFlags.OMP_PROFILE).toBe(true);
-		expect(state.launchEnvFlags.PI_PROFILE).toBe(false);
-		expect(state.nestedTerminal).toBe("tmux");
+		expect(snap.launch.cwd).toBe("/tmp/project");
+		expect(snap.launch.execBasename).toBe("omp");
+		expect(snap.launch.envFlags.OMP_PROFILE).toBe(true);
+		expect(snap.launch.envFlags.PI_PROFILE).toBe(false);
+		expect(snap.launch.nestedTerminal).toBe("tmux");
+
+		// Token must never be exposed on ledger or snapshot via keys, ownKeys, or JSON.
+		expect(Object.keys(ledger)).not.toContain("token");
+		expect(Reflect.ownKeys(ledger)).not.toContain("token");
+		expect(JSON.stringify(ledger)).not.toContain("dummy-token-replace-me-1234");
+		expect(JSON.stringify(snap)).not.toContain("dummy-token-replace-me-1234");
+		expect(Object.isFrozen(ledger)).toBe(true);
+		expect(Object.isFrozen(snap.launch.argv)).toBe(true);
+		expect(Object.isFrozen(snap.launch.envFlags)).toBe(true);
 	});
 
-	test("marks malformed OSC7577_TOKEN as invalid and still deletes it", () => {
+	test("marks malformed OSC7577_TOKEN as invalid, still scrubs env, and refuses minting", () => {
 		const env: NodeJS.ProcessEnv = { OSC7577_TOKEN: "too-short" };
-		const state = captureAndScrubState(env, "/tmp", "/usr/local/bin/omp", ["bun", "omp"]);
-		expect(state.token).toBeNull();
-		expect(state.tokenCaptured).toBe(false);
-		expect(state.tokenInvalid).toBe(true);
+		const ledger = createProcessLedger({
+			env,
+			cwd: "/tmp",
+			execPath: "/usr/local/bin/omp",
+			argv: ["bun", "omp"],
+		});
+		const snap = ledger.snapshot();
+		expect(ledger.tokenCaptured).toBe(false);
+		expect(snap.tokenCaptured).toBe(false);
+		expect(snap.tokenInvalid).toBe(true);
+		expect(snap.tokenStatus).toBe("invalid");
 		expect(env.OSC7577_TOKEN).toBeUndefined();
+
+		const minted = ledger.mintSequence({
+			kind: "report",
+			pid: 42,
+			argv: ["omp", "--resume", "01a165a8-7467-71cb-b28d-0704b3a35a64"],
+			cwd: "/tmp",
+			nowMs: 1_795_543_200_000,
+		});
+		expect(minted).toEqual({ ok: false, reason: "invalid_osc7577_token" });
 	});
 
-	test("getOrInitState stores non-enumerable singleton on globalThis", () => {
-		const a = getOrInitState();
-		const b = getOrInitState();
+	test("getProcessLedger stores non-enumerable singleton on globalThis with tokenCaptured", () => {
+		const a = getProcessLedger();
+		const b = getProcessLedger();
 		expect(a).toBe(b);
 		const desc = Object.getOwnPropertyDescriptor(globalThis, STATE_SYMBOL);
 		expect(desc?.enumerable).toBe(false);
+		expect(desc?.writable).toBe(false);
+		expect(typeof a.tokenCaptured).toBe("boolean");
 	});
 
-	test("nextMonotonicTime never goes backwards", () => {
-		const state = captureAndScrubState({}, "/tmp", "/usr/local/bin/omp", ["bun", "omp"]);
-		const t1 = nextMonotonicTime(state, 1_795_543_200_500);
-		const t2 = nextMonotonicTime(state, 1_795_543_100_000);
-		const t3 = nextMonotonicTime(state, 1_795_543_205_900);
-		expect(t1).toBe(1_795_543_200);
-		expect(t2).toBe(1_795_543_200);
-		expect(t3).toBe(1_795_543_205);
+	test("mintSequence enforces monotonic timestamps and clear-only-when-reported invariant", () => {
+		const ledger = createProcessLedger({
+			env: { OSC7577_TOKEN: "dummy-token-replace-me-1234" },
+			cwd: "/tmp",
+			execPath: "/usr/local/bin/omp",
+			argv: ["bun", "omp"],
+		});
+
+		// Cannot mint clear before a report has been recorded.
+		expect(ledger.mintSequence({ kind: "clear", pid: 100, nowMs: 1_795_543_200_000 })).toEqual({
+			ok: false,
+			reason: "not_reported",
+		});
+
+		const m1 = ledger.mintSequence({
+			kind: "report",
+			pid: 100,
+			argv: ["omp", "--resume", "01a165a8-7467-71cb-b28d-0704b3a35a64"],
+			cwd: "/tmp",
+			nowMs: 1_795_543_200_500,
+		});
+		expect(m1.ok).toBe(true);
+		if (m1.ok) expect(m1.timestamp).toBe(1_795_543_200);
+
+		// Clock regression must clamp to lastTime.
+		const m2 = ledger.mintSequence({
+			kind: "report",
+			pid: 100,
+			argv: ["omp", "--resume", "01a165a8-7467-71cb-b28d-0704b3a35a64"],
+			cwd: "/tmp",
+			nowMs: 1_795_543_100_000,
+		});
+		expect(m2.ok).toBe(true);
+		if (m2.ok) expect(m2.timestamp).toBe(1_795_543_200);
+
+		// Forward clock advances lastTime, and clear succeeds once reported.
+		ledger.record({
+			kind: "reported",
+			report: {
+				argv: ["omp", "--resume", "01a165a8-7467-71cb-b28d-0704b3a35a64"],
+				cwd: "/tmp",
+				timestamp: 1_795_543_200,
+				sessionId: "01a165a8-7467-71cb-b28d-0704b3a35a64",
+				sequenceBytes: 120,
+			},
+		});
+		const cleared = ledger.mintSequence({ kind: "clear", pid: 100, nowMs: 1_795_543_205_900 });
+		expect(cleared.ok).toBe(true);
+		if (cleared.ok) {
+			expect(cleared.timestamp).toBe(1_795_543_205);
+			expect(cleared.sequence).toContain(":clear=1:");
+		}
 	});
 
-	test("includes musl libc candidates on Linux and tracks tokenCEnvironScrubbed", () => {
+	test("includes musl libc candidates on Linux", () => {
 		expect(getLibcCandidates("linux", "x64", "so")).toEqual([
 			"libc.so.6",
 			"libc.musl-x86_64.so.1",
@@ -73,23 +146,6 @@ describe("state capture and scrubbing", () => {
 			"libc.so",
 		]);
 		expect(getLibcCandidates("darwin", "arm64", "dylib")).toEqual(["libSystem.dylib"]);
-
-		const state = captureAndScrubState(
-			{ OSC7577_TOKEN: "dummy-token-replace-me-1234" },
-			"/tmp",
-			"/usr/local/bin/omp",
-			["bun", "omp"],
-		);
-		expect(state.tokenCaptured).toBe(true);
-		expect(state.tokenCEnvironScrubbed).toBe(false);
-		expect(Object.keys(state)).not.toContain("token");
-		expect(JSON.stringify(state)).not.toContain("dummy-token-replace-me-1234");
-		expect(Object.isFrozen(state.launchArgv)).toBe(true);
-		expect(Object.isFrozen(state.launchEnvFlags)).toBe(true);
-		const tokenDesc = Object.getOwnPropertyDescriptor(state, "token");
-		expect(tokenDesc?.enumerable).toBe(false);
-		expect(tokenDesc?.writable).toBe(false);
-		expect(tokenDesc?.configurable).toBe(false);
 	});
 });
 
@@ -103,6 +159,8 @@ describe("terminal writer", () => {
 				throw new Error("EPIPE");
 			}),
 		).toBe(false);
+		expect(typeof nodeTerminalAdapter.isInteractiveTty).toBe("function");
+		expect(typeof nodeTerminalAdapter.writeOsc).toBe("function");
 	});
 
 	test("retries partial writes across EAGAIN, EWOULDBLOCK, and EINTR without truncating OSC sequence", () => {
@@ -151,7 +209,7 @@ describe("terminal writer", () => {
 		expect(sleeps.length).toBe(2);
 	});
 
-	test("stops retrying after maxRetryMs on persistent EAGAIN and immediately on EPIPE", () => {
+	test("stops retrying after maxRetryMs on persistent EAGAIN, >32 EINTR, written <= 0, and immediately on EPIPE", () => {
 		const buf = Buffer.from("\x1b]7577;test\x1b\\", "utf8");
 		let now = 0;
 		const timedOut = writeBufferToFd(1, buf, {
@@ -168,6 +226,18 @@ describe("terminal writer", () => {
 		});
 		expect(timedOut).toBe(false);
 		expect(now).toBe(10);
+
+		expect(
+			writeBufferToFd(1, buf, {
+				writeSync: () => {
+					const err = new Error("intr") as NodeJS.ErrnoException;
+					err.code = "EINTR";
+					throw err;
+				},
+			}),
+		).toBe(false);
+
+		expect(writeBufferToFd(1, buf, { writeSync: () => 0 })).toBe(false);
 
 		let calls = 0;
 		const hardErr = writeBufferToFd(1, buf, {

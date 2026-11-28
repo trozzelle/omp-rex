@@ -4,16 +4,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { computeOsc7577Mac } from "../src/osc7577.ts";
-import { detectRuleDrift, generateRexRuleLua, parseRexConfigCheckJson } from "../src/rex-rule.ts";
+import {
+	MAC_APP_REX_BIN,
+	detectRuleDrift,
+	generateRexRuleLua,
+	parseRexConfigCheck,
+} from "../src/rex.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const HAS_OMP = spawnSync("which", ["omp"]).status === 0;
-const MAC_APP_REX = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
 const REX_BIN =
 	spawnSync("which", ["rex"]).status === 0
 		? "rex"
-		: fs.existsSync(MAC_APP_REX)
-			? MAC_APP_REX
+		: fs.existsSync(MAC_APP_REX_BIN)
+			? MAC_APP_REX_BIN
 			: null;
 const HAS_PYTHON3 = spawnSync("which", ["python3"]).status === 0;
 
@@ -289,7 +293,10 @@ describe.skipIf(!REX_BIN)("opt-in Rex CLI rule validation", () => {
 				expect(res.status).toBe(0);
 				const parsedJson = JSON.parse(res.stdout);
 				expect(parsedJson.diagnostics).toEqual([]);
-				const active = parseRexConfigCheckJson(res.stdout);
+				const parsed = parseRexConfigCheck(res.stdout);
+				expect(parsed.ok).toBe(true);
+				if (!parsed.ok) continue;
+				const active = parsed.rule;
 				expect(active).not.toBeNull();
 				expect(active!.hasFlagsTable).toBe(variant === "full");
 				if (variant === "full") {

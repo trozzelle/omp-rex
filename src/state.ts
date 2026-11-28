@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import path from "node:path";
+import { formatOsc7577Clear, formatOsc7577Report } from "./osc7577.ts";
 
 export const STATE_SYMBOL = Symbol.for("omp-rex");
 
@@ -12,37 +13,95 @@ export const SESSION_ENV_VARS = [
 ] as const;
 
 export type SessionEnvVar = (typeof SESSION_ENV_VARS)[number];
+export type NestedTerminal = "tmux" | "screen" | "script";
+export type TokenStatus = "scrubbed" | "js_only" | "invalid" | "absent";
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{22,64}$/;
 
-export interface ResumeReportRecord {
-	argv: string[];
-	cwd: string;
-	timestamp: number;
-	sessionId: string;
-	sequenceBytes: number;
+export interface LaunchSnapshot {
+	readonly cwd: string;
+	readonly execBasename: string;
+	readonly argv: readonly string[];
+	readonly envFlags: Readonly<Record<SessionEnvVar, boolean>>;
+	readonly nestedTerminal: NestedTerminal | null;
 }
 
-export interface OmpRexState {
-	readonly token: string | null;
+export interface ResumeReportRecord {
+	readonly argv: readonly string[];
+	readonly cwd: string;
+	readonly timestamp: number;
+	readonly sessionId: string;
+	readonly sequenceBytes: number;
+}
+
+export interface LedgerSnapshot {
 	readonly tokenCaptured: boolean;
 	readonly tokenCEnvironScrubbed: boolean;
 	readonly tokenInvalid: boolean;
-	readonly launchCwd: string;
-	readonly launchExecBasename: string;
-	readonly launchArgv: readonly string[];
-	readonly launchEnvFlags: Readonly<Record<SessionEnvVar, boolean>>;
-	readonly nestedTerminal: string | null;
-	lastTime: number;
-	hasReported: boolean;
-	lastReport: ResumeReportRecord | null;
-	lastSkipReason: string | null;
-	pendingSessionId: string | null;
-	warnedUntrusted: boolean;
-	inlinePromptWarning: boolean;
+	readonly tokenStatus: TokenStatus;
+	readonly launch: LaunchSnapshot;
+	readonly hasReported: boolean;
+	readonly lastReport: ResumeReportRecord | null;
+	readonly lastSkipReason: string | null;
+	readonly pendingSessionId: string | null;
+	readonly warnedUntrusted: boolean;
 }
 
-function detectNestedTerminal(env: NodeJS.ProcessEnv): string | null {
+export type MintSequenceRequest =
+	| {
+			readonly kind: "report";
+			readonly pid: number;
+			readonly argv: readonly string[];
+			readonly cwd: string;
+			readonly nowMs?: number;
+	  }
+	| {
+			readonly kind: "clear";
+			readonly pid: number;
+			readonly nowMs?: number;
+	  };
+
+export type MintSequenceResult =
+	| {
+			readonly ok: true;
+			readonly sequence: string;
+			readonly bytes: number;
+			readonly timestamp: number;
+	  }
+	| { readonly ok: false; readonly reason: string };
+
+export type LedgerTransition =
+	| { readonly kind: "reported"; readonly report: ResumeReportRecord }
+	| {
+			readonly kind: "cleared";
+			readonly reason: string;
+			readonly pendingSessionId?: string | null;
+	  }
+	| {
+			readonly kind: "skipped";
+			readonly reason: string;
+			readonly pendingSessionId?: string | null;
+	  }
+	| { readonly kind: "pending_cleared"; readonly ifNotSessionId?: string }
+	| { readonly kind: "trust_latched" };
+
+export interface ProcessCaptureInput {
+	readonly env?: NodeJS.ProcessEnv;
+	readonly cwd?: string;
+	readonly execPath?: string;
+	readonly argv?: readonly string[];
+}
+
+export interface ProcessLedger {
+	/** Readable directly on globalThis[Symbol.for("omp-rex")] for scripts/omp/smoke-load.sh. */
+	readonly tokenCaptured: boolean;
+	readonly launch: LaunchSnapshot;
+	snapshot(): LedgerSnapshot;
+	mintSequence(req: MintSequenceRequest): MintSequenceResult;
+	record(transition: LedgerTransition): void;
+}
+
+function detectNestedTerminal(env: NodeJS.ProcessEnv): NestedTerminal | null {
 	if (env.TMUX) return "tmux";
 	if (env.STY) return "screen";
 	if (env.SCRIPT) return "script";
@@ -112,12 +171,12 @@ function unsetProcessCEnviron(name: string): boolean {
 	return false;
 }
 
-export function captureAndScrubState(
-	env: NodeJS.ProcessEnv = process.env,
-	cwd: string = process.cwd(),
-	execPath: string = process.execPath,
-	argv: string[] = process.argv,
-): OmpRexState {
+export function createProcessLedger(input: ProcessCaptureInput = {}): ProcessLedger {
+	const env = input.env ?? process.env;
+	const cwd = input.cwd ?? process.cwd();
+	const execPath = input.execPath ?? process.execPath;
+	const argv = input.argv ?? process.argv;
+
 	const rawToken = env.OSC7577_TOKEN;
 	let tokenCEnvironScrubbed = false;
 	if (rawToken !== undefined) {
@@ -133,6 +192,7 @@ export function captureAndScrubState(
 		}
 	}
 
+	// Token stays strictly inside this closure — never stored as a property.
 	let token: string | null = null;
 	let tokenCaptured = false;
 	let tokenInvalid = false;
@@ -146,64 +206,142 @@ export function captureAndScrubState(
 		}
 	}
 
-	const launchEnvFlags = {} as Record<SessionEnvVar, boolean>;
+	const tokenStatus: TokenStatus = tokenCaptured
+		? tokenCEnvironScrubbed
+			? "scrubbed"
+			: "js_only"
+		: tokenInvalid
+			? "invalid"
+			: "absent";
+
+	const envFlags = {} as Record<SessionEnvVar, boolean>;
 	for (const key of SESSION_ENV_VARS) {
-		launchEnvFlags[key] = typeof env[key] === "string" && env[key]!.length > 0;
+		envFlags[key] = typeof env[key] === "string" && env[key]!.length > 0;
 	}
-	const frozenLaunchArgv = Object.freeze([...argv]);
-	const frozenLaunchEnvFlags = Object.freeze(launchEnvFlags);
 
-	const state = {
-		lastTime: 0,
-		hasReported: false,
-		lastReport: null,
-		lastSkipReason: null,
-		pendingSessionId: null,
-		warnedUntrusted: false,
-		inlinePromptWarning: false,
-	} as OmpRexState;
-
-	Object.defineProperties(state, {
-		token: { value: token, writable: false, enumerable: false, configurable: false },
-		tokenCaptured: { value: tokenCaptured, writable: false, enumerable: true, configurable: false },
-		tokenCEnvironScrubbed: {
-			value: tokenCEnvironScrubbed,
-			writable: false,
-			enumerable: true,
-			configurable: false,
-		},
-		tokenInvalid: { value: tokenInvalid, writable: false, enumerable: true, configurable: false },
-		launchCwd: { value: cwd, writable: false, enumerable: true, configurable: false },
-		launchExecBasename: {
-			value: path.basename(execPath),
-			writable: false,
-			enumerable: true,
-			configurable: false,
-		},
-		launchArgv: { value: frozenLaunchArgv, writable: false, enumerable: true, configurable: false },
-		launchEnvFlags: {
-			value: frozenLaunchEnvFlags,
-			writable: false,
-			enumerable: true,
-			configurable: false,
-		},
-		nestedTerminal: {
-			value: detectNestedTerminal(env),
-			writable: false,
-			enumerable: true,
-			configurable: false,
-		},
+	const launch: LaunchSnapshot = Object.freeze({
+		cwd,
+		execBasename: path.basename(execPath),
+		argv: Object.freeze([...argv]),
+		envFlags: Object.freeze(envFlags),
+		nestedTerminal: detectNestedTerminal(env),
 	});
 
-	return state;
+	let lastTime = 0;
+	let hasReported = false;
+	let lastReport: ResumeReportRecord | null = null;
+	let lastSkipReason: string | null = null;
+	let pendingSessionId: string | null = null;
+	let warnedUntrusted = false;
+
+	function computeNextTime(nowMs: number): number {
+		const sec = Math.floor(nowMs / 1000);
+		return sec >= lastTime ? sec : lastTime;
+	}
+
+	const ledger: ProcessLedger = {
+		tokenCaptured,
+		launch,
+
+		snapshot(): LedgerSnapshot {
+			return Object.freeze({
+				tokenCaptured,
+				tokenCEnvironScrubbed,
+				tokenInvalid,
+				tokenStatus,
+				launch,
+				hasReported,
+				lastReport,
+				lastSkipReason,
+				pendingSessionId,
+				warnedUntrusted,
+			});
+		},
+
+		mintSequence(req: MintSequenceRequest): MintSequenceResult {
+			if (!token) {
+				return {
+					ok: false,
+					reason: tokenInvalid ? "invalid_osc7577_token" : "no_osc7577_token",
+				};
+			}
+			if (req.kind === "clear" && !hasReported) {
+				return { ok: false, reason: "not_reported" };
+			}
+
+			const timestamp = computeNextTime(req.nowMs ?? Date.now());
+			const formatted =
+				req.kind === "clear"
+					? formatOsc7577Clear({ pid: req.pid, time: timestamp, token })
+					: formatOsc7577Report({
+							pid: req.pid,
+							time: timestamp,
+							argv: [...req.argv],
+							cwd: req.cwd,
+							token,
+						});
+
+			if (!formatted.ok) {
+				return formatted;
+			}
+
+			lastTime = timestamp;
+			return {
+				ok: true,
+				sequence: formatted.sequence,
+				bytes: formatted.bytes,
+				timestamp,
+			};
+		},
+
+		record(transition: LedgerTransition): void {
+			switch (transition.kind) {
+				case "reported":
+					hasReported = true;
+					lastReport = Object.freeze({
+						...transition.report,
+						argv: Object.freeze([...transition.report.argv]),
+					});
+					lastSkipReason = null;
+					pendingSessionId = null;
+					break;
+				case "cleared":
+					hasReported = false;
+					lastReport = null;
+					lastSkipReason = transition.reason;
+					pendingSessionId = transition.pendingSessionId ?? null;
+					break;
+				case "skipped":
+					lastSkipReason = transition.reason;
+					if (transition.pendingSessionId !== undefined) {
+						pendingSessionId = transition.pendingSessionId;
+					}
+					break;
+				case "pending_cleared":
+					if (
+						pendingSessionId !== null &&
+						(transition.ifNotSessionId === undefined ||
+							pendingSessionId !== transition.ifNotSessionId)
+					) {
+						pendingSessionId = null;
+					}
+					break;
+				case "trust_latched":
+					warnedUntrusted = true;
+					break;
+			}
+		},
+	};
+
+	return Object.freeze(ledger);
 }
 
-export function getOrInitState(): OmpRexState {
-	const host = globalThis as Record<symbol, OmpRexState | undefined>;
+export function getProcessLedger(): ProcessLedger {
+	const host = globalThis as Record<symbol, ProcessLedger | undefined>;
 	const existing = host[STATE_SYMBOL];
 	if (existing) return existing;
 
-	const created = captureAndScrubState();
+	const created = createProcessLedger();
 	Object.defineProperty(globalThis, STATE_SYMBOL, {
 		value: created,
 		writable: false,
@@ -211,11 +349,4 @@ export function getOrInitState(): OmpRexState {
 		configurable: false,
 	});
 	return created;
-}
-
-export function nextMonotonicTime(state: OmpRexState, nowMs: number = Date.now()): number {
-	const sec = Math.floor(nowMs / 1000);
-	const clamped = sec >= state.lastTime ? sec : state.lastTime;
-	state.lastTime = clamped;
-	return clamped;
 }

@@ -1,33 +1,38 @@
 import fs from "node:fs";
 import path from "node:path";
-import { SESSION_ENV_VARS, type SessionEnvVar } from "./state.ts";
+import type { ResumeMode } from "./config.ts";
+import type { ActiveRexRule } from "./rex.ts";
+import { SESSION_ENV_VARS, type LaunchSnapshot } from "./state.ts";
 
 export type FlagValuesArity = 0 | 1 | "optional";
 export type FlagCategory = "keep" | "drop" | "refuse";
 
 export interface OmpFlagSpec {
-	name: string;
-	category: FlagCategory;
-	values: FlagValuesArity;
-	isPath?: boolean;
-	minimalSafe?: boolean;
-	inlinePrompt?: boolean;
+	readonly name: string;
+	readonly category: FlagCategory;
+	readonly values: FlagValuesArity;
+	readonly isPath?: boolean;
+	readonly minimalSafe?: boolean;
+	readonly inlinePrompt?: boolean;
 }
 
-export interface ActiveRexFlagRule {
-	action: "keep" | "drop";
-	values: FlagValuesArity;
+export interface LaunchArgInspection {
+	readonly hasNoTools: boolean;
+	readonly inlinePromptWarning: boolean;
 }
 
-export interface ActiveRexRule {
-	hasFlagsTable: boolean;
-	flags: Record<string, ActiveRexFlagRule>;
-	allowedVerbs?: Array<"--resume" | "--restore">;
+export interface BuildResumeCommandParams {
+	readonly sessionId: string;
+	readonly launch: Pick<LaunchSnapshot, "argv" | "execBasename" | "cwd" | "envFlags">;
+	readonly resumeMode?: ResumeMode;
+	readonly sessionCwd?: string;
+	readonly allowEnvVars?: readonly string[];
+	readonly activeRule?: ActiveRexRule | null;
 }
 
-export type FilterResumeResult =
-	| { ok: true; flags: string[]; hasNoTools: boolean; inlinePromptWarning: boolean }
-	| { ok: false; reason: string; hasNoTools: boolean; inlinePromptWarning: boolean };
+export type BuildResumeCommandResult =
+	| { readonly ok: true; readonly argv: string[] }
+	| { readonly ok: false; readonly reason: string };
 
 export const OMP_SUBCOMMANDS: ReadonlySet<string> = new Set([
 	"acp",
@@ -180,8 +185,8 @@ export const OMP_FLAG_SPECS: readonly OmpFlagSpec[] = [
 
 const SPEC_MAP = new Map<string, OmpFlagSpec>(OMP_FLAG_SPECS.map((s) => [s.name, s]));
 
-export function extractUserArgv(rawArgv: readonly string[]): string[] {
-	return rawArgv.length >= 2 ? rawArgv.slice(2) : [];
+export function getOmpFlagSpec(name: string): OmpFlagSpec | undefined {
+	return SPEC_MAP.get(name);
 }
 
 function isRelativePathValue(value: string): boolean {
@@ -217,26 +222,15 @@ interface ParsedFlag {
 	spec?: OmpFlagSpec;
 }
 
-export function filterLaunchArgsForResume(params: {
-	rawArgv: readonly string[];
-	launchExecBasename: string;
-	launchCwd: string;
-	sessionCwd: string;
-	launchEnvFlags: Readonly<Record<SessionEnvVar, boolean>>;
-	allowEnvVars: readonly string[];
-	activeRule?: ActiveRexRule | null;
-}): FilterResumeResult {
-	const {
-		rawArgv,
-		launchExecBasename,
-		launchCwd,
-		sessionCwd,
-		launchEnvFlags,
-		allowEnvVars,
-		activeRule,
-	} = params;
+interface ParsedLaunchArgs {
+	parsed: ParsedFlag[];
+	firstPositional: string | null;
+	hasNoTools: boolean;
+	inlinePromptWarning: boolean;
+}
 
-	const userArgs = extractUserArgv(rawArgv);
+function parseLaunchUserArgs(rawArgv: readonly string[]): ParsedLaunchArgs {
+	const userArgs = rawArgv.length >= 2 ? rawArgv.slice(2) : [];
 	const parsed: ParsedFlag[] = [];
 	let firstPositional: string | null = null;
 	let hasNoTools = false;
@@ -284,60 +278,69 @@ export function filterLaunchArgsForResume(params: {
 		}
 	}
 
-	if (!isOmpExecutable(launchExecBasename, rawArgv)) {
-		return { ok: false, reason: "program_not_omp", hasNoTools, inlinePromptWarning };
+	return { parsed, firstPositional, hasNoTools, inlinePromptWarning };
+}
+
+export function inspectLaunchArgs(rawArgv: readonly string[]): LaunchArgInspection {
+	const { hasNoTools, inlinePromptWarning } = parseLaunchUserArgs(rawArgv);
+	return { hasNoTools, inlinePromptWarning };
+}
+
+export function buildResumeCommand(params: BuildResumeCommandParams): BuildResumeCommandResult {
+	const {
+		sessionId,
+		launch,
+		resumeMode = "resume",
+		sessionCwd = launch.cwd,
+		allowEnvVars = [],
+		activeRule = null,
+	} = params;
+
+	if (!sessionId) {
+		return { ok: false, reason: "invalid_session_id" };
+	}
+
+	const { parsed, firstPositional } = parseLaunchUserArgs(launch.argv);
+
+	if (!isOmpExecutable(launch.execBasename, launch.argv)) {
+		return { ok: false, reason: "program_not_omp" };
 	}
 
 	if (firstPositional !== null && OMP_SUBCOMMANDS.has(firstPositional)) {
-		return {
-			ok: false,
-			reason: `subcommand_launch:${firstPositional}`,
-			hasNoTools,
-			inlinePromptWarning,
-		};
+		return { ok: false, reason: `subcommand_launch:${firstPositional}` };
 	}
-
-	const minimalMode = activeRule !== null && activeRule !== undefined && !activeRule.hasFlagsTable;
-	const keptTokens: string[] = [];
-	const cwdChanged = canonicalizePath(sessionCwd) !== canonicalizePath(launchCwd);
-	const hasCwdFlag = parsed.some((item) => item.name === "--cwd");
-	let hasKeptProfileFlag = false;
 
 	for (const item of parsed) {
 		if (!item.spec) {
-			return { ok: false, reason: `unknown_flag:${item.name}`, hasNoTools, inlinePromptWarning };
+			return { ok: false, reason: `unknown_flag:${item.name}` };
 		}
 		if (item.spec.category === "refuse") {
-			return { ok: false, reason: `refused_flag:${item.name}`, hasNoTools, inlinePromptWarning };
+			return { ok: false, reason: `refused_flag:${item.name}` };
 		}
 		if (item.hasInlineValue && item.spec.values === 0) {
-			return {
-				ok: false,
-				reason: `unexpected_flag_value:${item.name}`,
-				hasNoTools,
-				inlinePromptWarning,
-			};
+			return { ok: false, reason: `unexpected_flag_value:${item.name}` };
 		}
 		if (item.missingValue) {
-			return {
-				ok: false,
-				reason: `missing_flag_value:${item.name}`,
-				hasNoTools,
-				inlinePromptWarning,
-			};
+			return { ok: false, reason: `missing_flag_value:${item.name}` };
 		}
 	}
+
+	const verb = resumeMode === "restore" ? "--restore" : "--resume";
+	if (activeRule?.allowedVerbs && !activeRule.allowedVerbs.includes(verb)) {
+		return { ok: false, reason: `resume_verb_not_in_rex_rule:${verb}` };
+	}
+
+	const minimalMode = activeRule !== null && !activeRule.hasFlagsTable;
+	const keptTokens: string[] = [];
+	const cwdChanged = canonicalizePath(sessionCwd) !== canonicalizePath(launch.cwd);
+	const hasCwdFlag = parsed.some((item) => item.name === "--cwd");
+	let hasKeptProfileFlag = false;
 
 	for (const item of parsed) {
 		const spec = item.spec!;
 		if (minimalMode) {
 			if (!spec.minimalSafe) {
-				return {
-					ok: false,
-					reason: `minimal_rule_refuses_flag:${item.name}`,
-					hasNoTools,
-					inlinePromptWarning,
-				};
+				return { ok: false, reason: `minimal_rule_refuses_flag:${item.name}` };
 			}
 			continue;
 		}
@@ -346,20 +349,13 @@ export function filterLaunchArgsForResume(params: {
 		if (activeRule?.hasFlagsTable) {
 			const live = activeRule.flags[item.name];
 			if (!live) {
-				return {
-					ok: false,
-					reason: `flag_not_in_rex_rule:${item.name}`,
-					hasNoTools,
-					inlinePromptWarning,
-				};
+				return { ok: false, reason: `flag_not_in_rex_rule:${item.name}` };
+			}
+			if (live.action === "refuse") {
+				return { ok: false, reason: `rex_rule_refuses_flag:${item.name}` };
 			}
 			if (live.values !== spec.values) {
-				return {
-					ok: false,
-					reason: `flag_arity_mismatch_in_rex_rule:${item.name}`,
-					hasNoTools,
-					inlinePromptWarning,
-				};
+				return { ok: false, reason: `flag_arity_mismatch_in_rex_rule:${item.name}` };
 			}
 			if (live.action === "drop") {
 				effectiveAction = "drop";
@@ -367,23 +363,13 @@ export function filterLaunchArgsForResume(params: {
 		}
 
 		if (item.name === "--cwd" && item.value && isRelativePathValue(item.value)) {
-			return {
-				ok: false,
-				reason: "relative_flag_cwd_mismatch",
-				hasNoTools,
-				inlinePromptWarning,
-			};
+			return { ok: false, reason: "relative_flag_cwd_mismatch" };
 		}
 
 		if (effectiveAction === "drop") continue;
 
 		if ((cwdChanged || hasCwdFlag) && spec.isPath && item.value && isRelativePathValue(item.value)) {
-			return {
-				ok: false,
-				reason: "relative_flag_cwd_mismatch",
-				hasNoTools,
-				inlinePromptWarning,
-			};
+			return { ok: false, reason: "relative_flag_cwd_mismatch" };
 		}
 
 		if (item.name === "--profile") {
@@ -395,16 +381,11 @@ export function filterLaunchArgsForResume(params: {
 
 	const allowSet = new Set(allowEnvVars);
 	for (const envVar of SESSION_ENV_VARS) {
-		if (!launchEnvFlags[envVar]) continue;
+		if (!launch.envFlags[envVar]) continue;
 		if (allowSet.has(envVar)) continue;
 		if ((envVar === "OMP_PROFILE" || envVar === "PI_PROFILE") && hasKeptProfileFlag) continue;
-		return {
-			ok: false,
-			reason: `env_override_set:${envVar}`,
-			hasNoTools,
-			inlinePromptWarning,
-		};
+		return { ok: false, reason: `env_override_set:${envVar}` };
 	}
 
-	return { ok: true, flags: keptTokens, hasNoTools, inlinePromptWarning };
+	return { ok: true, argv: ["omp", verb, sessionId, ...keptTokens] };
 }

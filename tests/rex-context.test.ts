@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { queryProgramResumeRecords } from "../src/rex-cli.ts";
+import { createRexClient } from "../src/rex.ts";
 import {
 	REX_CONTEXT_MARKER,
 	appendRexContext,
@@ -19,7 +19,7 @@ describe("REX_BLOCK validation", () => {
 		expect(isValidRexBlock("blk $(rm -rf /)")).toBe(false);
 		expect(isValidRexBlock("a".repeat(129))).toBe(false);
 
-		const res = await queryProgramResumeRecords("-h", 1234);
+		const res = await createRexClient().queryResumeRecords("-h", 1234);
 		expect(res).toEqual({ ok: false, error: "invalid_rex_block" });
 	});
 });
