@@ -1,5 +1,3 @@
-export { isValidRexBlock } from "./rex.ts";
-
 export const REX_CONTEXT_MARKER = "<!-- omp-rex:context -->";
 
 export function buildRexContextBlock(rexBlock: string): string {

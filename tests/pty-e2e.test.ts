@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { buildResumeCommand } from "../src/cli-flags.ts";
 import { computeOsc7577Mac } from "../src/osc7577.ts";
 import {
 	MAC_APP_REX_BIN,
@@ -302,6 +303,67 @@ describe.skipIf(!REX_BIN)("opt-in Rex CLI rule validation", () => {
 				if (variant === "full") {
 					expect(detectRuleDrift(active!)).toEqual([]);
 				}
+			}
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	test("supports real Rex bare flag override (flags.--model = 'drop') and strict empty flags = {}", () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-lua-override-"));
+		try {
+			fs.writeFileSync(path.join(tmp, "omp-resume.lua"), generateRexRuleLua("full"));
+
+			const overrideLua = path.join(tmp, "override.lua");
+			fs.writeFileSync(
+				overrideLua,
+				'require("omp-resume")\nrex.set("resume.trust.omp.flags.--model", "drop")\n',
+			);
+			const overrideRes = spawnSync(REX_BIN!, ["config", "check", "--json", overrideLua], {
+				encoding: "utf8",
+			});
+			expect(overrideRes.status).toBe(0);
+			const parsedOverride = parseRexConfigCheck(overrideRes.stdout);
+			expect(parsedOverride.ok).toBe(true);
+			if (parsedOverride.ok && parsedOverride.rule) {
+				expect(detectRuleDrift(parsedOverride.rule)).toEqual([]);
+				expect(
+					buildResumeCommand({
+						sessionId: "01a165a8-7467-71cb-b28d-0704b3a35a64",
+						launch: {
+							argv: ["bun", "/$bunfs/root/omp", "--model", "opus"],
+							execBasename: "omp",
+							cwd: "/work/repo",
+							envFlags: {
+								OMP_PROFILE: false,
+								PI_PROFILE: false,
+								PI_CODING_AGENT_DIR: false,
+								PI_CONFIG_DIR: false,
+								PI_CONFIG_FILES: false,
+							},
+						},
+						trustRule: parsedOverride.rule,
+					}),
+				).toEqual({
+					ok: true,
+					argv: ["omp", "--resume", "01a165a8-7467-71cb-b28d-0704b3a35a64"],
+				});
+			}
+
+			const emptyFlagsLua = path.join(tmp, "empty-flags.lua");
+			fs.writeFileSync(
+				emptyFlagsLua,
+				'rex.set("resume.trust.omp", {\n  command = { "omp", { "--resume", "--restore" }, rex.match.uuid },\n  flags = {},\n})\n',
+			);
+			const emptyRes = spawnSync(REX_BIN!, ["config", "check", "--json", emptyFlagsLua], {
+				encoding: "utf8",
+			});
+			expect(emptyRes.status).toBe(0);
+			const parsedEmpty = parseRexConfigCheck(emptyRes.stdout);
+			expect(parsedEmpty.ok).toBe(true);
+			if (parsedEmpty.ok && parsedEmpty.rule) {
+				expect(parsedEmpty.rule.hasFlagsTable).toBe(true);
+				expect(parsedEmpty.rule.flags).toEqual({});
 			}
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });

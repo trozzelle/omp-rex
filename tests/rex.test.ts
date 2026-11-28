@@ -7,6 +7,7 @@ import {
 	createRexClient,
 	detectRuleDrift,
 	generateRexRuleLua,
+	nodeRexProcessAdapter,
 	parseResumeRecords,
 	parseRexConfigCheck,
 	resolveRexRuleFilePath,
@@ -198,6 +199,68 @@ describe("parseRexConfigCheck & detectRuleDrift", () => {
 		expect(drift).toContain("extra unknown flag --not-a-real-flag in Rex rule");
 	});
 
+	test("treats empty flags table as strict (hasFlagsTable=true) rather than minimal", () => {
+		const sample = JSON.stringify({
+			resume_rules: [
+				{
+					name: "omp",
+					rule: {
+						command: ["omp", ["--resume", "--restore"], { match: "uuid" }],
+						flags: {},
+					},
+				},
+			],
+		});
+		const parsed = parseRexConfigCheck(sample);
+		expect(parsed).toEqual({
+			ok: true,
+			rule: { hasFlagsTable: true, flags: {}, allowedVerbs: ["--resume", "--restore"] },
+		});
+		if (!parsed.ok || !parsed.rule) return;
+		expect(detectRuleDrift(parsed.rule, "resume").length).toBeGreaterThan(0);
+	});
+
+	test("preserves inherited arity on bare scalar flag overrides recorded in Rex changes", () => {
+		const sample = JSON.stringify({
+			resume_rules: [
+				{
+					name: "omp",
+					rule: {
+						command: ["omp", ["--resume", "--restore"], { match: "uuid" }],
+						flags: {
+							"--model": "drop",
+							"--plan": "drop",
+							"--provider": "drop",
+							"--add-dir": { "1": "drop", values: "many" },
+						},
+					},
+					changes: [
+						{ key: "resume.trust.omp.flags.--model", source: "init.lua:4" },
+						{ key: "resume.trust.omp.flags.--plan", source: "init.lua:5" },
+						{ key: "resume.trust.omp.flags.--add-dir", source: "init.lua:6" },
+					],
+				},
+			],
+		});
+		const parsed = parseRexConfigCheck(sample);
+		expect(parsed.ok).toBe(true);
+		if (!parsed.ok || !parsed.rule) return;
+
+		// Bare overrides in `changes` inherit arity (values omitted).
+		expect(parsed.rule.flags["--model"]).toEqual({ action: "drop" });
+		expect(parsed.rule.flags["--plan"]).toEqual({ action: "drop" });
+		// Standalone bare scalar not in `changes` still parses as values: 0.
+		expect(parsed.rule.flags["--provider"]).toEqual({ action: "drop", values: 0 });
+		// Explicit table override in `changes` still preserves explicit values.
+		expect(parsed.rule.flags["--add-dir"]).toEqual({ action: "drop", values: "many" });
+
+		const drift = detectRuleDrift(parsed.rule, "resume");
+		expect(drift.some((d) => /\B--model\b/.test(d))).toBe(false);
+		expect(drift.some((d) => /\B--plan\b/.test(d))).toBe(false);
+		expect(drift).toContain("--provider arity differs (rule=0, catalog=1)");
+		expect(drift).toContain("--add-dir arity differs (rule=many, catalog=1)");
+	});
+
 	test("reads index 0 on JS array flag entries and rejects unsupported arities", () => {
 		const sample = JSON.stringify({
 			resume_rules: [
@@ -262,7 +325,7 @@ describe("parseResumeRecords", () => {
 });
 
 describe("createRexClient over RexProcessPort", () => {
-	test("falls back to MAC_APP_REX_BIN on darwin ENOENT and parses stdout once", async () => {
+	test("falls back to MAC_APP_REX_BIN on darwin ENOENT and surfaces fallback failures", async () => {
 		const proc = createMemoryRexProcessAdapter({
 			platform: "darwin",
 			binaries: [MAC_APP_REX_BIN],
@@ -272,9 +335,23 @@ describe("createRexClient over RexProcessPort", () => {
 					: { ok: true, stdout: JSON.stringify({ resume_rules: [] }) },
 		});
 		const rex = createRexClient({ processPort: proc });
-		const res = await rex.queryActiveRule();
+		const res = await rex.queryTrustRule();
 		expect(res).toEqual({ ok: true, rule: null });
 		expect(proc.calls.map((c) => c.bin)).toEqual(["rex", MAC_APP_REX_BIN]);
+
+		const failingFallback = createMemoryRexProcessAdapter({
+			platform: "darwin",
+			binaries: [MAC_APP_REX_BIN],
+			exec: (bin) =>
+				bin === "rex"
+					? { ok: false, error: "rex_not_found", enoent: true }
+					: { ok: false, error: "rex_timeout" },
+		});
+		expect(await createRexClient({ processPort: failingFallback }).queryTrustRule()).toEqual({
+			ok: false,
+			error: "rex_timeout",
+		});
+		expect(failingFallback.calls.map((c) => c.bin)).toEqual(["rex", MAC_APP_REX_BIN]);
 	});
 
 	test("returns rex_not_found on linux ENOENT and propagates rex_timeout", async () => {
@@ -283,7 +360,7 @@ describe("createRexClient over RexProcessPort", () => {
 			binaries: [MAC_APP_REX_BIN],
 			exec: () => ({ ok: false, error: "rex_not_found", enoent: true }),
 		});
-		expect(await createRexClient({ processPort: linuxMissing }).queryActiveRule()).toEqual({
+		expect(await createRexClient({ processPort: linuxMissing }).queryTrustRule()).toEqual({
 			ok: false,
 			error: "rex_not_found",
 		});
@@ -327,5 +404,41 @@ describe("createRexClient over RexProcessPort", () => {
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("nodeRexProcessAdapter", () => {
+	test("maps real ENOENT, timeout (killed), non-zero exit, success, and hasBinary", async () => {
+		const missing = await nodeRexProcessAdapter.exec(
+			"/nonexistent/omp-rex-missing-binary",
+			[],
+			500,
+		);
+		expect(missing).toEqual({ ok: false, error: "rex_not_found", enoent: true });
+
+		const timedOut = await nodeRexProcessAdapter.exec(
+			process.execPath,
+			["-e", "setTimeout(() => {}, 5000)"],
+			50,
+		);
+		expect(timedOut).toEqual({ ok: false, error: "rex_timeout" });
+
+		const failed = await nodeRexProcessAdapter.exec(process.execPath, ["-e", "process.exit(2)"], 2000);
+		expect(failed.ok).toBe(false);
+		if (!failed.ok) {
+			expect(failed.error).not.toBe("rex_timeout");
+			expect(failed.error).not.toBe("rex_not_found");
+			expect(failed.enoent).toBeUndefined();
+		}
+
+		const ok = await nodeRexProcessAdapter.exec(
+			process.execPath,
+			["-e", "console.log('ok-stdout')"],
+			2000,
+		);
+		expect(ok).toEqual({ ok: true, stdout: "ok-stdout\n" });
+
+		expect(nodeRexProcessAdapter.hasBinary(process.execPath)).toBe(true);
+		expect(nodeRexProcessAdapter.hasBinary("/nonexistent/omp-rex-missing-binary")).toBe(false);
 	});
 });

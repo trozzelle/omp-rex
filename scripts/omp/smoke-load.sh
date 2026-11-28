@@ -19,7 +19,7 @@ mkdir -p "$scratch/probe"
 cat >"$scratch/probe/index.ts" <<'EOF'
 export default function () {
 	const state = (globalThis as Record<symbol, { tokenCaptured?: boolean } | undefined>)[
-		Symbol.for("omp-rex")
+		Symbol.for("omp-rex.ledger.v2")
 	];
 	if (!state?.tokenCaptured || process.env.OSC7577_TOKEN !== undefined) {
 		process.stderr.write("SMOKE_LOAD_PROBE=fail\n");

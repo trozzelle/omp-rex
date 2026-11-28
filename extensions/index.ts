@@ -1,6 +1,8 @@
 import type { OmpRexConfig } from "../src/config.ts";
+import { getProcessLedger, type ProcessLedger } from "../src/process-ledger.ts";
 import {
 	createProgramResume,
+	createProgramResumeForTest,
 	nodeHostAdapter,
 	type HostPort,
 	type NotifyFn,
@@ -10,7 +12,6 @@ import {
 import { appendRexContext } from "../src/rex-context.ts";
 import { runRexDiagnostics } from "../src/rex-diagnostics.ts";
 import { createRexClient, type RexClient, type RexProcessPort } from "../src/rex.ts";
-import { getProcessLedger, type ProcessLedger } from "../src/state.ts";
 import { nodeTerminalAdapter, type TerminalPort } from "../src/terminal.ts";
 
 // Capture and scrub OSC7577_TOKEN immediately at module evaluation time.
@@ -55,11 +56,9 @@ export interface ExtensionOptions {
 	readonly rexProcess?: RexProcessPort;
 }
 
-export interface OmpRexRuntime {
+export interface OmpRexTestHandle {
 	readonly extension: (pi: OmpExtensionApi) => void;
-	readonly ledger: ProcessLedger;
-	readonly programResume: ProgramResume;
-	readonly rex: RexClient;
+	settle(): Promise<void>;
 }
 
 function toSessionTarget(ctx: OmpExtensionContext): SessionTarget {
@@ -72,25 +71,8 @@ function toSessionTarget(ctx: OmpExtensionContext): SessionTarget {
 	};
 }
 
-export function createOmpRexRuntime(options: ExtensionOptions = {}): OmpRexRuntime {
-	const ledger = options.ledger ?? PROCESS_LEDGER;
-	const host = options.host ?? nodeHostAdapter;
-	const terminal = options.terminal ?? nodeTerminalAdapter;
-	const rex = createRexClient({
-		processPort: options.rexProcess,
-		env: host.env,
-		homeDir: host.homeDir,
-	});
-	const programResume = createProgramResume({
-		ledger,
-		config: options.config,
-		configWarning: options.configWarning,
-		host,
-		terminal,
-		rex,
-	});
-
-	function extension(pi: OmpExtensionApi): void {
+function bindExtension(programResume: ProgramResume, rex: RexClient): (pi: OmpExtensionApi) => void {
+	return function extension(pi: OmpExtensionApi): void {
 		pi.on("session_start", async (_event, ctx) => {
 			await programResume.report(toSessionTarget(ctx), "lifecycle");
 		});
@@ -132,13 +114,31 @@ export function createOmpRexRuntime(options: ExtensionOptions = {}): OmpRexRunti
 				ctx.ui?.notify?.(note.message, note.level);
 			},
 		});
-	}
-
-	return { extension, ledger, programResume, rex };
+	};
 }
 
-export function createOmpRexExtension(options: ExtensionOptions = {}) {
-	return createOmpRexRuntime(options).extension;
+export function createOmpRexTestHandle(options: ExtensionOptions = {}): OmpRexTestHandle {
+	const ledger = options.ledger ?? PROCESS_LEDGER;
+	const host = options.host ?? nodeHostAdapter;
+	const terminal = options.terminal ?? nodeTerminalAdapter;
+	const rex = createRexClient({
+		processPort: options.rexProcess,
+		env: host.env,
+		homeDir: host.homeDir,
+	});
+	const { programResume, settle } = createProgramResumeForTest({
+		ledger,
+		config: options.config,
+		configWarning: options.configWarning,
+		host,
+		terminal,
+		rex,
+	});
+	return { extension: bindExtension(programResume, rex), settle };
 }
 
-export default createOmpRexExtension();
+const defaultRex = createRexClient({ env: nodeHostAdapter.env, homeDir: nodeHostAdapter.homeDir });
+export default bindExtension(
+	createProgramResume({ ledger: PROCESS_LEDGER, rex: defaultRex }),
+	defaultRex,
+);

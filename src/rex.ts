@@ -15,19 +15,20 @@ export type RuleVariant = "full" | "minimal";
 export type RexFlagValuesArity = FlagValuesArity | "many";
 export type RexFlagAction = "keep" | "drop" | "refuse";
 
-export interface ActiveRexFlagRule {
+export interface RexTrustFlagRule {
 	readonly action: RexFlagAction;
-	readonly values: RexFlagValuesArity;
+	/** Omitted when a bare scalar override in `changes` inherits arity from the base rule. */
+	readonly values?: RexFlagValuesArity;
 }
 
-export interface ActiveRexRule {
+export interface RexTrustRule {
 	readonly hasFlagsTable: boolean;
-	readonly flags: Readonly<Record<string, ActiveRexFlagRule>>;
+	readonly flags: Readonly<Record<string, RexTrustFlagRule>>;
 	readonly allowedVerbs?: readonly ("--resume" | "--restore")[];
 }
 
-export type ActiveRuleQueryResult =
-	| { readonly ok: true; readonly rule: ActiveRexRule | null }
+export type RexTrustRuleQueryResult =
+	| { readonly ok: true; readonly rule: RexTrustRule | null }
 	| { readonly ok: false; readonly error: string };
 
 export interface RexResumeRecord {
@@ -133,9 +134,12 @@ function normalizeArity(raw: unknown): RexFlagValuesArity | null {
 	return null;
 }
 
-function parseFlagRuleEntry(raw: unknown): ActiveRexFlagRule | null {
+function parseFlagRuleEntry(raw: unknown, isBareOverride = false): RexTrustFlagRule | null {
 	const scalarAction = normalizeAction(raw);
 	if (scalarAction !== null) {
+		if (isBareOverride && (scalarAction === "keep" || scalarAction === "drop")) {
+			return { action: scalarAction };
+		}
 		return { action: scalarAction, values: 0 };
 	}
 	if (raw && typeof raw === "object") {
@@ -157,6 +161,23 @@ function parseFlagRuleEntry(raw: unknown): ActiveRexFlagRule | null {
 	return null;
 }
 
+const OMP_FLAG_CHANGE_PREFIX = "resume.trust.omp.flags.";
+
+function extractOverriddenFlags(rawChanges: unknown): ReadonlySet<string> {
+	const overridden = new Set<string>();
+	if (!Array.isArray(rawChanges)) return overridden;
+	for (const entry of rawChanges) {
+		if (!entry || typeof entry !== "object") continue;
+		const rec = entry as Record<string, unknown>;
+		if (rec.removed === true || typeof rec.key !== "string") continue;
+		if (rec.key.startsWith(OMP_FLAG_CHANGE_PREFIX)) {
+			const flagName = rec.key.slice(OMP_FLAG_CHANGE_PREFIX.length);
+			if (flagName.length > 0) overridden.add(flagName);
+		}
+	}
+	return overridden;
+}
+
 function parseAllowedVerbs(rawCommand: unknown): Array<"--resume" | "--restore"> | undefined {
 	if (!Array.isArray(rawCommand) || rawCommand.length < 2) return undefined;
 	const verbSlot = rawCommand[1];
@@ -175,7 +196,7 @@ function parseAllowedVerbs(rawCommand: unknown): Array<"--resume" | "--restore">
 	return verbs;
 }
 
-export function parseRexConfigCheck(rawJson: string): ActiveRuleQueryResult {
+export function parseRexConfigCheck(rawJson: string): RexTrustRuleQueryResult {
 	let data: unknown;
 	try {
 		data = JSON.parse(rawJson);
@@ -214,7 +235,7 @@ export function parseRexConfigCheck(rawJson: string): ActiveRuleQueryResult {
 
 	const allowedVerbs = parseAllowedVerbs(nestedRule.command);
 	const rawFlags = nestedRule.flags;
-	if (!rawFlags || typeof rawFlags !== "object" || Object.keys(rawFlags as object).length === 0) {
+	if (!rawFlags || typeof rawFlags !== "object" || Array.isArray(rawFlags)) {
 		return {
 			ok: true,
 			rule:
@@ -224,9 +245,10 @@ export function parseRexConfigCheck(rawJson: string): ActiveRuleQueryResult {
 		};
 	}
 
-	const flags: Record<string, ActiveRexFlagRule> = {};
+	const overriddenFlags = extractOverriddenFlags(ompEntry.changes);
+	const flags: Record<string, RexTrustFlagRule> = {};
 	for (const [k, v] of Object.entries(rawFlags as Record<string, unknown>)) {
-		const parsed = parseFlagRuleEntry(v);
+		const parsed = parseFlagRuleEntry(v, overriddenFlags.has(k));
 		if (parsed) flags[k] = parsed;
 	}
 	return {
@@ -278,30 +300,30 @@ export function parseResumeRecords(rawJson: string, ownerPid: number): ResumeRec
 	return { ok: true, records: out };
 }
 
-export function detectRuleDrift(active: ActiveRexRule, resumeMode?: ResumeMode): string[] {
+export function detectRuleDrift(rule: RexTrustRule, resumeMode?: ResumeMode): string[] {
 	const diffs: string[] = [];
-	if (active.allowedVerbs !== undefined) {
+	if (rule.allowedVerbs !== undefined) {
 		const requiredVerb = resumeMode === "restore" ? "--restore" : "--resume";
-		if (!active.allowedVerbs.includes(requiredVerb)) {
+		if (!rule.allowedVerbs.includes(requiredVerb)) {
 			diffs.push(`command does not permit ${requiredVerb}`);
 		}
 	}
-	if (!active.hasFlagsTable) return diffs;
+	if (!rule.hasFlagsTable) return diffs;
 	for (const spec of OMP_FLAG_SPECS) {
 		if (spec.category === "refuse") continue;
-		const live = active.flags[spec.name];
+		const live = rule.flags[spec.name];
 		if (!live) {
 			diffs.push(`missing ${spec.name} in Rex rule`);
 		} else if (live.action === "refuse") {
 			// Intentional user tightening (`flags.<flag> = "refuse"` or `false`).
 			continue;
-		} else if (live.values !== spec.values) {
+		} else if (live.values !== undefined && live.values !== spec.values) {
 			diffs.push(`${spec.name} arity differs (rule=${live.values}, catalog=${spec.values})`);
 		} else if (spec.category === "drop" && live.action === "keep") {
 			diffs.push(`${spec.name} action differs (rule=keep, catalog=drop)`);
 		}
 	}
-	for (const [flagName, live] of Object.entries(active.flags)) {
+	for (const [flagName, live] of Object.entries(rule.flags)) {
 		const spec = getOmpFlagSpec(flagName);
 		if (!spec) {
 			diffs.push(`extra unknown flag ${flagName} in Rex rule`);
@@ -312,7 +334,7 @@ export function detectRuleDrift(active: ActiveRexRule, resumeMode?: ResumeMode):
 	return diffs;
 }
 
-export function resolveRexConfigDir(
+function resolveRexConfigDir(
 	env: Readonly<NodeJS.ProcessEnv> = process.env,
 	homeDir: string = os.homedir(),
 ): string {
@@ -394,22 +416,19 @@ export function writeRexRuleFile(variant: RuleVariant, targetPath?: string): str
 	}
 }
 
+const DEFAULT_REX_TIMEOUT_MS = 1500;
+
 export interface RexClientOptions {
 	readonly processPort?: RexProcessPort;
 	readonly env?: Readonly<NodeJS.ProcessEnv>;
 	readonly homeDir?: string;
-	readonly defaultTimeoutMs?: number;
 }
 
 export interface RexClient {
-	queryActiveRule(timeoutMs?: number): Promise<ActiveRuleQueryResult>;
-	queryResumeRecords(
-		rexBlock: string,
-		ownerPid: number,
-		timeoutMs?: number,
-	): Promise<ResumeRecordsQueryResult>;
+	queryTrustRule(): Promise<RexTrustRuleQueryResult>;
+	queryResumeRecords(rexBlock: string, ownerPid: number): Promise<ResumeRecordsQueryResult>;
 	renderRule(variant?: RuleVariant): { readonly lua: string; readonly initLuaHint: string };
-	detectRuleDrift(active: ActiveRexRule, resumeMode?: ResumeMode): string[];
+	detectRuleDrift(rule: RexTrustRule, resumeMode?: ResumeMode): string[];
 	writeRuleFile(
 		variant: RuleVariant,
 		targetPath?: string,
@@ -420,16 +439,14 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 	const processPort = options.processPort ?? nodeRexProcessAdapter;
 	const env = options.env ?? process.env;
 	const homeDir = options.homeDir ?? os.homedir();
-	const defaultTimeoutMs = options.defaultTimeoutMs ?? 1500;
 
 	async function runRex(
 		args: readonly string[],
-		timeoutMs: number,
 	): Promise<{ readonly ok: true; readonly stdout: string } | { readonly ok: false; readonly error: string }> {
-		const first = await processPort.exec("rex", args, timeoutMs);
+		const first = await processPort.exec("rex", args, DEFAULT_REX_TIMEOUT_MS);
 		if (first.ok) return first;
 		if (first.enoent && processPort.platform === "darwin" && processPort.hasBinary(MAC_APP_REX_BIN)) {
-			const fallback = await processPort.exec(MAC_APP_REX_BIN, args, timeoutMs);
+			const fallback = await processPort.exec(MAC_APP_REX_BIN, args, DEFAULT_REX_TIMEOUT_MS);
 			if (fallback.ok) return fallback;
 			return { ok: false, error: fallback.error };
 		}
@@ -437,8 +454,8 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 	}
 
 	return {
-		async queryActiveRule(timeoutMs = defaultTimeoutMs): Promise<ActiveRuleQueryResult> {
-			const res = await runRex(["config", "check", "--json"], timeoutMs);
+		async queryTrustRule(): Promise<RexTrustRuleQueryResult> {
+			const res = await runRex(["config", "check", "--json"]);
 			if (!res.ok) return res;
 			return parseRexConfigCheck(res.stdout);
 		},
@@ -446,15 +463,11 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 		async queryResumeRecords(
 			rexBlock: string,
 			ownerPid: number,
-			timeoutMs = defaultTimeoutMs,
 		): Promise<ResumeRecordsQueryResult> {
 			if (!isValidRexBlock(rexBlock)) {
 				return { ok: false, error: "invalid_rex_block" };
 			}
-			const res = await runRex(
-				["block", "call", "-b", rexBlock, "program_resume_records"],
-				timeoutMs,
-			);
+			const res = await runRex(["block", "call", "-b", rexBlock, "program_resume_records"]);
 			if (!res.ok) return res;
 			return parseResumeRecords(res.stdout, ownerPid);
 		},

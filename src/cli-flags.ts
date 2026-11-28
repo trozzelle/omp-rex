@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { ResumeMode } from "./config.ts";
-import type { ActiveRexRule } from "./rex.ts";
-import { SESSION_ENV_VARS, type LaunchSnapshot } from "./state.ts";
+import { SESSION_ENV_VARS, type LaunchSnapshot } from "./process-ledger.ts";
+import type { RexTrustRule } from "./rex.ts";
 
 export type FlagValuesArity = 0 | 1 | "optional";
 export type FlagCategory = "keep" | "drop" | "refuse";
@@ -27,14 +27,14 @@ export interface BuildResumeCommandParams {
 	readonly resumeMode?: ResumeMode;
 	readonly sessionCwd?: string;
 	readonly allowEnvVars?: readonly string[];
-	readonly activeRule?: ActiveRexRule | null;
+	readonly trustRule?: RexTrustRule | null;
 }
 
 export type BuildResumeCommandResult =
 	| { readonly ok: true; readonly argv: string[] }
 	| { readonly ok: false; readonly reason: string };
 
-export const OMP_SUBCOMMANDS: ReadonlySet<string> = new Set([
+const OMP_SUBCOMMANDS: ReadonlySet<string> = new Set([
 	"acp",
 	"agents",
 	"anonymize",
@@ -293,7 +293,7 @@ export function buildResumeCommand(params: BuildResumeCommandParams): BuildResum
 		resumeMode = "resume",
 		sessionCwd = launch.cwd,
 		allowEnvVars = [],
-		activeRule = null,
+		trustRule = null,
 	} = params;
 
 	if (!sessionId) {
@@ -326,11 +326,11 @@ export function buildResumeCommand(params: BuildResumeCommandParams): BuildResum
 	}
 
 	const verb = resumeMode === "restore" ? "--restore" : "--resume";
-	if (activeRule?.allowedVerbs && !activeRule.allowedVerbs.includes(verb)) {
+	if (trustRule?.allowedVerbs && !trustRule.allowedVerbs.includes(verb)) {
 		return { ok: false, reason: `resume_verb_not_in_rex_rule:${verb}` };
 	}
 
-	const minimalMode = activeRule !== null && !activeRule.hasFlagsTable;
+	const minimalMode = trustRule !== null && !trustRule.hasFlagsTable;
 	const keptTokens: string[] = [];
 	const cwdChanged = canonicalizePath(sessionCwd) !== canonicalizePath(launch.cwd);
 	const hasCwdFlag = parsed.some((item) => item.name === "--cwd");
@@ -346,15 +346,15 @@ export function buildResumeCommand(params: BuildResumeCommandParams): BuildResum
 		}
 
 		let effectiveAction: "keep" | "drop" = spec.category === "drop" ? "drop" : "keep";
-		if (activeRule?.hasFlagsTable) {
-			const live = activeRule.flags[item.name];
+		if (trustRule?.hasFlagsTable) {
+			const live = trustRule.flags[item.name];
 			if (!live) {
 				return { ok: false, reason: `flag_not_in_rex_rule:${item.name}` };
 			}
 			if (live.action === "refuse") {
 				return { ok: false, reason: `rex_rule_refuses_flag:${item.name}` };
 			}
-			if (live.values !== spec.values) {
+			if (live.values !== undefined && live.values !== spec.values) {
 				return { ok: false, reason: `flag_arity_mismatch_in_rex_rule:${item.name}` };
 			}
 			if (live.action === "drop") {

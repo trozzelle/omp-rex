@@ -4,20 +4,19 @@ import { buildResumeCommand, inspectLaunchArgs } from "./cli-flags.ts";
 import { loadConfig, resolveConfigPath, type OmpRexConfig } from "./config.ts";
 import { isValidUuid } from "./osc7577.ts";
 import {
-	createRexClient,
-	isValidRexBlock,
-	type ActiveRexRule,
-	type ActiveRuleQueryResult,
-	type ResumeRecordsQueryResult,
-	type RexClient,
-	type RexProcessPort,
-} from "./rex.ts";
-import {
 	getProcessLedger,
 	type LedgerSnapshot,
 	type ProcessLedger,
-	type ResumeReportRecord,
-} from "./state.ts";
+	type ResumeReport,
+} from "./process-ledger.ts";
+import {
+	createRexClient,
+	isValidRexBlock,
+	type ResumeRecordsQueryResult,
+	type RexClient,
+	type RexTrustRule,
+	type RexTrustRuleQueryResult,
+} from "./rex.ts";
 import { nodeTerminalAdapter, type TerminalPort } from "./terminal.ts";
 
 export interface HostPort {
@@ -68,7 +67,7 @@ export interface SessionTarget {
 export type ReportTrigger = "lifecycle" | "deferred_flush" | "manual";
 
 export type ReportOutcome =
-	| { readonly status: "reported"; readonly report: ResumeReportRecord }
+	| { readonly status: "reported"; readonly report: ResumeReport }
 	| { readonly status: "skipped"; readonly reason: string }
 	| { readonly status: "superseded" }
 	| { readonly status: "idle" };
@@ -78,9 +77,8 @@ export interface ProgramResumeStatus {
 	readonly ledger: LedgerSnapshot;
 	readonly config: OmpRexConfig;
 	readonly configWarning?: string;
-	readonly hasNoTools: boolean;
 	readonly inlinePromptWarning: boolean;
-	readonly activeRule: ActiveRuleQueryResult;
+	readonly trustRule: RexTrustRuleQueryResult;
 	readonly ruleDrift: readonly string[];
 	readonly serverRecords: ResumeRecordsQueryResult | null;
 }
@@ -92,27 +90,30 @@ export interface ProgramResumeOptions {
 	readonly host?: HostPort;
 	readonly terminal?: TerminalPort;
 	readonly rex?: RexClient;
-	readonly rexProcess?: RexProcessPort;
 }
 
 export interface ProgramResume {
 	readonly rexBlock: string | null;
 	readonly hasNoTools: boolean;
-	readonly inlinePromptWarning: boolean;
 	readonly config: OmpRexConfig;
 	report(target: SessionTarget, trigger?: ReportTrigger): Promise<ReportOutcome>;
-	inspect(opts?: { readonly live?: boolean }): Promise<ProgramResumeStatus>;
+	inspect(): Promise<ProgramResumeStatus>;
+}
+
+export interface ProgramResumeTestHandle {
+	readonly programResume: ProgramResume;
 	settle(): Promise<void>;
 }
 
-export function createProgramResume(options: ProgramResumeOptions = {}): ProgramResume {
+export function createProgramResumeForTest(
+	options: ProgramResumeOptions = {},
+): ProgramResumeTestHandle {
 	const ledger = options.ledger ?? getProcessLedger();
 	const host = options.host ?? nodeHostAdapter;
 	const terminal = options.terminal ?? nodeTerminalAdapter;
 	const rex =
 		options.rex ??
 		createRexClient({
-			processPort: options.rexProcess,
 			env: host.env,
 			homeDir: host.homeDir,
 		});
@@ -126,10 +127,10 @@ export function createProgramResume(options: ProgramResumeOptions = {}): Program
 	const rexBlock = isValidRexBlock(rexBlockRaw) ? rexBlockRaw : null;
 	const launchInfo = inspectLaunchArgs(ledger.launch.argv);
 
-	// Per-instance caches & concurrency guards (reset cleanly on OMP /reload).
-	let cachedRule: ActiveRexRule | null | undefined;
+	// Per-instance caches & concurrency guards (reset cleanly on module re-evaluation).
+	let cachedRule: RexTrustRule | null | undefined;
 	let ruleGeneration = 0;
-	let inFlightRule: { generation: number; promise: Promise<ActiveRuleQueryResult> } | null = null;
+	let inFlightRule: { generation: number; promise: Promise<RexTrustRuleQueryResult> } | null = null;
 	let reportGeneration = 0;
 	let inFlightReport: {
 		sessionId: string;
@@ -140,14 +141,14 @@ export function createProgramResume(options: ProgramResumeOptions = {}): Program
 	} | null = null;
 	let verifyTrustPromise: Promise<void> | null = null;
 
-	async function ensureActiveRule(forceRefresh = false): Promise<ActiveRuleQueryResult> {
+	async function ensureTrustRule(forceRefresh = false): Promise<RexTrustRuleQueryResult> {
 		if (!forceRefresh) {
 			if (cachedRule !== undefined) return { ok: true, rule: cachedRule };
 			if (inFlightRule) return inFlightRule.promise;
 		}
 		const generation = ++ruleGeneration;
 		const promise = rex
-			.queryActiveRule()
+			.queryTrustRule()
 			.then((result) => {
 				if (result.ok && generation === ruleGeneration) {
 					cachedRule = result.rule;
@@ -242,7 +243,9 @@ export function createProgramResume(options: ProgramResumeOptions = {}): Program
 		const snap = ledger.snapshot();
 		if (!snap.tokenCaptured) {
 			invalidateInFlightReport();
-			const reason = snap.tokenInvalid ? "invalid_osc7577_token" : "no_osc7577_token";
+			const reason =
+				snap.unavailableReason ??
+				(snap.tokenInvalid ? "invalid_osc7577_token" : "no_osc7577_token");
 			ledger.record({ kind: "skipped", reason });
 			return { status: "skipped", reason };
 		}
@@ -288,11 +291,11 @@ export function createProgramResume(options: ProgramResumeOptions = {}): Program
 		const generation = invalidateInFlightReport();
 		const promise = (async (): Promise<ReportOutcome> => {
 			try {
-				const ruleResult = await ensureActiveRule(forceRuleRefresh);
+				const ruleResult = await ensureTrustRule(forceRuleRefresh);
 				if (generation !== reportGeneration) {
 					return { status: "superseded" };
 				}
-				const activeRule = ruleResult.ok ? ruleResult.rule : null;
+				const trustRule = ruleResult.ok ? ruleResult.rule : null;
 
 				const built = buildResumeCommand({
 					sessionId,
@@ -300,7 +303,7 @@ export function createProgramResume(options: ProgramResumeOptions = {}): Program
 					resumeMode: config.resumeMode,
 					sessionCwd,
 					allowEnvVars: config.allowEnvVars,
-					activeRule,
+					trustRule,
 				});
 
 				if (!built.ok) {
@@ -322,7 +325,7 @@ export function createProgramResume(options: ProgramResumeOptions = {}): Program
 				}
 
 				if (terminal.writeOsc(minted.sequence)) {
-					const record: ResumeReportRecord = {
+					const record: ResumeReport = {
 						argv: built.argv,
 						cwd: ledger.launch.cwd,
 						timestamp: minted.timestamp,
@@ -347,23 +350,19 @@ export function createProgramResume(options: ProgramResumeOptions = {}): Program
 		return promise;
 	}
 
-	async function inspect(opts: { readonly live?: boolean } = {}): Promise<ProgramResumeStatus> {
-		const activeRule = await ensureActiveRule(true);
-		const rule = activeRule.ok ? activeRule.rule : null;
+	async function inspect(): Promise<ProgramResumeStatus> {
+		const trustRule = await ensureTrustRule(true);
+		const rule = trustRule.ok ? trustRule.rule : null;
 		const ruleDrift = rule ? rex.detectRuleDrift(rule, config.resumeMode) : [];
-		const serverRecords =
-			opts.live !== false && rexBlock
-				? await rex.queryResumeRecords(rexBlock, host.pid)
-				: null;
+		const serverRecords = rexBlock ? await rex.queryResumeRecords(rexBlock, host.pid) : null;
 
 		return {
 			rexBlock,
 			ledger: ledger.snapshot(),
 			config,
 			configWarning,
-			hasNoTools: launchInfo.hasNoTools,
 			inlinePromptWarning: launchInfo.inlinePromptWarning,
-			activeRule,
+			trustRule,
 			ruleDrift,
 			serverRecords,
 		};
@@ -376,12 +375,17 @@ export function createProgramResume(options: ProgramResumeOptions = {}): Program
 	}
 
 	return {
-		rexBlock,
-		hasNoTools: launchInfo.hasNoTools,
-		inlinePromptWarning: launchInfo.inlinePromptWarning,
-		config,
-		report,
-		inspect,
+		programResume: {
+			rexBlock,
+			hasNoTools: launchInfo.hasNoTools,
+			config,
+			report,
+			inspect,
+		},
 		settle,
 	};
+}
+
+export function createProgramResume(options: ProgramResumeOptions = {}): ProgramResume {
+	return createProgramResumeForTest(options).programResume;
 }

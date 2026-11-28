@@ -8,8 +8,8 @@ import {
 	inspectLaunchArgs,
 	type BuildResumeCommandParams,
 } from "../src/cli-flags.ts";
-import type { ActiveRexRule } from "../src/rex.ts";
-import type { SessionEnvVar } from "../src/state.ts";
+import type { SessionEnvVar } from "../src/process-ledger.ts";
+import type { RexTrustRule } from "../src/rex.ts";
 
 const SESSION_ID = "01a165a8-7467-71cb-b28d-0704b3a35a64";
 
@@ -32,7 +32,7 @@ function baseParams(
 		sessionCwd?: string;
 		launchEnvFlags?: Record<SessionEnvVar, boolean>;
 		allowEnvVars?: string[];
-		activeRule?: ActiveRexRule | null;
+		trustRule?: RexTrustRule | null;
 	} = {},
 ): BuildResumeCommandParams {
 	return {
@@ -46,7 +46,7 @@ function baseParams(
 		},
 		sessionCwd: overrides.sessionCwd,
 		allowEnvVars: overrides.allowEnvVars,
-		activeRule: overrides.activeRule,
+		trustRule: overrides.trustRule,
 	};
 }
 
@@ -262,31 +262,59 @@ describe("buildResumeCommand", () => {
 	});
 
 	test("enforces allowedVerbs, minimal rule fail-closed, missing flag, refuse override, and drop override", () => {
-		const resumeOnlyRule: ActiveRexRule = {
+		const resumeOnlyRule: RexTrustRule = {
 			hasFlagsTable: false,
 			flags: {},
 			allowedVerbs: ["--resume"],
 		};
 		expect(
-			buildResumeCommand(baseParams([], { resumeMode: "restore", activeRule: resumeOnlyRule })),
+			buildResumeCommand(baseParams([], { resumeMode: "restore", trustRule: resumeOnlyRule })),
 		).toEqual({
 			ok: false,
 			reason: "resume_verb_not_in_rex_rule:--restore",
 		});
 
-		const minimalRule: ActiveRexRule = { hasFlagsTable: false, flags: {} };
-		expect(buildResumeCommand(baseParams(["--no-tools"], { activeRule: minimalRule }))).toEqual({
+		const minimalRule: RexTrustRule = { hasFlagsTable: false, flags: {} };
+		expect(buildResumeCommand(baseParams(["--no-tools"], { trustRule: minimalRule }))).toEqual({
 			ok: false,
 			reason: "minimal_rule_refuses_flag:--no-tools",
 		});
 		expect(
-			buildResumeCommand(baseParams(["-c", "--hide-thinking"], { activeRule: minimalRule })),
+			buildResumeCommand(baseParams(["-c", "--hide-thinking"], { trustRule: minimalRule })),
 		).toEqual({
 			ok: true,
 			argv: ["omp", "--resume", SESSION_ID],
 		});
 
-		const customRule: ActiveRexRule = {
+		const emptyFlagsRule: RexTrustRule = { hasFlagsTable: true, flags: {} };
+		expect(buildResumeCommand(baseParams([], { trustRule: emptyFlagsRule }))).toEqual({
+			ok: true,
+			argv: ["omp", "--resume", SESSION_ID],
+		});
+		expect(
+			buildResumeCommand(baseParams(["-c"], { trustRule: emptyFlagsRule })),
+		).toEqual({
+			ok: false,
+			reason: "flag_not_in_rex_rule:-c",
+		});
+
+		const bareDropOverrideRule: RexTrustRule = {
+			hasFlagsTable: true,
+			flags: {
+				"--model": { action: "drop" },
+				"--plan": { action: "drop" },
+			},
+		};
+		expect(
+			buildResumeCommand(
+				baseParams(["--model", "opus", "--plan", "sonnet"], { trustRule: bareDropOverrideRule }),
+			),
+		).toEqual({
+			ok: true,
+			argv: ["omp", "--resume", SESSION_ID],
+		});
+
+		const customRule: RexTrustRule = {
 			hasFlagsTable: true,
 			flags: {
 				"--yolo": { action: "drop", values: 0 },
@@ -295,16 +323,16 @@ describe("buildResumeCommand", () => {
 			},
 		};
 		expect(
-			buildResumeCommand(baseParams(["--yolo", "--model", "opus"], { activeRule: customRule })),
+			buildResumeCommand(baseParams(["--yolo", "--model", "opus"], { trustRule: customRule })),
 		).toEqual({
 			ok: true,
 			argv: ["omp", "--resume", SESSION_ID, "--model", "opus"],
 		});
-		expect(buildResumeCommand(baseParams(["--offline"], { activeRule: customRule }))).toEqual({
+		expect(buildResumeCommand(baseParams(["--offline"], { trustRule: customRule }))).toEqual({
 			ok: false,
 			reason: "flag_not_in_rex_rule:--offline",
 		});
-		expect(buildResumeCommand(baseParams(["--advisor"], { activeRule: customRule }))).toEqual({
+		expect(buildResumeCommand(baseParams(["--advisor"], { trustRule: customRule }))).toEqual({
 			ok: false,
 			reason: "rex_rule_refuses_flag:--advisor",
 		});
@@ -316,7 +344,7 @@ describe("buildResumeCommand", () => {
 	});
 
 	test("cannot bypass refused flags or mismatch arity (including values=many) via misconfigured active Rex rule", () => {
-		const badRule: ActiveRexRule = {
+		const badRule: RexTrustRule = {
 			hasFlagsTable: true,
 			flags: {
 				"--yolo": { action: "keep", values: 1 },
@@ -325,19 +353,19 @@ describe("buildResumeCommand", () => {
 		};
 
 		expect(
-			buildResumeCommand(baseParams(["--yolo", "--api-key", "sk-secret"], { activeRule: badRule })),
+			buildResumeCommand(baseParams(["--yolo", "--api-key", "sk-secret"], { trustRule: badRule })),
 		).toEqual({
 			ok: false,
 			reason: "refused_flag:--api-key",
 		});
 
-		expect(buildResumeCommand(baseParams(["--yolo"], { activeRule: badRule }))).toEqual({
+		expect(buildResumeCommand(baseParams(["--yolo"], { trustRule: badRule }))).toEqual({
 			ok: false,
 			reason: "flag_arity_mismatch_in_rex_rule:--yolo",
 		});
 
 		expect(
-			buildResumeCommand(baseParams(["--add-dir", "/tmp/a"], { activeRule: badRule })),
+			buildResumeCommand(baseParams(["--add-dir", "/tmp/a"], { trustRule: badRule })),
 		).toEqual({
 			ok: false,
 			reason: "flag_arity_mismatch_in_rex_rule:--add-dir",
@@ -345,7 +373,7 @@ describe("buildResumeCommand", () => {
 	});
 
 	test("never allows active Rex rule to promote catalog drop flags to keep", () => {
-		const promoteRule: ActiveRexRule = {
+		const promoteRule: RexTrustRule = {
 			hasFlagsTable: true,
 			flags: {
 				"--fork": { action: "keep", values: 1 },
@@ -356,7 +384,7 @@ describe("buildResumeCommand", () => {
 		};
 		const res = buildResumeCommand(
 			baseParams(["--fork", "old-id", "--continue", "--resume", "other-id", "--model", "opus"], {
-				activeRule: promoteRule,
+				trustRule: promoteRule,
 			}),
 		);
 		expect(res).toEqual({
@@ -403,7 +431,7 @@ describe("buildResumeCommand", () => {
 			),
 		).toEqual({ ok: false, reason: "missing_flag_value:--profile" });
 
-		const droppedByRule: ActiveRexRule = {
+		const droppedByRule: RexTrustRule = {
 			hasFlagsTable: true,
 			flags: { "--profile": { action: "drop", values: 1 } },
 		};
@@ -411,7 +439,7 @@ describe("buildResumeCommand", () => {
 			buildResumeCommand(
 				baseParams(["--profile", "work"], {
 					launchEnvFlags: { ...EMPTY_ENV, OMP_PROFILE: true },
-					activeRule: droppedByRule,
+					trustRule: droppedByRule,
 				}),
 			),
 		).toEqual({ ok: false, reason: "env_override_set:OMP_PROFILE" });

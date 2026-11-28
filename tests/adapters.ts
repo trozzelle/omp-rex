@@ -3,11 +3,7 @@ import type { ProcessExecResult, RexProcessPort } from "../src/rex.ts";
 import type { TerminalPort } from "../src/terminal.ts";
 
 export interface MemoryHostAdapter extends HostPort {
-	setPlatform(platform: NodeJS.Platform): void;
-	setUid(uid: number): void;
-	setNowMs(nowMs: number): void;
 	addFile(filePath: string): void;
-	removeFile(filePath: string): void;
 }
 
 export function createMemoryHostAdapter(
@@ -22,38 +18,24 @@ export function createMemoryHostAdapter(
 		fileExists?: (filePath: string) => boolean;
 	} = {},
 ): MemoryHostAdapter {
-	let platform: NodeJS.Platform = opts.platform ?? "darwin";
-	let uid = opts.uid ?? 501;
-	let nowMs = opts.nowMs ?? 1_795_543_200_000;
+	const platform: NodeJS.Platform = opts.platform ?? "darwin";
+	const uid = opts.uid ?? 501;
+	const nowMs = opts.nowMs ?? 1_795_543_200_000;
 	const files = new Set<string>(opts.existingFiles ?? []);
 	const env = opts.env ?? {};
 	const homeDir = opts.homeDir ?? "/home/u";
 	const pid = opts.pid ?? 4242;
 
 	return {
-		get platform() {
-			return platform;
-		},
+		platform,
 		pid,
 		env,
 		homeDir,
 		getUid: () => uid,
 		nowMs: () => nowMs,
 		fileExists: (p) => (opts.fileExists ? opts.fileExists(p) : files.has(p)),
-		setPlatform(next) {
-			platform = next;
-		},
-		setUid(next) {
-			uid = next;
-		},
-		setNowMs(next) {
-			nowMs = next;
-		},
 		addFile(p) {
 			files.add(p);
-		},
-		removeFile(p) {
-			files.delete(p);
 		},
 	};
 }

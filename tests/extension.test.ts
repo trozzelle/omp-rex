@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createOmpRexRuntime, type OmpExtensionApi } from "../extensions/index.ts";
+import { createOmpRexTestHandle, type OmpExtensionApi } from "../extensions/index.ts";
 import { DEFAULT_CONFIG, type OmpRexConfig } from "../src/config.ts";
+import { createProcessLedger, type ProcessLedger } from "../src/process-ledger.ts";
 import type { ProcessExecResult } from "../src/rex.ts";
-import { createProcessLedger, type ProcessLedger } from "../src/state.ts";
 import {
 	createMemoryHostAdapter,
 	createMemoryRexProcessAdapter,
@@ -92,7 +92,7 @@ function makeHarness(
 			}),
 	});
 
-	const runtime = createOmpRexRuntime({
+	const handle = createOmpRexTestHandle({
 		ledger,
 		config: { ...DEFAULT_CONFIG, ...overrides.config },
 		configWarning: overrides.configWarning,
@@ -100,7 +100,7 @@ function makeHarness(
 		terminal,
 		rexProcess,
 	});
-	runtime.extension(pi);
+	handle.extension(pi);
 
 	const makeCtx = (
 		opts: { hasUI?: boolean; cwd?: string; sessionId?: string; sessionFile?: string } = {},
@@ -131,7 +131,8 @@ function makeHarness(
 	}
 
 	return {
-		runtime,
+		handle,
+		settle: handle.settle,
 		host,
 		terminal,
 		rexProcess,
@@ -194,7 +195,7 @@ describe("omp-rex extension lifecycle", () => {
 		expect((await h.runRex("status")).msg).toContain("Last report: none (invalid_session_id)");
 	});
 
-	test("preserves live report state across /reload so clear=1 still fires while config refreshes", async () => {
+	test("preserves live report state across module re-evaluation so clear=1 still fires while config refreshes", async () => {
 		const sharedLedger = createProcessLedger({
 			env: { OSC7577_TOKEN: "dummy-token-replace-me-1234" },
 			cwd: "/work/repo",
@@ -202,21 +203,83 @@ describe("omp-rex extension lifecycle", () => {
 			argv: ["bun", "/$bunfs/root/omp-darwin-arm64"],
 		});
 
-		const beforeReload = makeHarness({ ledger: sharedLedger, config: { resumeMode: "resume" } });
-		await beforeReload.emit("session_start", {}, beforeReload.makeCtx());
-		expect(beforeReload.writes).toHaveLength(1);
+		const beforeReEval = makeHarness({ ledger: sharedLedger, config: { resumeMode: "resume" } });
+		await beforeReEval.emit("session_start", {}, beforeReEval.makeCtx());
+		expect(beforeReEval.writes).toHaveLength(1);
 
-		// Simulate OMP /reload with updated config sharing the same Process Ledger.
-		const afterReload = makeHarness({ ledger: sharedLedger, config: { resumeMode: "restore" } });
-		expect((await afterReload.runRex("status")).msg).toContain("resumeMode=restore");
-		expect((await afterReload.runRex("status")).msg).toContain(
+		// Simulate module re-evaluation with updated config sharing the same Process Ledger.
+		const afterReEval = makeHarness({ ledger: sharedLedger, config: { resumeMode: "restore" } });
+		expect((await afterReEval.runRex("status")).msg).toContain("resumeMode=restore");
+		expect((await afterReEval.runRex("status")).msg).toContain(
 			`Last report: omp --resume ${SESSION_A}`,
 		);
 
-		// Switching to an ephemeral session after /reload still emits clear=1.
-		await afterReload.emit("session_switch", {}, afterReload.makeCtx({ sessionFile: "" }));
-		expect(afterReload.writes).toHaveLength(1);
-		expect(afterReload.writes[0]).toContain(":clear=1:");
+		// Switching to an ephemeral session after module re-evaluation still emits clear=1.
+		await afterReEval.emit("session_switch", {}, afterReEval.makeCtx({ sessionFile: "" }));
+		expect(afterReEval.writes).toHaveLength(1);
+		expect(afterReEval.writes[0]).toContain(":clear=1:");
+	});
+
+	test("binds both a UI and a non-UI session to the same extension instance without cross-contamination", async () => {
+		let resolveRule!: (val: ProcessExecResult) => void;
+		const rulePromise = new Promise<ProcessExecResult>((r) => {
+			resolveRule = r;
+		});
+		const h = makeHarness({
+			token: "dummy-token-replace-me-1234",
+			rexBlock: "blk_shared",
+			execRex: (_bin, args) =>
+				args[0] === "config" ? rulePromise : { ok: true, stdout: '{"records":[]}' },
+		});
+
+		// Bind a second OmpExtensionApi (representing a subagent / non-UI session) to the same extension function.
+		const subHandlers = new Map<string, Array<(...args: any[]) => any>>();
+		const subPi: OmpExtensionApi = {
+			on(event, fn) {
+				const list = subHandlers.get(event) ?? [];
+				list.push(fn);
+				subHandlers.set(event, list);
+			},
+			registerCommand() {},
+		};
+		h.handle.extension(subPi);
+
+		async function emitSub(event: string, payload: any, ctx: any) {
+			const list = subHandlers.get(event) ?? [];
+			let last: any;
+			for (const fn of list) last = await fn(payload, ctx);
+			return last;
+		}
+
+		const uiCtx = h.makeCtx({ hasUI: true, sessionId: SESSION_A });
+		const subCtx = h.makeCtx({ hasUI: false, sessionId: SESSION_B, sessionFile: "" });
+
+		// Start UI session report (in-flight awaiting Rex rule query), then fire non-UI session events.
+		const uiStart = h.emit("session_start", {}, uiCtx);
+		await emitSub("session_start", {}, subCtx);
+		await emitSub("session_switch", {}, subCtx);
+		await emitSub("agent_end", {}, subCtx);
+		expect(await emitSub("before_agent_start", { systemPrompt: ["sub"] }, subCtx)).toBeUndefined();
+
+		// Completing the rule query must still emit the UI session's report.
+		resolveRule({ ok: true, stdout: JSON.stringify({ resume_rules: [] }) });
+		await uiStart;
+		expect(h.writes).toHaveLength(1);
+		expect((await h.runRex("status", uiCtx)).msg).toContain(`Last report: omp --resume ${SESSION_A}`);
+
+		// Subsequent non-UI session events must not emit clear=1 or clobber UI report state.
+		await emitSub("session_switch", {}, subCtx);
+		await emitSub("agent_start", {}, subCtx);
+		expect(h.writes).toHaveLength(1);
+		const status = (await h.runRex("status", uiCtx)).msg;
+		expect(status).toContain(`Last report: omp --resume ${SESSION_A}`);
+		expect(status).not.toContain("Last skip:");
+
+		// UI session still receives Rex Session Context while non-UI session does not.
+		const uiPrompt = await h.emit("before_agent_start", { systemPrompt: ["ui"] }, uiCtx);
+		expect(uiPrompt.systemPrompt).toHaveLength(2);
+		expect(uiPrompt.systemPrompt[1]).toContain("REX_BLOCK=blk_shared");
+		expect(await emitSub("before_agent_start", { systemPrompt: ["sub"] }, subCtx)).toBeUndefined();
 	});
 
 	test("ignores subagent / non-UI sessions completely and respects sessionContext=false", async () => {
@@ -270,11 +333,11 @@ describe("omp-rex extension lifecycle", () => {
 		});
 		const ctx = h.makeCtx();
 		await h.emit("session_start", { type: "session_start" }, ctx);
-		await h.runtime.programResume.settle();
+		await h.settle();
 		expect(h.notifications.some((n) => n.msg.includes("no_rule"))).toBe(true);
 	});
 
-	test("retries trust verification after empty initial query or error and latches once delivered", async () => {
+	test("retries trust verification after empty query, error, thrown rejection, or missing notify and latches once delivered", async () => {
 		let recordCalls = 0;
 		const h = makeHarness({
 			token: "dummy-token-replace-me-1234",
@@ -286,6 +349,7 @@ describe("omp-rex extension lifecycle", () => {
 				recordCalls++;
 				if (recordCalls === 1) return { ok: true, stdout: JSON.stringify({ records: [] }) };
 				if (recordCalls === 2) return { ok: false, error: "rex_timeout" };
+				if (recordCalls === 3) return Promise.reject(new Error("transient_ipc_failure"));
 				return {
 					ok: true,
 					stdout: JSON.stringify({
@@ -298,24 +362,155 @@ describe("omp-rex extension lifecycle", () => {
 			},
 		});
 		const ctx = h.makeCtx();
+		const ctxWithoutNotify = { ...h.makeCtx(), ui: undefined };
 
+		// 1: empty records -> retries.
 		await h.emit("session_start", {}, ctx);
-		await h.runtime.programResume.settle();
+		await h.settle();
 		expect(h.notifications).toHaveLength(0);
 
+		// 2: rex error result -> retries.
 		await h.emit("session_switch", {}, ctx);
-		await h.runtime.programResume.settle();
+		await h.settle();
 		expect(h.notifications).toHaveLength(0);
 
+		// 3: thrown rejection caught by .catch() -> retries.
 		await h.emit("session_switch", {}, ctx);
-		await h.runtime.programResume.settle();
+		await h.settle();
+		expect(h.notifications).toHaveLength(0);
+
+		// 4: untrusted record with no notify callback -> does not latch, retries later.
+		await h.emit("session_switch", {}, ctxWithoutNotify);
+		await h.settle();
+		expect(h.notifications).toHaveLength(0);
+
+		// 5: untrusted record with notify callback -> delivers warning and latches.
+		await h.emit("session_switch", {}, ctx);
+		await h.settle();
 		expect(h.notifications).toHaveLength(1);
 		expect(h.notifications[0].msg).toContain("no_rule");
 
 		// Once latched, subsequent reports do not re-query.
 		await h.emit("session_switch", {}, ctx);
-		await h.runtime.programResume.settle();
-		expect(recordCalls).toBe(3);
+		await h.settle();
+		expect(recordCalls).toBe(5);
+	});
+
+	test("latches trust verification when Rex reports a trusted record so it is not re-queried", async () => {
+		let recordCalls = 0;
+		const h = makeHarness({
+			token: "dummy-token-replace-me-1234",
+			rexBlock: "blk_1",
+			execRex: (_bin, args) => {
+				if (args[0] === "config") {
+					return { ok: true, stdout: JSON.stringify({ resume_rules: [] }) };
+				}
+				recordCalls++;
+				return {
+					ok: true,
+					stdout: JSON.stringify({
+						records: [{ owner: { pid: 4242 }, chosen: true, trusted: true, rule: "omp" }],
+					}),
+				};
+			},
+		});
+		const ctx = h.makeCtx();
+
+		await h.emit("session_start", {}, ctx);
+		await h.settle();
+		expect(recordCalls).toBe(1);
+		expect(h.notifications).toHaveLength(0);
+
+		await h.emit("session_switch", {}, ctx);
+		await h.settle();
+		expect(recordCalls).toBe(1);
+		expect(h.notifications).toHaveLength(0);
+	});
+
+	test("emits clear=1 when a refreshed rule now refuses a previously reported launch flag", async () => {
+		let refuseYolo = false;
+		const h = makeHarness({
+			token: "dummy-token-replace-me-1234",
+			argv: ["--yolo"],
+			execRex: (_bin, args) => {
+				if (args[0] === "config") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							resume_rules: [
+								{
+									name: "omp",
+									rule: {
+										command: ["omp", ["--resume", "--restore"], { match: "uuid" }],
+										flags: { "--yolo": refuseYolo ? "refuse" : "keep" },
+									},
+								},
+							],
+						}),
+					};
+				}
+				return { ok: true, stdout: '{"records":[]}' };
+			},
+		});
+		const ctx = h.makeCtx();
+
+		await h.emit("session_start", {}, ctx);
+		expect(h.writes).toHaveLength(1);
+		expect(h.writes[0]).not.toContain(":clear=1:");
+
+		refuseYolo = true;
+		expect(await h.runRex("report", ctx)).toEqual({
+			msg: "Skipped: rex_rule_refuses_flag:--yolo",
+			level: "warning",
+		});
+		expect(h.writes).toHaveLength(2);
+		expect(h.writes[1]).toContain(":clear=1:");
+		expect((await h.runRex("status", ctx)).msg).toContain(
+			"Last report: none (rex_rule_refuses_flag:--yolo)",
+		);
+	});
+
+	test("leaves hasReported true when clear=1 write fails so a later clear still fires", async () => {
+		const h = makeHarness({ token: "dummy-token-replace-me-1234" });
+		await h.emit("session_start", {}, h.makeCtx());
+		expect(h.writes).toHaveLength(1);
+
+		// Simulate terminal write failure during clear attempt on switch to ephemeral session.
+		h.terminal.setAllowWrite(false);
+		await h.emit("session_switch", {}, h.makeCtx({ sessionFile: "" }));
+		expect(h.writes).toHaveLength(1);
+		const statusAfterFailedClear = (await h.runRex("status")).msg;
+		expect(statusAfterFailedClear).toContain(`Last report: omp --resume ${SESSION_A}`);
+		expect(statusAfterFailedClear).toContain("Last skip: ephemeral_session");
+
+		// Once terminal writes recover, switching to ephemeral emits clear=1 because hasReported stayed true.
+		h.terminal.setAllowWrite(true);
+		await h.emit("session_switch", {}, h.makeCtx({ sessionFile: "" }));
+		expect(h.writes).toHaveLength(2);
+		expect(h.writes[1]).toContain(":clear=1:");
+		expect((await h.runRex("status")).msg).toContain("Last report: none (ephemeral_session)");
+	});
+
+	test("renders 'Skipped: superseded' when /rex report is superseded by a newer session switch", async () => {
+		let resolveManualRule!: (val: ProcessExecResult) => void;
+		const manualRulePromise = new Promise<ProcessExecResult>((r) => {
+			resolveManualRule = r;
+		});
+		const h = makeHarness({
+			token: "dummy-token-replace-me-1234",
+			execRex: (_bin, args) =>
+				args[0] === "config" ? manualRulePromise : { ok: true, stdout: '{"records":[]}' },
+		});
+
+		const manualReport = h.runRex("report", h.makeCtx({ sessionId: SESSION_A }));
+		const newerSwitch = h.emit("session_switch", {}, h.makeCtx({ sessionId: SESSION_B }));
+		resolveManualRule({ ok: true, stdout: JSON.stringify({ resume_rules: [] }) });
+
+		const manualNotification = await manualReport;
+		await newerSwitch;
+		expect(manualNotification).toEqual({ msg: "Skipped: superseded", level: "warning" });
+		expect(h.writes).toHaveLength(1);
+		expect((await h.runRex("status")).msg).toContain(`Last report: omp --resume ${SESSION_B}`);
 	});
 
 	test("drops stale session_start report when session_switch to ephemeral occurs during async rule fetch", async () => {

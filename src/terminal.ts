@@ -1,6 +1,6 @@
 import fs from "node:fs";
 
-export type TerminalWriteSink = (sequence: string) => boolean;
+type TerminalWriteSink = (sequence: string) => boolean;
 
 export interface TerminalPort {
 	isInteractiveTty(): boolean;
@@ -13,7 +13,7 @@ function sleepSync(ms: number): void {
 	if (ms > 0) Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
 }
 
-export function hasInteractiveTty(): boolean {
+function hasInteractiveTty(): boolean {
 	return Boolean(process.stdout.isTTY || process.stderr.isTTY);
 }
 

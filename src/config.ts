@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { SESSION_ENV_VARS } from "./state.ts";
+import { SESSION_ENV_VARS } from "./process-ledger.ts";
 
 export type ResumeMode = "resume" | "restore";
 

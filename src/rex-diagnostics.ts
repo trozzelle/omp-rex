@@ -1,6 +1,6 @@
+import type { TokenStatus } from "./process-ledger.ts";
 import type { NotifyLevel, ProgramResume, SessionTarget } from "./program-resume.ts";
 import type { RexClient, RuleVariant } from "./rex.ts";
-import type { TokenStatus } from "./state.ts";
 
 export interface DiagnosticsNotification {
 	readonly message: string;
@@ -8,8 +8,8 @@ export interface DiagnosticsNotification {
 }
 
 export interface RexDiagnosticsDeps {
-	readonly programResume: ProgramResume;
-	readonly rex: RexClient;
+	readonly programResume: Pick<ProgramResume, "report" | "inspect">;
+	readonly rex: Pick<RexClient, "renderRule" | "writeRuleFile">;
 }
 
 function formatTokenStatus(status: TokenStatus): string {
@@ -87,7 +87,7 @@ export async function runRexDiagnostics(
 		};
 	}
 
-	const status = await programResume.inspect({ live: true });
+	const status = await programResume.inspect();
 	const lines: string[] = [
 		"omp-rex status",
 		`  REX_BLOCK: ${status.rexBlock ?? "(unset)"}`,
@@ -109,10 +109,10 @@ export async function runRexDiagnostics(
 		);
 	}
 
-	if (!status.activeRule.ok) {
-		lines.push(`  Rex rule: unavailable (${status.activeRule.error})`);
-	} else if (status.activeRule.rule) {
-		const rule = status.activeRule.rule;
+	if (!status.trustRule.ok) {
+		lines.push(`  Rex rule: unavailable (${status.trustRule.error})`);
+	} else if (status.trustRule.rule) {
+		const rule = status.trustRule.rule;
 		lines.push(
 			`  Rex rule: ${rule.hasFlagsTable ? `full (${Object.keys(rule.flags).length} flags)` : "minimal (no flags)"}`,
 		);

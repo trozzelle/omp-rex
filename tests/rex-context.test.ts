@@ -1,10 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { createRexClient } from "../src/rex.ts";
+import { createRexClient, isValidRexBlock } from "../src/rex.ts";
 import {
 	REX_CONTEXT_MARKER,
 	appendRexContext,
 	buildRexContextBlock,
-	isValidRexBlock,
 } from "../src/rex-context.ts";
 
 describe("REX_BLOCK validation", () => {
