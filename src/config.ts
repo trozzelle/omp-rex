@@ -1,8 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { SESSION_ENV_VARS } from "./state.ts";
 
 export type ResumeMode = "resume" | "restore";
+
+const KNOWN_SESSION_ENV_VARS = new Set<string>(SESSION_ENV_VARS);
 
 export interface OmpRexConfig {
 	resumeMode: ResumeMode;
@@ -26,13 +29,24 @@ export function resolveConfigPath(
 
 export function loadConfig(configPath?: string): { config: OmpRexConfig; warning?: string } {
 	const target = configPath ?? resolveConfigPath();
-	if (!fs.existsSync(target)) {
-		return { config: { ...DEFAULT_CONFIG, allowEnvVars: [] } };
+
+	let rawText: string;
+	try {
+		rawText = fs.readFileSync(target, "utf8");
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException | null)?.code;
+		if (code === "ENOENT") {
+			return { config: { ...DEFAULT_CONFIG, allowEnvVars: [] } };
+		}
+		return {
+			config: { ...DEFAULT_CONFIG, allowEnvVars: [] },
+			warning: `Failed to read config ${target}: ${err instanceof Error ? err.message : String(err)}`,
+		};
 	}
 
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(fs.readFileSync(target, "utf8"));
+		parsed = JSON.parse(rawText);
 	} catch (err) {
 		return {
 			config: { ...DEFAULT_CONFIG, allowEnvVars: [] },
@@ -48,12 +62,43 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 	}
 
 	const obj = parsed as Record<string, unknown>;
-	const resumeMode: ResumeMode = obj.resumeMode === "restore" ? "restore" : "resume";
-	const sessionContext =
-		typeof obj.sessionContext === "boolean" ? obj.sessionContext : DEFAULT_CONFIG.sessionContext;
-	const allowEnvVars = Array.isArray(obj.allowEnvVars)
-		? obj.allowEnvVars.filter((v): v is string => typeof v === "string" && v.length > 0)
-		: [];
+	const warnings: string[] = [];
 
-	return { config: { resumeMode, sessionContext, allowEnvVars } };
+	let resumeMode: ResumeMode = DEFAULT_CONFIG.resumeMode;
+	if (obj.resumeMode === "resume" || obj.resumeMode === "restore") {
+		resumeMode = obj.resumeMode;
+	} else if (obj.resumeMode !== undefined) {
+		warnings.push(
+			`invalid resumeMode ${JSON.stringify(obj.resumeMode)} (expected "resume" or "restore")`,
+		);
+	}
+
+	let sessionContext = DEFAULT_CONFIG.sessionContext;
+	if (typeof obj.sessionContext === "boolean") {
+		sessionContext = obj.sessionContext;
+	} else if (obj.sessionContext !== undefined) {
+		warnings.push("sessionContext must be a boolean");
+	}
+
+	const allowEnvVars: string[] = [];
+	if (obj.allowEnvVars !== undefined) {
+		if (!Array.isArray(obj.allowEnvVars)) {
+			warnings.push("allowEnvVars must be an array of env var names");
+		} else {
+			for (const entry of obj.allowEnvVars) {
+				if (typeof entry !== "string" || entry.length === 0) {
+					warnings.push(`ignored invalid allowEnvVars entry ${JSON.stringify(entry)}`);
+					continue;
+				}
+				if (!KNOWN_SESSION_ENV_VARS.has(entry)) {
+					warnings.push(`unrecognized allowEnvVars entry ${JSON.stringify(entry)}`);
+				}
+				allowEnvVars.push(entry);
+			}
+		}
+	}
+
+	return warnings.length > 0
+		? { config: { resumeMode, sessionContext, allowEnvVars }, warning: warnings.join("; ") }
+		: { config: { resumeMode, sessionContext, allowEnvVars } };
 }

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -40,10 +41,11 @@ export function generateRexRuleLua(variant: RuleVariant = "full"): string {
 	return `${lines.join("\n")}\n`;
 }
 
-function normalizeArity(raw: unknown): FlagValuesArity {
+function normalizeArity(raw: unknown): FlagValuesArity | null {
+	if (raw === undefined || raw === null || raw === 0 || raw === "0") return 0;
 	if (raw === 1 || raw === "1") return 1;
 	if (raw === "optional") return "optional";
-	return 0;
+	return null;
 }
 
 function parseFlagRuleEntry(raw: unknown): ActiveRexFlagRule | null {
@@ -51,14 +53,40 @@ function parseFlagRuleEntry(raw: unknown): ActiveRexFlagRule | null {
 		return { action: raw, values: 0 };
 	}
 	if (raw && typeof raw === "object") {
+		if (Array.isArray(raw)) {
+			const action = raw[0];
+			if (action === "keep" || action === "drop") {
+				return { action, values: 0 };
+			}
+			return null;
+		}
 		const obj = raw as Record<string, unknown>;
 		// Rex serializes Lua tables like `{ "keep", values = 1 }` with key `"1"`.
-		const action = obj["1"] ?? obj.action ?? obj.mode ?? (Array.isArray(raw) ? raw[0] : undefined);
-		if (action === "keep" || action === "drop") {
-			return { action, values: normalizeArity(obj.values) };
+		const action = obj["1"] ?? obj.action ?? obj.mode;
+		const values = normalizeArity(obj.values);
+		if ((action === "keep" || action === "drop") && values !== null) {
+			return { action, values };
 		}
 	}
 	return null;
+}
+
+function parseAllowedVerbs(rawCommand: unknown): Array<"--resume" | "--restore"> | undefined {
+	if (!Array.isArray(rawCommand) || rawCommand.length < 2) return undefined;
+	const verbSlot = rawCommand[1];
+	const candidates = Array.isArray(verbSlot)
+		? verbSlot
+		: typeof verbSlot === "string"
+			? [verbSlot]
+			: null;
+	if (!candidates) return undefined;
+	const verbs: Array<"--resume" | "--restore"> = [];
+	for (const v of candidates) {
+		if ((v === "--resume" || v === "--restore") && !verbs.includes(v)) {
+			verbs.push(v);
+		}
+	}
+	return verbs;
 }
 
 export function parseRexConfigCheckJson(rawJson: string): ActiveRexRule | null {
@@ -92,9 +120,16 @@ export function parseRexConfigCheckJson(rawJson: string): ActiveRexRule | null {
 		ompEntry.rule && typeof ompEntry.rule === "object"
 			? (ompEntry.rule as Record<string, unknown>)
 			: ompEntry;
+	if (ompEntry.enabled === false || nestedRule.enabled === false) {
+		return null;
+	}
+
+	const allowedVerbs = parseAllowedVerbs(nestedRule.command);
 	const rawFlags = nestedRule.flags;
 	if (!rawFlags || typeof rawFlags !== "object" || Object.keys(rawFlags as object).length === 0) {
-		return { hasFlagsTable: false, flags: {} };
+		return allowedVerbs !== undefined
+			? { hasFlagsTable: false, flags: {}, allowedVerbs }
+			: { hasFlagsTable: false, flags: {} };
 	}
 
 	const flags: Record<string, ActiveRexFlagRule> = {};
@@ -102,12 +137,25 @@ export function parseRexConfigCheckJson(rawJson: string): ActiveRexRule | null {
 		const parsed = parseFlagRuleEntry(v);
 		if (parsed) flags[k] = parsed;
 	}
-	return { hasFlagsTable: Object.keys(flags).length > 0, flags };
+	return allowedVerbs !== undefined
+		? { hasFlagsTable: true, flags, allowedVerbs }
+		: { hasFlagsTable: true, flags };
 }
 
-export function detectRuleDrift(active: ActiveRexRule): string[] {
-	if (!active.hasFlagsTable) return [];
+const SPEC_BY_NAME = new Map(OMP_FLAG_SPECS.map((s) => [s.name, s]));
+
+export function detectRuleDrift(
+	active: ActiveRexRule,
+	resumeMode?: "resume" | "restore",
+): string[] {
 	const diffs: string[] = [];
+	if (active.allowedVerbs !== undefined) {
+		const requiredVerb = resumeMode === "restore" ? "--restore" : "--resume";
+		if (!active.allowedVerbs.includes(requiredVerb)) {
+			diffs.push(`command does not permit ${requiredVerb}`);
+		}
+	}
+	if (!active.hasFlagsTable) return diffs;
 	for (const spec of OMP_FLAG_SPECS) {
 		if (spec.category === "refuse") continue;
 		const live = active.flags[spec.name];
@@ -115,26 +163,99 @@ export function detectRuleDrift(active: ActiveRexRule): string[] {
 			diffs.push(`missing ${spec.name} in Rex rule`);
 		} else if (live.values !== spec.values) {
 			diffs.push(`${spec.name} arity differs (rule=${live.values}, catalog=${spec.values})`);
+		} else if (spec.category === "drop" && live.action === "keep") {
+			diffs.push(`${spec.name} action differs (rule=keep, catalog=drop)`);
+		}
+	}
+	for (const flagName of Object.keys(active.flags)) {
+		const spec = SPEC_BY_NAME.get(flagName);
+		if (!spec) {
+			diffs.push(`extra unknown flag ${flagName} in Rex rule`);
+		} else if (spec.category === "refuse") {
+			diffs.push(`refused flag ${flagName} should not be in Rex rule`);
 		}
 	}
 	return diffs;
+}
+
+export function resolveRexConfigDir(
+	env: NodeJS.ProcessEnv = process.env,
+	homeDir: string = os.homedir(),
+): string {
+	return env.XDG_CONFIG_HOME && env.XDG_CONFIG_HOME.startsWith("/")
+		? path.join(env.XDG_CONFIG_HOME, "rex")
+		: path.join(homeDir, ".config", "rex");
 }
 
 export function resolveRexRuleFilePath(
 	env: NodeJS.ProcessEnv = process.env,
 	homeDir: string = os.homedir(),
 ): string {
-	const base =
-		env.XDG_CONFIG_HOME && env.XDG_CONFIG_HOME.startsWith("/")
-			? path.join(env.XDG_CONFIG_HOME, "rex")
-			: path.join(homeDir, ".config", "rex");
-	return path.join(base, "omp-resume.lua");
+	return path.join(resolveRexConfigDir(env, homeDir), "omp-resume.lua");
 }
 
 export function writeRexRuleFile(variant: RuleVariant, targetPath?: string): string {
 	const dest = targetPath ?? resolveRexRuleFilePath();
-	fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
-	fs.writeFileSync(dest, generateRexRuleLua(variant), { encoding: "utf8", mode: 0o600 });
-	fs.chmodSync(dest, 0o600);
-	return dest;
+	const dir = path.dirname(dest);
+	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+
+	try {
+		const existing = fs.lstatSync(dest);
+		if (existing.isSymbolicLink()) {
+			throw new Error(`Refusing to overwrite symlink: ${dest}`);
+		}
+		if (!existing.isFile()) {
+			throw new Error(`Refusing to overwrite non-regular file: ${dest}`);
+		}
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+			throw err;
+		}
+	}
+
+	const content = Buffer.from(generateRexRuleLua(variant), "utf8");
+	const tmpPath = path.join(
+		dir,
+		`.${path.basename(dest)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+	);
+	const flags =
+		fs.constants.O_WRONLY |
+		fs.constants.O_CREAT |
+		fs.constants.O_EXCL |
+		(fs.constants.O_NOFOLLOW ?? 0);
+
+	let fd: number | null = null;
+	let renamed = false;
+	try {
+		fd = fs.openSync(tmpPath, flags, 0o600);
+		fs.fchmodSync(fd, 0o600);
+		let offset = 0;
+		while (offset < content.length) {
+			const written = fs.writeSync(fd, content, offset, content.length - offset);
+			if (written <= 0) {
+				throw new Error(`Short write while writing Rex rule temp file: ${tmpPath}`);
+			}
+			offset += written;
+		}
+		fs.closeSync(fd);
+		fd = null;
+		fs.renameSync(tmpPath, dest);
+		renamed = true;
+		return dest;
+	} finally {
+		if (fd !== null) {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Best-effort cleanup.
+			}
+		}
+		if (!renamed) {
+			try {
+				fs.unlinkSync(tmpPath);
+			} catch {
+				// Best-effort cleanup.
+			}
+		}
+	}
 }

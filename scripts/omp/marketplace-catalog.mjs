@@ -35,7 +35,16 @@ export function buildCatalog({ version, ref, sha }) {
 	};
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
+function isMainModule() {
+	if (!process.argv[1]) return false;
+	try {
+		return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+	} catch {
+		return false;
+	}
+}
+
+if (isMainModule()) {
 	const { values } = parseArgs({
 		options: {
 			version: { type: "string" },

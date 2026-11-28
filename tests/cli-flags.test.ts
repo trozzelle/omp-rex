@@ -92,6 +92,14 @@ describe("filterLaunchArgsForResume (full catalog)", () => {
 			}),
 		);
 		expect(globalBunInstall.ok).toBe(true);
+
+		const symlinkedCompiledBinary = filterLaunchArgsForResume(
+			baseParams(["--model", "opus"], {
+				launchExecBasename: "omp-darwin-arm64",
+				rawArgv: ["bun", "/$bunfs/root/omp-darwin-arm64", "--model", "opus"],
+			}),
+		);
+		expect(symlinkedCompiledBinary.ok).toBe(true);
 	});
 
 	test("skips when sessionCwd differs from launchCwd and a kept path flag is relative", () => {
@@ -107,6 +115,41 @@ describe("filterLaunchArgsForResume (full catalog)", () => {
 			baseParams(["-e", "/abs/ext.ts"], { sessionCwd: "/work/other" }),
 		);
 		expect(res.ok).toBe(true);
+	});
+
+	test("fails closed on relative --cwd, relative path flags combined with --cwd, and relative --skills", () => {
+		const relCwdSame = filterLaunchArgsForResume(baseParams(["--cwd", "./sub"]));
+		expect(relCwdSame.ok).toBe(false);
+		if (!relCwdSame.ok) expect(relCwdSame.reason).toBe("relative_flag_cwd_mismatch");
+
+		const absCwdRelExt = filterLaunchArgsForResume(
+			baseParams(["--cwd", "/work/other", "-e", "./ext.ts"]),
+		);
+		expect(absCwdRelExt.ok).toBe(false);
+		if (!absCwdRelExt.ok) expect(absCwdRelExt.reason).toBe("relative_flag_cwd_mismatch");
+
+		const relSkillsOnCwdChange = filterLaunchArgsForResume(
+			baseParams(["--skills", "./skills"], { sessionCwd: "/work/other" }),
+		);
+		expect(relSkillsOnCwdChange.ok).toBe(false);
+		if (!relSkillsOnCwdChange.ok) {
+			expect(relSkillsOnCwdChange.reason).toBe("relative_flag_cwd_mismatch");
+		}
+
+		const absCwdAndExt = filterLaunchArgsForResume(
+			baseParams(["--cwd", "/work/other", "-e", "/abs/ext.ts", "--skills", "/abs/skills"]),
+		);
+		expect(absCwdAndExt.ok).toBe(true);
+		if (absCwdAndExt.ok) {
+			expect(absCwdAndExt.flags).toEqual([
+				"--cwd",
+				"/work/other",
+				"-e",
+				"/abs/ext.ts",
+				"--skills",
+				"/abs/skills",
+			]);
+		}
 	});
 
 	test("enforces env guards with allowEnvVars override and --profile exemption", () => {
@@ -167,5 +210,126 @@ describe("filterLaunchArgsForResume (full catalog)", () => {
 	test("catalog has no duplicate flag names", () => {
 		const names = OMP_FLAG_SPECS.map((s) => s.name);
 		expect(new Set(names).size).toBe(names.length);
+	});
+
+	test("cannot bypass refused flags or mismatch arity via misconfigured active Rex rule", () => {
+		const badRule: ActiveRexRule = {
+			hasFlagsTable: true,
+			flags: {
+				"--yolo": { action: "keep", values: 1 },
+			},
+		};
+
+		const bypassAttempt = filterLaunchArgsForResume(
+			baseParams(["--yolo", "--api-key", "sk-secret"], { activeRule: badRule }),
+		);
+		expect(bypassAttempt.ok).toBe(false);
+		if (!bypassAttempt.ok) expect(bypassAttempt.reason).toBe("refused_flag:--api-key");
+
+		const arityMismatch = filterLaunchArgsForResume(
+			baseParams(["--yolo"], { activeRule: badRule }),
+		);
+		expect(arityMismatch.ok).toBe(false);
+		if (!arityMismatch.ok) {
+			expect(arityMismatch.reason).toBe("flag_arity_mismatch_in_rex_rule:--yolo");
+		}
+	});
+
+	test("never allows active Rex rule to promote catalog drop flags to keep", () => {
+		const promoteRule: ActiveRexRule = {
+			hasFlagsTable: true,
+			flags: {
+				"--fork": { action: "keep", values: 1 },
+				"--continue": { action: "keep", values: 0 },
+				"--resume": { action: "keep", values: "optional" },
+				"--model": { action: "keep", values: 1 },
+			},
+		};
+		const res = filterLaunchArgsForResume(
+			baseParams(["--fork", "old-id", "--continue", "--resume", "other-id", "--model", "opus"], {
+				activeRule: promoteRule,
+			}),
+		);
+		expect(res.ok).toBe(true);
+		if (res.ok) {
+			expect(res.flags).toEqual(["--model", "opus"]);
+		}
+	});
+
+	test("rejects --flag=val on boolean (values: 0) flags and does not set hasNoTools for --no-tools=false", () => {
+		const yoloEq = filterLaunchArgsForResume(baseParams(["--yolo=false"]));
+		expect(yoloEq.ok).toBe(false);
+		if (!yoloEq.ok) expect(yoloEq.reason).toBe("unexpected_flag_value:--yolo");
+
+		const noToolsEq = filterLaunchArgsForResume(baseParams(["--no-tools=false"]));
+		expect(noToolsEq.ok).toBe(false);
+		expect(noToolsEq.hasNoTools).toBe(false);
+		if (!noToolsEq.ok) expect(noToolsEq.reason).toBe("unexpected_flag_value:--no-tools");
+	});
+
+	test("rejects dangling values: 1 flags at end of argv", () => {
+		for (const [args, expected] of [
+			[["--model"], "missing_flag_value:--model"],
+			[["-e"], "missing_flag_value:-e"],
+			[["--profile"], "missing_flag_value:--profile"],
+		] as const) {
+			const res = filterLaunchArgsForResume(baseParams([...args]));
+			expect(res.ok).toBe(false);
+			if (!res.ok) expect(res.reason).toBe(expected);
+		}
+	});
+
+	test("does not exempt OMP_PROFILE/PI_PROFILE when --profile is empty, missing value, or dropped by activeRule", () => {
+		const emptyEq = filterLaunchArgsForResume(
+			baseParams(["--profile="], {
+				launchEnvFlags: { ...EMPTY_ENV, OMP_PROFILE: true },
+			}),
+		);
+		expect(emptyEq.ok).toBe(false);
+		if (!emptyEq.ok) expect(emptyEq.reason).toBe("env_override_set:OMP_PROFILE");
+
+		const emptyArg = filterLaunchArgsForResume(
+			baseParams(["--profile", ""], {
+				launchEnvFlags: { ...EMPTY_ENV, PI_PROFILE: true },
+			}),
+		);
+		expect(emptyArg.ok).toBe(false);
+		if (!emptyArg.ok) expect(emptyArg.reason).toBe("env_override_set:PI_PROFILE");
+
+		const dangling = filterLaunchArgsForResume(
+			baseParams(["--profile"], {
+				launchEnvFlags: { ...EMPTY_ENV, OMP_PROFILE: true },
+			}),
+		);
+		expect(dangling.ok).toBe(false);
+		if (!dangling.ok) expect(dangling.reason).toBe("missing_flag_value:--profile");
+
+		const droppedByRule: ActiveRexRule = {
+			hasFlagsTable: true,
+			flags: {
+				"--profile": { action: "drop", values: 1 },
+			},
+		};
+		const dropped = filterLaunchArgsForResume(
+			baseParams(["--profile", "work"], {
+				launchEnvFlags: { ...EMPTY_ENV, OMP_PROFILE: true },
+				activeRule: droppedByRule,
+			}),
+		);
+		expect(dropped.ok).toBe(false);
+		if (!dropped.ok) expect(dropped.reason).toBe("env_override_set:OMP_PROFILE");
+	});
+
+	test("stops flag and subcommand parsing at the -- separator", () => {
+		const afterSep = filterLaunchArgsForResume(
+			baseParams(["--model", "opus", "--", "--api-key", "sk-secret", "--no-tools"]),
+		);
+		expect(afterSep.ok).toBe(true);
+		expect(afterSep.hasNoTools).toBe(false);
+		if (afterSep.ok) expect(afterSep.flags).toEqual(["--model", "opus"]);
+
+		const subcmdAfterSep = filterLaunchArgsForResume(baseParams(["--", "models", "find"]));
+		expect(subcmdAfterSep.ok).toBe(true);
+		if (subcmdAfterSep.ok) expect(subcmdAfterSep.flags).toEqual([]);
 	});
 });

@@ -38,7 +38,7 @@ timeout_s = float(sys.argv[6])
 omp_args = json.loads(sys.argv[7])
 
 env = os.environ.copy()
-for k in ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMUX", "STY", "SCRIPT"]:
+for k in ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "PI_CONFIG_FILES", "OMP_PROFILE", "PI_PROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMUX", "STY", "SCRIPT"]:
     env.pop(k, None)
 env["HOME"] = home
 env["OSC7577_TOKEN"] = token
@@ -60,9 +60,16 @@ os.close(slave)
 buf = bytearray()
 start = time.monotonic()
 sent_sig = False
+osc_seen_at = None
 while True:
     elapsed = time.monotonic() - start
-    if not sent_sig and sig_ms > 0 and elapsed * 1000 >= sig_ms:
+    if osc_seen_at is None and b"\\x1b]7577;" in buf:
+        osc_seen_at = elapsed
+    should_signal = (
+        (osc_seen_at is not None and elapsed - osc_seen_at >= 0.15)
+        or (sig_ms > 0 and elapsed * 1000 >= sig_ms)
+    )
+    if not sent_sig and should_signal:
         sent_sig = True
         sig = signal.SIGTERM if sig_name == "SIGTERM" else signal.SIGHUP
         try:
