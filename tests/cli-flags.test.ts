@@ -75,10 +75,23 @@ describe("filterLaunchArgsForResume (full catalog)", () => {
 		}
 	});
 
-	test("skips dev launches where exec basename is not omp", () => {
-		const res = filterLaunchArgsForResume(baseParams([], { launchExecBasename: "bun" }));
-		expect(res.ok).toBe(false);
-		if (!res.ok) expect(res.reason).toBe("program_not_omp");
+	test("skips dev launches where exec is bun cli.ts, but accepts bun global omp installs", () => {
+		const devRun = filterLaunchArgsForResume(
+			baseParams([], {
+				launchExecBasename: "bun",
+				rawArgv: ["bun", "/work/cli.ts"],
+			}),
+		);
+		expect(devRun.ok).toBe(false);
+		if (!devRun.ok) expect(devRun.reason).toBe("program_not_omp");
+
+		const globalBunInstall = filterLaunchArgsForResume(
+			baseParams(["--model", "opus"], {
+				launchExecBasename: "bun",
+				rawArgv: ["bun", "/home/u/.bun/bin/omp", "--model", "opus"],
+			}),
+		);
+		expect(globalBunInstall.ok).toBe(true);
 	});
 
 	test("skips when sessionCwd differs from launchCwd and a kept path flag is relative", () => {

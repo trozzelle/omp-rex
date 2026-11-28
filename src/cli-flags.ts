@@ -187,6 +187,18 @@ function isRelativePathValue(value: string): boolean {
 	return value.length > 0 && !value.startsWith("/") && !value.startsWith("~");
 }
 
+function isOmpExecutable(launchExecBasename: string, rawArgv: string[]): boolean {
+	if (launchExecBasename === "omp") return true;
+	if (launchExecBasename === "bun" && rawArgv.length >= 2) {
+		const entry = rawArgv[1];
+		const base = path.basename(entry);
+		if (base === "omp" || base.startsWith("omp-") || entry.includes("@oh-my-pi/pi-coding-agent")) {
+			return true;
+		}
+	}
+	return false;
+}
+
 function canonicalizePath(p: string): string {
 	try {
 		return fs.realpathSync(p);
@@ -272,7 +284,7 @@ export function filterLaunchArgsForResume(params: {
 		}
 	}
 
-	if (launchExecBasename !== "omp") {
+	if (!isOmpExecutable(launchExecBasename, rawArgv)) {
 		return { ok: false, reason: "program_not_omp", hasNoTools, inlinePromptWarning };
 	}
 
