@@ -18,7 +18,12 @@ import {
 	writeRexRuleFile,
 	type RuleVariant,
 } from "../src/rex-rule.ts";
-import { getOrInitState, nextMonotonicTime, type OmpRexState } from "../src/state.ts";
+import {
+	getOrInitState,
+	nextMonotonicTime,
+	type OmpRexState,
+	type ResumeReportRecord,
+} from "../src/state.ts";
 import { hasInteractiveTty, writeOscAtomic, type TerminalWriteSink } from "../src/terminal.ts";
 
 // Capture and scrub OSC7577_TOKEN immediately at module evaluation time.
@@ -66,16 +71,52 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 		const persistRuleFile = deps.writeRuleFile ?? ((v) => writeRexRuleFile(v));
 
 		let cachedRule: ActiveRexRule | null | undefined;
+		let ruleGeneration = 0;
+		let inFlightRule: { generation: number; promise: Promise<ActiveRexRule | null> } | null = null;
+		let reportGeneration = 0;
+		let inFlightReport: {
+			sessionId: string;
+			sessionFile: string;
+			sessionCwd: string;
+			generation: number;
+			promise: Promise<ReportOutcome>;
+		} | null = null;
 		const launchUserArgs = extractUserArgv(state.launchArgv);
 		const dashDashIdx = launchUserArgs.indexOf("--");
 		const flagsBeforeSeparator =
 			dashDashIdx === -1 ? launchUserArgs : launchUserArgs.slice(0, dashDashIdx);
 		let launchHasNoTools = flagsBeforeSeparator.includes("--no-tools");
 
+		type ReportOutcome =
+			| { status: "reported"; report: ResumeReportRecord }
+			| { status: "skipped"; reason: string }
+			| { status: "superseded" };
+
 		async function ensureActiveRule(forceRefresh = false): Promise<ActiveRexRule | null> {
-			if (!forceRefresh && cachedRule !== undefined) return cachedRule;
-			cachedRule = await fetchActiveRule();
-			return cachedRule;
+			if (!forceRefresh) {
+				if (cachedRule !== undefined) return cachedRule;
+				if (inFlightRule) return inFlightRule.promise;
+			}
+			const generation = ++ruleGeneration;
+			const promise = fetchActiveRule()
+				.then((rule) => {
+					if (generation === ruleGeneration) {
+						cachedRule = rule;
+					}
+					return rule;
+				})
+				.finally(() => {
+					if (inFlightRule?.generation === generation) {
+						inFlightRule = null;
+					}
+				});
+			inFlightRule = { generation, promise };
+			return promise;
+		}
+
+		function invalidateInFlightReport(): number {
+			inFlightReport = null;
+			return ++reportGeneration;
 		}
 
 		function clearIfPreviouslyReported(reason: string): void {
@@ -115,90 +156,134 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 		async function reportForContext(
 			ctx: any,
 			opts: { forceRuleRefresh?: boolean } = {},
-		): Promise<void> {
-			if (!ctx?.hasUI) return;
+		): Promise<ReportOutcome> {
+			if (!ctx?.hasUI) return { status: "skipped", reason: "no_ui" };
 			if (platform === "win32") {
+				invalidateInFlightReport();
 				state.lastSkipReason = "unsupported_platform_win32";
-				return;
+				return { status: "skipped", reason: "unsupported_platform_win32" };
 			}
 			if (getUid() === 0) {
+				invalidateInFlightReport();
 				state.lastSkipReason = "unsupported_root_user";
-				return;
+				return { status: "skipped", reason: "unsupported_root_user" };
 			}
 			if (!state.token) {
-				state.lastSkipReason = state.tokenInvalid ? "invalid_osc7577_token" : "no_osc7577_token";
-				return;
+				invalidateInFlightReport();
+				const reason = state.tokenInvalid ? "invalid_osc7577_token" : "no_osc7577_token";
+				state.lastSkipReason = reason;
+				return { status: "skipped", reason };
 			}
 			if (!checkTty()) {
+				invalidateInFlightReport();
 				state.lastSkipReason = "no_tty";
-				return;
+				return { status: "skipped", reason: "no_tty" };
 			}
 
+			const token = state.token;
 			const sessionId: string = ctx.sessionManager?.getSessionId?.() ?? "";
 			const sessionFile: string = ctx.sessionManager?.getSessionFile?.() ?? "";
 			const sessionCwd: string = ctx.cwd ?? state.launchCwd;
 
 			if (!sessionId || !isValidUuid(sessionId)) {
+				invalidateInFlightReport();
 				clearIfPreviouslyReported("invalid_session_id");
-				return;
+				return { status: "skipped", reason: "invalid_session_id" };
 			}
 			if (!sessionFile) {
+				invalidateInFlightReport();
 				clearIfPreviouslyReported("ephemeral_session");
-				return;
+				return { status: "skipped", reason: "ephemeral_session" };
 			}
 			if (!fileExists(sessionFile)) {
+				invalidateInFlightReport();
+				clearIfPreviouslyReported("deferred_until_session_on_disk");
 				state.pendingSessionId = sessionId;
-				state.lastSkipReason = "deferred_until_session_on_disk";
-				return;
+				return { status: "skipped", reason: "deferred_until_session_on_disk" };
 			}
 
-			const activeRule = await ensureActiveRule(opts.forceRuleRefresh);
-			const filtered = filterLaunchArgsForResume({
-				rawArgv: state.launchArgv,
-				launchExecBasename: state.launchExecBasename,
-				launchCwd: state.launchCwd,
-				sessionCwd,
-				launchEnvFlags: state.launchEnvFlags,
-				allowEnvVars: config.allowEnvVars,
-				activeRule,
-			});
-			launchHasNoTools = filtered.hasNoTools;
-			state.inlinePromptWarning = filtered.inlinePromptWarning;
-
-			if (!filtered.ok) {
-				clearIfPreviouslyReported(filtered.reason);
-				return;
+			if (
+				!opts.forceRuleRefresh &&
+				inFlightReport &&
+				inFlightReport.sessionId === sessionId &&
+				inFlightReport.sessionFile === sessionFile &&
+				inFlightReport.sessionCwd === sessionCwd
+			) {
+				return inFlightReport.promise;
 			}
 
-			const verb = config.resumeMode === "restore" ? "--restore" : "--resume";
-			const argv = ["omp", verb, sessionId, ...filtered.flags];
-			const timestamp = nextMonotonicTime(state, nowMs());
-			const formatted = formatOsc7577Report({
-				pid,
-				time: timestamp,
-				argv,
-				cwd: state.launchCwd,
-				token: state.token,
-			});
-
-			if (!formatted.ok) {
-				clearIfPreviouslyReported(formatted.reason);
-				return;
-			}
-
-			if (writeOscAtomic(formatted.sequence, sink)) {
-				state.hasReported = true;
+			if (state.pendingSessionId && state.pendingSessionId !== sessionId) {
 				state.pendingSessionId = null;
-				state.lastSkipReason = null;
-				state.lastReport = {
-					argv,
-					cwd: state.launchCwd,
-					timestamp,
-					sessionId,
-					sequenceBytes: formatted.bytes,
-				};
-				maybeVerifyTrustOnce(ctx);
 			}
+
+			const generation = invalidateInFlightReport();
+			const promise = (async (): Promise<ReportOutcome> => {
+				try {
+					const activeRule = await ensureActiveRule(opts.forceRuleRefresh);
+					if (generation !== reportGeneration) {
+						return { status: "superseded" };
+					}
+
+					const filtered = filterLaunchArgsForResume({
+						rawArgv: state.launchArgv,
+						launchExecBasename: state.launchExecBasename,
+						launchCwd: state.launchCwd,
+						sessionCwd,
+						launchEnvFlags: state.launchEnvFlags,
+						allowEnvVars: config.allowEnvVars,
+						activeRule,
+					});
+					launchHasNoTools = filtered.hasNoTools;
+					state.inlinePromptWarning = filtered.inlinePromptWarning;
+
+					if (!filtered.ok) {
+						clearIfPreviouslyReported(filtered.reason);
+						return { status: "skipped", reason: filtered.reason };
+					}
+
+					const verb = config.resumeMode === "restore" ? "--restore" : "--resume";
+					const argv = ["omp", verb, sessionId, ...filtered.flags];
+					const timestamp = nextMonotonicTime(state, nowMs());
+					const formatted = formatOsc7577Report({
+						pid,
+						time: timestamp,
+						argv,
+						cwd: state.launchCwd,
+						token,
+					});
+
+					if (!formatted.ok) {
+						clearIfPreviouslyReported(formatted.reason);
+						return { status: "skipped", reason: formatted.reason };
+					}
+
+					if (writeOscAtomic(formatted.sequence, sink)) {
+						state.hasReported = true;
+						state.pendingSessionId = null;
+						state.lastSkipReason = null;
+						const report: ResumeReportRecord = {
+							argv,
+							cwd: state.launchCwd,
+							timestamp,
+							sessionId,
+							sequenceBytes: formatted.bytes,
+						};
+						state.lastReport = report;
+						maybeVerifyTrustOnce(ctx);
+						return { status: "reported", report };
+					}
+
+					state.lastSkipReason = "terminal_write_failed";
+					return { status: "skipped", reason: "terminal_write_failed" };
+				} finally {
+					if (inFlightReport?.generation === generation) {
+						inFlightReport = null;
+					}
+				}
+			})();
+
+			inFlightReport = { sessionId, sessionFile, sessionCwd, generation, promise };
+			return promise;
 		}
 
 		pi.on("session_start", async (_event: any, ctx: any) => {
@@ -267,11 +352,12 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 				}
 
 				if (sub === "report") {
-					await reportForContext(ctx, { forceRuleRefresh: true });
-					const summary = state.lastReport
-						? `Reported: ${state.lastReport.argv.join(" ")} (cwd: ${state.lastReport.cwd}, ${state.lastReport.sequenceBytes}B)`
-						: `Skipped: ${state.lastSkipReason ?? "unknown"}`;
-					ctx.ui?.notify?.(summary, state.lastReport ? "info" : "warning");
+					const outcome = await reportForContext(ctx, { forceRuleRefresh: true });
+					const summary =
+						outcome.status === "reported"
+							? `Reported: ${outcome.report.argv.join(" ")} (cwd: ${outcome.report.cwd}, ${outcome.report.sequenceBytes}B)`
+							: `Skipped: ${outcome.status === "skipped" ? outcome.reason : "superseded"}`;
+					ctx.ui?.notify?.(summary, outcome.status === "reported" ? "info" : "warning");
 					return;
 				}
 
@@ -307,6 +393,9 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 						`  Last report: ${state.lastReport.argv.join(" ")} (${state.lastReport.sequenceBytes}B)`,
 					);
 					lines.push(`  Report cwd: ${state.lastReport.cwd}`);
+					if (state.lastSkipReason) {
+						lines.push(`  Last skip: ${state.lastSkipReason}`);
+					}
 				} else {
 					lines.push(`  Last report: none (${state.lastSkipReason ?? "not yet reported"})`);
 				}

@@ -86,6 +86,36 @@ describe("parseRexConfigCheckJson & drift detection", () => {
 		const rule = parseRexConfigCheckJson(sample);
 		expect(rule).toEqual({ hasFlagsTable: false, flags: {} });
 	});
+
+	test("reads index 0 on JS array flag entries and rejects unsupported arities instead of coercing to 0", () => {
+		const sample = JSON.stringify({
+			resume_rules: [
+				{
+					name: "omp",
+					rule: {
+						flags: {
+							"--yolo": ["keep", "drop"],
+							"--model": { "1": "keep", values: 2 },
+							"--plan": { "1": "keep", values: "any" },
+							"--offline": { "1": "keep", values: 0 },
+							"--fork": { "1": "keep", values: 1 },
+						},
+					},
+				},
+			],
+		});
+		const rule = parseRexConfigCheckJson(sample);
+		expect(rule).not.toBeNull();
+		expect(rule!.hasFlagsTable).toBe(true);
+		expect(rule!.flags["--yolo"]).toEqual({ action: "keep", values: 0 });
+		expect(rule!.flags["--offline"]).toEqual({ action: "keep", values: 0 });
+		expect(rule!.flags["--model"]).toBeUndefined();
+		expect(rule!.flags["--plan"]).toBeUndefined();
+
+		const drift = detectRuleDrift(rule!);
+		expect(drift).toContain("missing --model in Rex rule");
+		expect(drift).toContain("--fork action differs (rule=keep, catalog=drop)");
+	});
 });
 
 describe("parseResumeRecordsJson", () => {

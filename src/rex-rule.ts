@@ -40,10 +40,11 @@ export function generateRexRuleLua(variant: RuleVariant = "full"): string {
 	return `${lines.join("\n")}\n`;
 }
 
-function normalizeArity(raw: unknown): FlagValuesArity {
+function normalizeArity(raw: unknown): FlagValuesArity | null {
+	if (raw === undefined || raw === null || raw === 0 || raw === "0") return 0;
 	if (raw === 1 || raw === "1") return 1;
 	if (raw === "optional") return "optional";
-	return 0;
+	return null;
 }
 
 function parseFlagRuleEntry(raw: unknown): ActiveRexFlagRule | null {
@@ -51,11 +52,19 @@ function parseFlagRuleEntry(raw: unknown): ActiveRexFlagRule | null {
 		return { action: raw, values: 0 };
 	}
 	if (raw && typeof raw === "object") {
+		if (Array.isArray(raw)) {
+			const action = raw[0];
+			if (action === "keep" || action === "drop") {
+				return { action, values: 0 };
+			}
+			return null;
+		}
 		const obj = raw as Record<string, unknown>;
 		// Rex serializes Lua tables like `{ "keep", values = 1 }` with key `"1"`.
-		const action = obj["1"] ?? obj.action ?? obj.mode ?? (Array.isArray(raw) ? raw[0] : undefined);
-		if (action === "keep" || action === "drop") {
-			return { action, values: normalizeArity(obj.values) };
+		const action = obj["1"] ?? obj.action ?? obj.mode;
+		const values = normalizeArity(obj.values);
+		if ((action === "keep" || action === "drop") && values !== null) {
+			return { action, values };
 		}
 	}
 	return null;
@@ -102,7 +111,7 @@ export function parseRexConfigCheckJson(rawJson: string): ActiveRexRule | null {
 		const parsed = parseFlagRuleEntry(v);
 		if (parsed) flags[k] = parsed;
 	}
-	return { hasFlagsTable: Object.keys(flags).length > 0, flags };
+	return { hasFlagsTable: true, flags };
 }
 
 export function detectRuleDrift(active: ActiveRexRule): string[] {
@@ -115,6 +124,8 @@ export function detectRuleDrift(active: ActiveRexRule): string[] {
 			diffs.push(`missing ${spec.name} in Rex rule`);
 		} else if (live.values !== spec.values) {
 			diffs.push(`${spec.name} arity differs (rule=${live.values}, catalog=${spec.values})`);
+		} else if (spec.category === "drop" && live.action === "keep") {
+			diffs.push(`${spec.name} action differs (rule=keep, catalog=drop)`);
 		}
 	}
 	return diffs;

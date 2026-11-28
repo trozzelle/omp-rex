@@ -98,7 +98,7 @@ export const OMP_FLAG_SPECS: readonly OmpFlagSpec[] = [
 	{ name: "--session-dir", category: "keep", values: 1, isPath: true },
 	{ name: "--models", category: "keep", values: 1 },
 	{ name: "--tools", category: "keep", values: 1 },
-	{ name: "--skills", category: "keep", values: 1 },
+	{ name: "--skills", category: "keep", values: 1, isPath: true },
 	{ name: "--config", category: "keep", values: 1, isPath: true },
 	{ name: "--add-dir", category: "keep", values: 1, isPath: true },
 	{ name: "--extension", category: "keep", values: 1, isPath: true },
@@ -211,6 +211,8 @@ interface ParsedFlag {
 	name: string;
 	tokens: string[];
 	value?: string;
+	hasInlineValue?: boolean;
+	missingValue?: boolean;
 	spec?: OmpFlagSpec;
 }
 
@@ -237,7 +239,6 @@ export function filterLaunchArgsForResume(params: {
 	const parsed: ParsedFlag[] = [];
 	let firstPositional: string | null = null;
 	let hasNoTools = false;
-	let hasProfileFlag = false;
 	let inlinePromptWarning = false;
 
 	for (let i = 0; i < userArgs.length; i++) {
@@ -252,15 +253,13 @@ export function filterLaunchArgsForResume(params: {
 		const name = eqIdx !== -1 ? tok.slice(0, eqIdx) : tok;
 		const inlineValue = eqIdx !== -1 ? tok.slice(eqIdx + 1) : undefined;
 		const spec = SPEC_MAP.get(name);
-		const ruleEntry = activeRule?.hasFlagsTable ? activeRule.flags[name] : undefined;
-		const arity: FlagValuesArity | undefined = ruleEntry?.values ?? spec?.values;
+		const arity: FlagValuesArity | undefined = spec?.values;
 
-		if (name === "--no-tools") hasNoTools = true;
-		if (name === "--profile") hasProfileFlag = true;
+		if (name === "--no-tools" && inlineValue === undefined) hasNoTools = true;
 		if (spec?.inlinePrompt) inlinePromptWarning = true;
 
 		if (inlineValue !== undefined) {
-			parsed.push({ name, tokens: [tok], value: inlineValue, spec });
+			parsed.push({ name, tokens: [tok], value: inlineValue, hasInlineValue: true, spec });
 			continue;
 		}
 
@@ -270,7 +269,7 @@ export function filterLaunchArgsForResume(params: {
 				parsed.push({ name, tokens: [tok, next], value: next, spec });
 				i += 1;
 			} else {
-				parsed.push({ name, tokens: [tok], spec });
+				parsed.push({ name, tokens: [tok], missingValue: true, spec });
 			}
 		} else if (arity === "optional") {
 			if (next !== undefined && !next.startsWith("-")) {
@@ -297,22 +296,11 @@ export function filterLaunchArgsForResume(params: {
 		};
 	}
 
-	const allowSet = new Set(allowEnvVars);
-	for (const envVar of SESSION_ENV_VARS) {
-		if (!launchEnvFlags[envVar]) continue;
-		if (allowSet.has(envVar)) continue;
-		if ((envVar === "OMP_PROFILE" || envVar === "PI_PROFILE") && hasProfileFlag) continue;
-		return {
-			ok: false,
-			reason: `env_override_set:${envVar}`,
-			hasNoTools,
-			inlinePromptWarning,
-		};
-	}
-
 	const minimalMode = activeRule !== null && activeRule !== undefined && !activeRule.hasFlagsTable;
 	const keptTokens: string[] = [];
 	const cwdChanged = canonicalizePath(sessionCwd) !== canonicalizePath(launchCwd);
+	const hasCwdFlag = parsed.some((item) => item.name === "--cwd");
+	let hasKeptProfileFlag = false;
 
 	for (const item of parsed) {
 		if (!item.spec) {
@@ -321,9 +309,28 @@ export function filterLaunchArgsForResume(params: {
 		if (item.spec.category === "refuse") {
 			return { ok: false, reason: `refused_flag:${item.name}`, hasNoTools, inlinePromptWarning };
 		}
+		if (item.hasInlineValue && item.spec.values === 0) {
+			return {
+				ok: false,
+				reason: `unexpected_flag_value:${item.name}`,
+				hasNoTools,
+				inlinePromptWarning,
+			};
+		}
+		if (item.missingValue) {
+			return {
+				ok: false,
+				reason: `missing_flag_value:${item.name}`,
+				hasNoTools,
+				inlinePromptWarning,
+			};
+		}
+	}
 
+	for (const item of parsed) {
+		const spec = item.spec!;
 		if (minimalMode) {
-			if (!item.spec.minimalSafe) {
+			if (!spec.minimalSafe) {
 				return {
 					ok: false,
 					reason: `minimal_rule_refuses_flag:${item.name}`,
@@ -334,7 +341,7 @@ export function filterLaunchArgsForResume(params: {
 			continue;
 		}
 
-		let effectiveAction: "keep" | "drop" = item.spec.category;
+		let effectiveAction: "keep" | "drop" = spec.category === "drop" ? "drop" : "keep";
 		if (activeRule?.hasFlagsTable) {
 			const live = activeRule.flags[item.name];
 			if (!live) {
@@ -345,12 +352,20 @@ export function filterLaunchArgsForResume(params: {
 					inlinePromptWarning,
 				};
 			}
-			effectiveAction = live.action;
+			if (live.values !== spec.values) {
+				return {
+					ok: false,
+					reason: `flag_arity_mismatch_in_rex_rule:${item.name}`,
+					hasNoTools,
+					inlinePromptWarning,
+				};
+			}
+			if (live.action === "drop") {
+				effectiveAction = "drop";
+			}
 		}
 
-		if (effectiveAction === "drop") continue;
-
-		if (cwdChanged && item.spec.isPath && item.value && isRelativePathValue(item.value)) {
+		if (item.name === "--cwd" && item.value && isRelativePathValue(item.value)) {
 			return {
 				ok: false,
 				reason: "relative_flag_cwd_mismatch",
@@ -359,7 +374,35 @@ export function filterLaunchArgsForResume(params: {
 			};
 		}
 
+		if (effectiveAction === "drop") continue;
+
+		if ((cwdChanged || hasCwdFlag) && spec.isPath && item.value && isRelativePathValue(item.value)) {
+			return {
+				ok: false,
+				reason: "relative_flag_cwd_mismatch",
+				hasNoTools,
+				inlinePromptWarning,
+			};
+		}
+
+		if (item.name === "--profile") {
+			hasKeptProfileFlag = typeof item.value === "string" && item.value.length > 0;
+		}
+
 		keptTokens.push(...item.tokens);
+	}
+
+	const allowSet = new Set(allowEnvVars);
+	for (const envVar of SESSION_ENV_VARS) {
+		if (!launchEnvFlags[envVar]) continue;
+		if (allowSet.has(envVar)) continue;
+		if ((envVar === "OMP_PROFILE" || envVar === "PI_PROFILE") && hasKeptProfileFlag) continue;
+		return {
+			ok: false,
+			reason: `env_override_set:${envVar}`,
+			hasNoTools,
+			inlinePromptWarning,
+		};
 	}
 
 	return { ok: true, flags: keptTokens, hasNoTools, inlinePromptWarning };
