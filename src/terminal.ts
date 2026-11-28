@@ -1,6 +1,11 @@
 import fs from "node:fs";
 
-export type TerminalWriteSink = (sequence: string) => boolean;
+type TerminalWriteSink = (sequence: string) => boolean;
+
+export interface TerminalPort {
+	isInteractiveTty(): boolean;
+	writeOsc(sequence: string): boolean;
+}
 
 const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
 
@@ -8,7 +13,7 @@ function sleepSync(ms: number): void {
 	if (ms > 0) Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
 }
 
-export function hasInteractiveTty(): boolean {
+function hasInteractiveTty(): boolean {
 	return Boolean(process.stdout.isTTY || process.stderr.isTTY);
 }
 
@@ -82,3 +87,8 @@ export function writeOscAtomic(sequence: string, sink?: TerminalWriteSink): bool
 
 	return writeBufferToFd(fd, Buffer.from(sequence, "utf8"));
 }
+
+export const nodeTerminalAdapter: TerminalPort = {
+	isInteractiveTty: hasInteractiveTty,
+	writeOsc: (sequence) => writeOscAtomic(sequence),
+};

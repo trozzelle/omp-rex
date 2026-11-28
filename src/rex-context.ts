@@ -1,10 +1,4 @@
-const REX_BLOCK_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-
 export const REX_CONTEXT_MARKER = "<!-- omp-rex:context -->";
-
-export function isValidRexBlock(value: string | undefined): value is string {
-	return typeof value === "string" && REX_BLOCK_RE.test(value);
-}
 
 export function buildRexContextBlock(rexBlock: string): string {
 	return [
