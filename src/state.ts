@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import path from "node:path";
 
 export const STATE_SYMBOL = Symbol.for("omp-rex");
@@ -47,6 +48,45 @@ function detectNestedTerminal(env: NodeJS.ProcessEnv): string | null {
 	return null;
 }
 
+function unsetProcessCEnviron(name: string): boolean {
+	if (process.platform === "win32") return false;
+	try {
+		const req = createRequire(import.meta.url);
+		const ffi = req("bun:ffi") as {
+			dlopen: (
+				lib: string,
+				symbols: Record<string, { args: unknown[]; returns: unknown }>,
+			) => { symbols: { unsetenv: (buf: Buffer) => number }; close?: () => void };
+			FFIType: { cstring: unknown; int: unknown };
+			suffix: string;
+		};
+		const candidates =
+			process.platform === "darwin"
+				? [`libSystem.${ffi.suffix}`]
+				: process.platform === "freebsd"
+					? [`libc.${ffi.suffix}.7`, `libc.${ffi.suffix}`]
+					: [`libc.${ffi.suffix}.6`, `libc.${ffi.suffix}`];
+		const nameBuf = Buffer.from(`${name}\0`, "utf8");
+		for (const libName of candidates) {
+			try {
+				const lib = ffi.dlopen(libName, {
+					unsetenv: { args: [ffi.FFIType.cstring], returns: ffi.FFIType.int },
+				});
+				try {
+					return lib.symbols.unsetenv(nameBuf) === 0;
+				} finally {
+					lib.close?.();
+				}
+			} catch {
+				// Try next candidate library name.
+			}
+		}
+	} catch {
+		// Non-Bun runtime or FFI unavailable.
+	}
+	return false;
+}
+
 export function captureAndScrubState(
 	env: NodeJS.ProcessEnv = process.env,
 	cwd: string = process.cwd(),
@@ -56,6 +96,15 @@ export function captureAndScrubState(
 	const rawToken = env.OSC7577_TOKEN;
 	if (rawToken !== undefined) {
 		delete env.OSC7577_TOKEN;
+		if (env === process.env) {
+			if (typeof Bun !== "undefined" && Bun.env && Bun.env !== process.env) {
+				delete Bun.env.OSC7577_TOKEN;
+			}
+			// In Bun, `delete process.env.X` does not call POSIX unsetenv() on C
+			// `environ`, so OMP's native Rust shell/PTY still inherits the token
+			// unless we clear C `environ` explicitly.
+			unsetProcessCEnviron("OSC7577_TOKEN");
+		}
 	}
 
 	let token: string | null = null;

@@ -211,7 +211,7 @@ describe.skipIf(!HAS_OMP || !HAS_PYTHON3)("real OMP PTY end-to-end", () => {
 	);
 
 	test(
-		"scrubs OSC7577_TOKEN from process.env and node:child_process for subsequent extensions",
+		"scrubs OSC7577_TOKEN from process.env, C environ, and node:child_process for subsequent extensions",
 		() => {
 			const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-scrub-"));
 			const probeDir = path.join(tmp, "probe");
@@ -220,10 +220,15 @@ describe.skipIf(!HAS_OMP || !HAS_PYTHON3)("real OMP PTY end-to-end", () => {
 			fs.writeFileSync(
 				probeExt,
 				`import { spawnSync } from "node:child_process";
+import { dlopen, FFIType, suffix } from "bun:ffi";
 export default function () {
   const jsVal = process.env.OSC7577_TOKEN ?? "";
   const nodeChild = spawnSync("printenv", ["OSC7577_TOKEN"], { encoding: "utf8" }).stdout.trim();
-  process.stderr.write("SCRUB_CHECK=" + JSON.stringify({ jsVal, nodeChild }) + "\\n");
+  const libName = process.platform === "darwin" ? \`libSystem.\${suffix}\` : \`libc.\${suffix}.6\`;
+  const libc = dlopen(libName, { getenv: { args: [FFIType.cstring], returns: FFIType.cstring } });
+  const cVal = libc.symbols.getenv(Buffer.from("OSC7577_TOKEN\\0"));
+  libc.close();
+  process.stderr.write("SCRUB_CHECK=" + JSON.stringify({ jsVal, nodeChild, cVal }) + "\\n");
 }
 `,
 			);
@@ -255,6 +260,7 @@ export default function () {
 				const parsed = JSON.parse(match![1]);
 				expect(parsed.jsVal).toBe("");
 				expect(parsed.nodeChild).toBe("");
+				expect(parsed.cVal).toBeNull();
 			} finally {
 				fs.rmSync(tmp, { recursive: true, force: true });
 			}
