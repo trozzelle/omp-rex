@@ -4,11 +4,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { computeOsc7577Mac } from "../src/osc7577.ts";
-import { generateRexRuleLua } from "../src/rex-rule.ts";
+import { detectRuleDrift, generateRexRuleLua, parseRexConfigCheckJson } from "../src/rex-rule.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const HAS_OMP = spawnSync("which", ["omp"]).status === 0;
-const HAS_REX = spawnSync("which", ["rex"]).status === 0;
+const MAC_APP_REX = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
+const REX_BIN =
+	spawnSync("which", ["rex"]).status === 0
+		? "rex"
+		: fs.existsSync(MAC_APP_REX)
+			? MAC_APP_REX
+			: null;
 const HAS_PYTHON3 = spawnSync("which", ["python3"]).status === 0;
 
 function runOmpInPty(args: {
@@ -257,16 +263,25 @@ export default function () {
 	);
 });
 
-describe.skipIf(!HAS_REX)("opt-in Rex CLI rule validation", () => {
-	test("rex config check accepts generated full and minimal rules with zero warnings", () => {
+describe.skipIf(!REX_BIN)("opt-in Rex CLI rule validation", () => {
+	test("rex config check --json accepts generated full and minimal rules with zero warnings and zero drift", () => {
 		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-lua-"));
 		try {
 			for (const variant of ["full", "minimal"] as const) {
 				const luaPath = path.join(tmp, `${variant}.lua`);
 				fs.writeFileSync(luaPath, generateRexRuleLua(variant));
-				const res = spawnSync("rex", ["config", "check", luaPath], { encoding: "utf8" });
+				const res = spawnSync(REX_BIN!, ["config", "check", "--json", luaPath], {
+					encoding: "utf8",
+				});
 				expect(res.status).toBe(0);
-				expect(res.stdout + res.stderr).not.toMatch(/warning|error/i);
+				const parsedJson = JSON.parse(res.stdout);
+				expect(parsedJson.diagnostics).toEqual([]);
+				const active = parseRexConfigCheckJson(res.stdout);
+				expect(active).not.toBeNull();
+				expect(active!.hasFlagsTable).toBe(variant === "full");
+				if (variant === "full") {
+					expect(detectRuleDrift(active!)).toEqual([]);
+				}
 			}
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });

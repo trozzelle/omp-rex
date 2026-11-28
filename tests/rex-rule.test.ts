@@ -47,15 +47,21 @@ describe("generateRexRuleLua", () => {
 });
 
 describe("parseRexConfigCheckJson & drift detection", () => {
-	test("parses full rule with flags from rex config check --json", () => {
+	test("parses real Rex config check --json schema (nested rule.flags with Lua key '1')", () => {
 		const sample = JSON.stringify({
 			resume_rules: [
 				{
 					name: "omp",
-					flags: {
-						"--model": { action: "keep", values: 1 },
-						"--yolo": "drop",
-						"--resume": { action: "drop", values: "optional" },
+					source: "omp-resume.lua:2",
+					rule: {
+						command: ["omp", ["--resume", "--restore"], { match: "uuid" }],
+						flags: {
+							"--model": { "1": "keep", values: 1 },
+							"-e": { "1": "keep", values: 1 },
+							"--yolo": "drop",
+							"--plan": { "1": "keep", values: "optional" },
+							"--resume": { "1": "drop", values: "optional" },
+						},
 					},
 				},
 			],
@@ -64,7 +70,9 @@ describe("parseRexConfigCheckJson & drift detection", () => {
 		expect(rule).not.toBeNull();
 		expect(rule!.hasFlagsTable).toBe(true);
 		expect(rule!.flags["--model"]).toEqual({ action: "keep", values: 1 });
+		expect(rule!.flags["-e"]).toEqual({ action: "keep", values: 1 });
 		expect(rule!.flags["--yolo"]).toEqual({ action: "drop", values: 0 });
+		expect(rule!.flags["--plan"]).toEqual({ action: "keep", values: "optional" });
 		expect(rule!.flags["--resume"]).toEqual({ action: "drop", values: "optional" });
 
 		const drift = detectRuleDrift(rule!);
@@ -72,7 +80,9 @@ describe("parseRexConfigCheckJson & drift detection", () => {
 	});
 
 	test("parses minimal rule without flags", () => {
-		const sample = JSON.stringify({ resume_rules: [{ name: "omp" }] });
+		const sample = JSON.stringify({
+			resume_rules: [{ name: "omp", rule: { command: ["omp", "--resume", { match: "uuid" }] } }],
+		});
 		const rule = parseRexConfigCheckJson(sample);
 		expect(rule).toEqual({ hasFlagsTable: false, flags: {} });
 	});

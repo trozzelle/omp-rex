@@ -52,7 +52,8 @@ function parseFlagRuleEntry(raw: unknown): ActiveRexFlagRule | null {
 	}
 	if (raw && typeof raw === "object") {
 		const obj = raw as Record<string, unknown>;
-		const action = obj.action ?? obj.mode ?? (Array.isArray(raw) ? raw[0] : undefined);
+		// Rex serializes Lua tables like `{ "keep", values = 1 }` with key `"1"`.
+		const action = obj["1"] ?? obj.action ?? obj.mode ?? (Array.isArray(raw) ? raw[0] : undefined);
 		if (action === "keep" || action === "drop") {
 			return { action, values: normalizeArity(obj.values) };
 		}
@@ -87,7 +88,11 @@ export function parseRexConfigCheckJson(rawJson: string): ActiveRexRule | null {
 
 	if (!ompEntry) return null;
 
-	const rawFlags = ompEntry.flags;
+	const nestedRule =
+		ompEntry.rule && typeof ompEntry.rule === "object"
+			? (ompEntry.rule as Record<string, unknown>)
+			: ompEntry;
+	const rawFlags = nestedRule.flags;
 	if (!rawFlags || typeof rawFlags !== "object" || Object.keys(rawFlags as object).length === 0) {
 		return { hasFlagsTable: false, flags: {} };
 	}
