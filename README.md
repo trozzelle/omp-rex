@@ -1,58 +1,88 @@
 # omp-rex
 
-[Rex](https://www.superlogical.com/rex/docs/) terminal multiplexer integration for [OMP (`oh-my-pi`)](https://github.com/can1357/oh-my-pi) v19.1.0+.
+A plugin that connects [OMP (`oh-my-pi`)](https://github.com/can1357/oh-my-pi) to the [Rex](https://www.superlogical.com/rex/docs/) terminal multiplexer, implementing the [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume) (OSC 7577)
 
-- **Program Resume Protocol (OSC 7577):** Reports OMP's session resume command (`omp --resume <uuid>` or `omp --restore <uuid>`) along with safe launch flags so Rex Server restarts bring OMP sessions back in the same pane.
-- **Synced Rex trust rule generation:** Generates `rex.set("resume.trust.omp", ...)` from the same CLI flag catalog used by the reporter, and reads the active Rex rule (`rex config check --json`) so user customizations stay in sync.
-- **Rex context awareness:** Deterministically informs OMP of its `REX_BLOCK` pane on every turn when running inside Rex.
-- **`/rex` diagnostics:** Inspects token capture, active Rex rule, live `program_resume_records` trust status, and emits a one-time notice if a resume record is untrusted.
+- It tells Rex how to reopen each OMP session, so your sessions come back in the same panes after the Rex server restarts.
+- It tells the agent which Rex pane it is running in, so `rex` commands the agent runs act on that pane by default.
+- It adds a `/rex` command that shows whether resume is working and, if it isn't, why.
 
-> **Note on Program Status (OSC 7501):** OMP v19.1.0+ already implements native root OSC 7501 (`terminal.programStatus`, enabled by default, reporting `app=omp`). `omp-rex` intentionally does not write to the root OSC 7501 record.
+Requires OMP v19.1.0 or later. Outside Rex the plugin stays inactive.
 
-## Installation
+## Install
 
-### Via `trozzelle/omp-plugins` marketplace
+From the `trozzelle/omp-plugins` marketplace:
 
 ```bash
 omp plugin marketplace add trozzelle/omp-plugins
 omp plugin install omp-rex@trozzelle
 ```
 
-### Local checkout
-
-`omp-rex` has zero runtime dependencies and loads directly via Bun without a build step:
+Or load a local checkout directly. There is no build step and there are no runtime dependencies:
 
 ```bash
 omp -e /path/to/omp-rex
 ```
 
-## Rex Trust Rule Setup
+## Set up the Rex trust rule
 
-Rex does not ship a built-in `resume.trust.omp` rule yet. Until it does, add the generated rule to `~/.config/rex/init.lua`:
+Rex only relaunches programs it has a trust rule for, and it doesn't ship one for OMP yet. This is a one-time setup.
 
 1. Inside OMP, run:
    ```text
    /rex rule --write
    ```
-   This writes `~/.config/rex/omp-resume.lua` (mode `0600`). Or run `/rex rule` (or `/rex rule minimal`) to print the Lua snippet without writing a file.
-2. Load it in `~/.config/rex/init.lua`:
+   This saves the rule to `~/.config/rex/omp-resume.lua` (or under `$XDG_CONFIG_HOME/rex` if you set that).
+2. Load it from `~/.config/rex/init.lua`:
    ```lua
    require("omp-resume")
    ```
-3. Validate and reload Rex:
+3. Check and reload the Rex config:
    ```bash
    rex config check && rex config reload
    ```
 
-## `/rex` Commands
+To confirm it worked, send a message in an OMP session and then run `/rex`. The output should include a line starting with `Rex server record: trusted`.
 
-- `/rex` or `/rex status` — UI-only diagnostic summary (never added to conversation history): `REX_BLOCK`, `OSC7577_TOKEN` capture state, active Rex rule & drift warnings, last OSC 7577 report or skip reason, and live `program_resume_records` trust check for this PID.
-- `/rex rule [full|minimal] [--write]` — Prints the `resume.trust.omp` Lua block (default `full`), or with `--write` saves `~/.config/rex/omp-resume.lua`.
-- `/rex report` — Refreshes the active Rex rule cache and forces a fresh OSC 7577 report.
+### Customizing the rule
+
+The rule lists every OMP launch flag and whether Rex keeps or drops it when relaunching. Put your overrides in `init.lua` after the `require` line, because `/rex rule --write` overwrites the generated file. For example, to stop `--yolo` from carrying over to a resumed session:
+
+```lua
+rex.set("resume.trust.omp.flags.--yolo", "drop")
+```
+
+The generated file also has a commented-out `dir` line you can use to limit resume to certain project directories.
+
+A plugin update can add flags to the rule. When `/rex` shows a `Rule drift` line, run `/rex rule --write` again and reload Rex.
+
+## What gets resumed
+
+Rex relaunches a session with `omp --resume <session-id>` plus most of the flags you started it with, such as the model, thinking level, approval mode, profile, and extensions. Flags that pick a session (`--continue`, `--resume`, `--fork` and similar) are left out, since the resume command already names the session.
+
+A session is not resumed if it was started:
+
+- non-interactively or without a saved session (`--print`, `--no-ui`, `--no-session`),
+- with `--api-key`,
+- with a flag the plugin doesn't recognize, or
+- with an OMP profile or config environment variable set, unless you allow it (see `allowEnvVars` below).
+
+A new session becomes resumable after its first turn, because OMP doesn't save a session to disk before then.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `/rex` | Shows the current status: the Rex pane, the active trust rule, the last resume command sent to Rex, and whether Rex trusts it. |
+| `/rex rule` | Prints the trust rule so you can paste it into your Rex config yourself. |
+| `/rex rule --write` | Saves the trust rule to `omp-resume.lua` in your Rex config directory. |
+| `/rex rule minimal` | Prints a stricter rule that carries over no launch flags. Sessions started with most extra flags are then not resumed. Combine with `--write` to save it. |
+| `/rex report` | Re-reads the Rex rule and sends the resume command again. Useful after you edit the rule. |
+
+The output of `/rex` is shown only to you. It is not added to the conversation.
 
 ## Configuration
 
-Optional JSON file at `~/.omp/agent/omp-rex/config.json` (respects `PI_CODING_AGENT_DIR`):
+Configuration is optional. Create `~/.omp/agent/omp-rex/config.json` and restart OMP:
 
 ```json
 {
@@ -64,33 +94,40 @@ Optional JSON file at `~/.omp/agent/omp-rex/config.json` (respects `PI_CODING_AG
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `resumeMode` | `"resume"` | `"resume"` reopens at the idle prompt (`omp --resume <uuid>`); `"restore"` also resumes an interrupted turn and subagents (`omp --restore <uuid>`). |
-| `sessionContext` | `true` | Appends a deterministic `REX_BLOCK` context note to the system prompt in top-level interactive sessions (applied at next session start). |
-| `allowEnvVars` | `[]` | Session/config env vars (`OMP_PROFILE`, `PI_PROFILE`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `PI_CONFIG_FILES`) that you export in your shell startup files and want permitted for resume reporting. |
+| `resumeMode` | `"resume"` | `"resume"` reopens the session at an idle prompt. `"restore"` also continues an interrupted turn and its subagents. |
+| `sessionContext` | `true` | Adds the note about the current Rex pane to the system prompt. Set to `false` to turn it off. |
+| `allowEnvVars` | `[]` | Environment variables that are safe to rely on when resuming. By default a session launched with `OMP_PROFILE`, `PI_PROFILE`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, or `PI_CONFIG_FILES` set is not resumed, because Rex might relaunch it without them. List the ones you export from your shell startup files. |
 
-## Security Model & Known Limitations
+If you set `PI_CODING_AGENT_DIR`, the config file lives at `$PI_CODING_AGENT_DIR/omp-rex/config.json` instead.
 
-- **Token scrubbing & real security boundary:** `omp-rex` reads `OSC7577_TOKEN` at module evaluation and immediately deletes it from `process.env`, `Bun.env`, and POSIX C `environ` (via `unsetenv` so OMP's native Rust shell/PTY does not inherit it). Note that processes spawned *before* extensions load (e.g. early MCP servers) or raw `Bun.spawn` calls using Bun's startup env snapshot may still see it, and unsandboxed tools can inspect process environments via OS APIs (`ps eww` / `/proc/<pid>/environ`). Scrubbing prevents accidental child reports; **Rex's `resume.trust.omp` rule and launch-cmdline cross-check are the real security control.**
-- **Plaintext snapshots:** Rex stores saved resume commands in plain text (`0600`). `--api-key` is always refused. Inline `--system-prompt` / `--append-system-prompt` values trigger a status warning and may exceed OSC 7577's 2048-byte limit — prefer `--system-prompt-template`.
-- **In-session approval tightening:** If OMP is launched with `--yolo` and tightened mid-session, Rex's launch-cmdline check prevents reporting a stricter flag. To prevent `--yolo` from returning after a restart, set `rex.set("resume.trust.omp.flags.--yolo", "drop")` in `~/.config/rex/init.lua`.
-- **Lazy session persistence:** Brand-new OMP sessions are not written to disk until the first turn; `omp-rex` defers the initial OSC 7577 report until the session file exists on disk.
-- **Shutdown behavior:** `omp-rex` never registers `SIGHUP`/`SIGTERM` listeners and never sends `clear=1` on shutdown; Rex drops exited PIDs automatically after ~2 seconds while preserving records across server restarts.
-- **Nested terminals / Windows / root:** Rex disables program resume on Windows and as root, and silently drops reports inside nested multiplexers (`tmux`, `screen`, `script`).
+## Limitations
 
-## Development & Verification
+- Rex does not resume programs on Windows or when running as root.
+- Rex ignores resume commands sent from inside `tmux`, `screen`, or `script` running in a Rex pane.
+- Rex stores resume commands in plain text, in a file only you can read. Inline `--system-prompt` and `--append-system-prompt` text is stored with them, and a long prompt can exceed Rex's 2048-byte limit. Use `--system-prompt-template` instead.
+- A resumed session gets the flags it was launched with. If you start with `--yolo` and tighten approvals during the session, the resumed session starts with `--yolo` again. Drop the flag in your rule to prevent this (see [Customizing the rule](#customizing-the-rule)).
+
+## Troubleshooting
+
+Run `/rex` and check these lines:
+
+| Line | Meaning |
+| --- | --- |
+| `Rex rule: none detected` | The trust rule isn't loaded. Follow [Set up the Rex trust rule](#set-up-the-rex-trust-rule). |
+| `Rex server record: UNTRUSTED (...)` | Rex received the resume command but has no rule that allows it. The reason is in parentheses. Set up the rule, or regenerate it with `/rex rule --write`, then reload Rex. |
+| `Last report: none (...)` | Nothing was sent to Rex. The reason is in parentheses, for example `deferred_until_session_on_disk` (send a first message), `refused_flag:--api-key`, or `env_override_set:OMP_PROFILE`. |
+| `Warning: nested terminal` | OMP is running inside `tmux`, `screen`, or `script`, so Rex ignores it. |
+
+## Development
 
 ```bash
 bun install
-bunx tsc --noEmit
+bun run typecheck
 bun test
-bash scripts/omp/smoke-load.sh
+bun run smoke:omp
 ```
 
-## Roadmap
-
-- **OSC 7501 child records for subagents:** Deferred until Rex renders child-record UI and OMP exposes a hook for OSC 133 `A` frame writes (currently OMP's OSC 133 `A` clears child `working` records with no extension hook to re-emit).
-- **Interactive `/rex` config toggle subcommands:** Possible expansion (`/rex mode`, `/rex context`, etc.) if JSON config editing proves inconvenient.
-- **Upstream native OSC 7577 stand-down:** Automatically stands down when OMP scrubs `OSC7577_TOKEN` natively in a future release.
+`smoke:omp` loads the plugin in the `omp` on your `PATH` and checks that every flag in `omp --help` is known to the plugin.
 
 ## License
 
