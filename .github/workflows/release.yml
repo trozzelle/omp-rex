@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
@@ -24,20 +24,21 @@ env:
   NODE_VERSION: "22"
 
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     env:
-      GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate release tag matches package.json version
-        id: meta
         run: |
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::Tag '$TAG' is not a valid semver release tag (vX.Y.Z)"
@@ -49,14 +50,13 @@ jobs:
             echo "::error::Tag '$TAG' does not match package.json version '$pkg_version' (expected '$expected')"
             exit 1
           fi
-          sha="$(git rev-parse "${TAG}^{commit}")"
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          git rev-parse "${TAG}^{commit}" >/dev/null
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
@@ -76,6 +76,46 @@ jobs:
 
       - name: Load smoke and CLI flag drift check
         run: bash scripts/omp/smoke-load.sh
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Resolve release commit
+        id: meta
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$TAG' is not a valid semver release tag (vX.Y.Z)"
+            exit 1
+          fi
+          pkg_version="$(node -p 'require("./package.json").version')"
+          expected="v${pkg_version}"
+          if [[ "$TAG" != "$expected" ]]; then
+            echo "::error::Tag '$TAG' does not match package.json version '$pkg_version' (expected '$expected')"
+            exit 1
+          fi
+          sha="$(git rev-parse "${TAG}^{commit}")"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          if [[ "$TAG" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Generate and validate marketplace.json
         env:
@@ -97,23 +137,32 @@ jobs:
               (.source.sha | type == "string" and test("^[0-9a-f]{40}$")))
           ' "$RUNNER_TEMP/marketplace.json" >/dev/null
 
-      - name: Move latest tag
+      - name: Publish GitHub Release and upload marketplace.json
         env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RUNNER_TEMP/marketplace.json" --clobber
+          else
+            release_flag="--latest"
+            if [[ "$PRERELEASE" == "true" ]]; then
+              release_flag="--prerelease"
+            fi
+            gh release create "$TAG" "$RUNNER_TEMP/marketplace.json" \
+              --verify-tag \
+              "$release_flag" \
+              --title "$TAG" \
+              --generate-notes
+          fi
+
+      - name: Move latest tag
+        if: steps.meta.outputs.prerelease != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.meta.outputs.sha }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -f -a latest -m "latest: $TAG" "$SHA"
-          git push --force origin refs/tags/latest
-
-      - name: Publish GitHub Release and upload marketplace.json
-        run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$RUNNER_TEMP/marketplace.json" --clobber
-          else
-            gh release create "$TAG" "$RUNNER_TEMP/marketplace.json" \
-              --verify-tag \
-              --latest \
-              --title "$TAG" \
-              --generate-notes
-          fi
+          git -c credential.helper='' -c credential.helper='!gh auth git-credential' push --force origin refs/tags/latest
