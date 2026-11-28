@@ -92,6 +92,14 @@ describe("filterLaunchArgsForResume (full catalog)", () => {
 			}),
 		);
 		expect(globalBunInstall.ok).toBe(true);
+
+		const symlinkedCompiledBinary = filterLaunchArgsForResume(
+			baseParams(["--model", "opus"], {
+				launchExecBasename: "omp-darwin-arm64",
+				rawArgv: ["bun", "/$bunfs/root/omp-darwin-arm64", "--model", "opus"],
+			}),
+		);
+		expect(symlinkedCompiledBinary.ok).toBe(true);
 	});
 
 	test("skips when sessionCwd differs from launchCwd and a kept path flag is relative", () => {
@@ -310,5 +318,18 @@ describe("filterLaunchArgsForResume (full catalog)", () => {
 		);
 		expect(dropped.ok).toBe(false);
 		if (!dropped.ok) expect(dropped.reason).toBe("env_override_set:OMP_PROFILE");
+	});
+
+	test("stops flag and subcommand parsing at the -- separator", () => {
+		const afterSep = filterLaunchArgsForResume(
+			baseParams(["--model", "opus", "--", "--api-key", "sk-secret", "--no-tools"]),
+		);
+		expect(afterSep.ok).toBe(true);
+		expect(afterSep.hasNoTools).toBe(false);
+		if (afterSep.ok) expect(afterSep.flags).toEqual(["--model", "opus"]);
+
+		const subcmdAfterSep = filterLaunchArgsForResume(baseParams(["--", "models", "find"]));
+		expect(subcmdAfterSep.ok).toBe(true);
+		if (subcmdAfterSep.ok) expect(subcmdAfterSep.flags).toEqual([]);
 	});
 });

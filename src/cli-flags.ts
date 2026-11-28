@@ -22,6 +22,7 @@ export interface ActiveRexFlagRule {
 export interface ActiveRexRule {
 	hasFlagsTable: boolean;
 	flags: Record<string, ActiveRexFlagRule>;
+	allowedVerbs?: Array<"--resume" | "--restore">;
 }
 
 export type FilterResumeResult =
@@ -179,7 +180,7 @@ export const OMP_FLAG_SPECS: readonly OmpFlagSpec[] = [
 
 const SPEC_MAP = new Map<string, OmpFlagSpec>(OMP_FLAG_SPECS.map((s) => [s.name, s]));
 
-export function extractUserArgv(rawArgv: string[]): string[] {
+export function extractUserArgv(rawArgv: readonly string[]): string[] {
 	return rawArgv.length >= 2 ? rawArgv.slice(2) : [];
 }
 
@@ -187,8 +188,8 @@ function isRelativePathValue(value: string): boolean {
 	return value.length > 0 && !value.startsWith("/") && !value.startsWith("~");
 }
 
-function isOmpExecutable(launchExecBasename: string, rawArgv: string[]): boolean {
-	if (launchExecBasename === "omp") return true;
+function isOmpExecutable(launchExecBasename: string, rawArgv: readonly string[]): boolean {
+	if (launchExecBasename === "omp" || launchExecBasename.startsWith("omp-")) return true;
 	if (launchExecBasename === "bun" && rawArgv.length >= 2) {
 		const entry = rawArgv[1];
 		const base = path.basename(entry);
@@ -217,12 +218,12 @@ interface ParsedFlag {
 }
 
 export function filterLaunchArgsForResume(params: {
-	rawArgv: string[];
+	rawArgv: readonly string[];
 	launchExecBasename: string;
 	launchCwd: string;
 	sessionCwd: string;
-	launchEnvFlags: Record<SessionEnvVar, boolean>;
-	allowEnvVars: string[];
+	launchEnvFlags: Readonly<Record<SessionEnvVar, boolean>>;
+	allowEnvVars: readonly string[];
 	activeRule?: ActiveRexRule | null;
 }): FilterResumeResult {
 	const {

@@ -1,4 +1,4 @@
-const REX_BLOCK_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const REX_BLOCK_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 export const REX_CONTEXT_MARKER = "<!-- omp-rex:context -->";
 
@@ -22,11 +22,13 @@ export function appendRexContext(
 	const block = buildRexContextBlock(rexBlock);
 
 	if (Array.isArray(systemPrompt)) {
-		if (systemPrompt.some((part) => part.includes(REX_CONTEXT_MARKER))) {
+		if (systemPrompt.some((part) => typeof part === "string" && part.includes(REX_CONTEXT_MARKER))) {
 			return systemPrompt;
 		}
 		return [...systemPrompt, block];
 	}
+
+	if (typeof systemPrompt !== "string") return undefined;
 
 	if (systemPrompt.includes(REX_CONTEXT_MARKER)) {
 		return systemPrompt;

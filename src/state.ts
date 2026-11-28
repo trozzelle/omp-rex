@@ -24,14 +24,15 @@ export interface ResumeReportRecord {
 }
 
 export interface OmpRexState {
-	token: string | null;
-	tokenCaptured: boolean;
-	tokenInvalid: boolean;
-	launchCwd: string;
-	launchExecBasename: string;
-	launchArgv: string[];
-	launchEnvFlags: Record<SessionEnvVar, boolean>;
-	nestedTerminal: string | null;
+	readonly token: string | null;
+	readonly tokenCaptured: boolean;
+	readonly tokenCEnvironScrubbed: boolean;
+	readonly tokenInvalid: boolean;
+	readonly launchCwd: string;
+	readonly launchExecBasename: string;
+	readonly launchArgv: readonly string[];
+	readonly launchEnvFlags: Readonly<Record<SessionEnvVar, boolean>>;
+	readonly nestedTerminal: string | null;
 	lastTime: number;
 	hasReported: boolean;
 	lastReport: ResumeReportRecord | null;
@@ -48,6 +49,35 @@ function detectNestedTerminal(env: NodeJS.ProcessEnv): string | null {
 	return null;
 }
 
+const MUSL_ARCH_MAP: Record<string, string> = {
+	x64: "x86_64",
+	arm64: "aarch64",
+	arm: "armhf",
+	ia32: "i386",
+	riscv64: "riscv64",
+	s390x: "s390x",
+	ppc64: "powerpc64le",
+};
+
+export function getLibcCandidates(
+	platform: NodeJS.Platform,
+	arch: string,
+	suffix: string,
+): string[] {
+	if (platform === "darwin") return [`libSystem.${suffix}`];
+	if (platform === "freebsd") return [`libc.${suffix}.7`, `libc.${suffix}`];
+	const muslArch = MUSL_ARCH_MAP[arch] ?? arch;
+	return [
+		`libc.${suffix}.6`,
+		`libc.musl-${muslArch}.${suffix}.1`,
+		`ld-musl-${muslArch}.${suffix}.1`,
+		`libc.${suffix}`,
+	];
+}
+
+// Note: POSIX unsetenv() is MT-Unsafe if native threads read getenv() concurrently.
+// This is invoked at most once during synchronous startup module initialization
+// before tool/MCP/subagent execution to minimize any concurrency window.
 function unsetProcessCEnviron(name: string): boolean {
 	if (process.platform === "win32") return false;
 	try {
@@ -60,12 +90,7 @@ function unsetProcessCEnviron(name: string): boolean {
 			FFIType: { cstring: unknown; int: unknown };
 			suffix: string;
 		};
-		const candidates =
-			process.platform === "darwin"
-				? [`libSystem.${ffi.suffix}`]
-				: process.platform === "freebsd"
-					? [`libc.${ffi.suffix}.7`, `libc.${ffi.suffix}`]
-					: [`libc.${ffi.suffix}.6`, `libc.${ffi.suffix}`];
+		const candidates = getLibcCandidates(process.platform, process.arch, ffi.suffix);
 		const nameBuf = Buffer.from(`${name}\0`, "utf8");
 		for (const libName of candidates) {
 			try {
@@ -94,6 +119,7 @@ export function captureAndScrubState(
 	argv: string[] = process.argv,
 ): OmpRexState {
 	const rawToken = env.OSC7577_TOKEN;
+	let tokenCEnvironScrubbed = false;
 	if (rawToken !== undefined) {
 		delete env.OSC7577_TOKEN;
 		if (env === process.env) {
@@ -103,7 +129,7 @@ export function captureAndScrubState(
 			// In Bun, `delete process.env.X` does not call POSIX unsetenv() on C
 			// `environ`, so OMP's native Rust shell/PTY still inherits the token
 			// unless we clear C `environ` explicitly.
-			unsetProcessCEnviron("OSC7577_TOKEN");
+			tokenCEnvironScrubbed = unsetProcessCEnviron("OSC7577_TOKEN");
 		}
 	}
 
@@ -124,16 +150,10 @@ export function captureAndScrubState(
 	for (const key of SESSION_ENV_VARS) {
 		launchEnvFlags[key] = typeof env[key] === "string" && env[key]!.length > 0;
 	}
+	const frozenLaunchArgv = Object.freeze([...argv]);
+	const frozenLaunchEnvFlags = Object.freeze(launchEnvFlags);
 
-	return {
-		token,
-		tokenCaptured,
-		tokenInvalid,
-		launchCwd: cwd,
-		launchExecBasename: path.basename(execPath),
-		launchArgv: [...argv],
-		launchEnvFlags,
-		nestedTerminal: detectNestedTerminal(env),
+	const state = {
 		lastTime: 0,
 		hasReported: false,
 		lastReport: null,
@@ -141,7 +161,41 @@ export function captureAndScrubState(
 		pendingSessionId: null,
 		warnedUntrusted: false,
 		inlinePromptWarning: false,
-	};
+	} as OmpRexState;
+
+	Object.defineProperties(state, {
+		token: { value: token, writable: false, enumerable: false, configurable: false },
+		tokenCaptured: { value: tokenCaptured, writable: false, enumerable: true, configurable: false },
+		tokenCEnvironScrubbed: {
+			value: tokenCEnvironScrubbed,
+			writable: false,
+			enumerable: true,
+			configurable: false,
+		},
+		tokenInvalid: { value: tokenInvalid, writable: false, enumerable: true, configurable: false },
+		launchCwd: { value: cwd, writable: false, enumerable: true, configurable: false },
+		launchExecBasename: {
+			value: path.basename(execPath),
+			writable: false,
+			enumerable: true,
+			configurable: false,
+		},
+		launchArgv: { value: frozenLaunchArgv, writable: false, enumerable: true, configurable: false },
+		launchEnvFlags: {
+			value: frozenLaunchEnvFlags,
+			writable: false,
+			enumerable: true,
+			configurable: false,
+		},
+		nestedTerminal: {
+			value: detectNestedTerminal(env),
+			writable: false,
+			enumerable: true,
+			configurable: false,
+		},
+	});
+
+	return state;
 }
 
 export function getOrInitState(): OmpRexState {

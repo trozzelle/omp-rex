@@ -7,12 +7,16 @@ function makeHarness(
 	overrides: {
 		token?: string;
 		argv?: string[];
+		config?: Partial<typeof DEFAULT_CONFIG>;
 		fileExists?: (p: string) => boolean;
 		sink?: (seq: string) => boolean;
 		hasTty?: () => boolean;
 		rexBlock?: string;
 		queryRecords?: (block: string, pid: number) => Promise<any>;
 		queryActiveRule?: () => Promise<any>;
+		queryActiveRuleDetailed?: () => Promise<any>;
+		writeRuleFile?: (variant: "full" | "minimal") => string;
+		env?: NodeJS.ProcessEnv;
 		platform?: NodeJS.Platform;
 		getUid?: () => number;
 	} = {},
@@ -43,7 +47,7 @@ function makeHarness(
 
 	const ext = createOmpRexExtension({
 		state,
-		config: { ...DEFAULT_CONFIG },
+		config: { ...DEFAULT_CONFIG, ...overrides.config },
 		sink: overrides.sink ?? ((seq) => (writes.push(seq), true)),
 		hasTty: overrides.hasTty ?? (() => true),
 		fileExists: overrides.fileExists ?? (() => true),
@@ -52,8 +56,11 @@ function makeHarness(
 		pid: 4242,
 		nowMs: () => 1_795_543_200_000,
 		rexBlock: overrides.rexBlock,
+		env: overrides.env,
 		queryActiveRule: overrides.queryActiveRule ?? (async () => null),
+		queryActiveRuleDetailed: overrides.queryActiveRuleDetailed,
 		queryRecords: overrides.queryRecords ?? (async () => ({ ok: true, records: [] })),
+		writeRuleFile: overrides.writeRuleFile,
 	});
 	ext(pi);
 
@@ -345,5 +352,150 @@ describe("omp-rex extension lifecycle", () => {
 			level: "warning",
 		});
 		expect(writes.at(-1)).toContain(":clear=1:");
+	});
+
+	test("/rex status reports C environ scrub status accurately", async () => {
+		const h = makeHarness({ token: "dummy-token-replace-me-1234" });
+		const cmd = h.commands.get("rex");
+		const ctx = h.makeCtx();
+
+		// captureAndScrubState with a mock env does not touch process C environ
+		await cmd.handler("status", ctx);
+		expect(h.notifications.at(-1)?.msg).toContain(
+			"OSC7577_TOKEN: captured (JS env scrubbed; C environ scrub unavailable)",
+		);
+	});
+
+	test("maybeVerifyTrustOnce retries after empty initial query or rejection and latches once a record is observed", async () => {
+		let calls = 0;
+		const h = makeHarness({
+			token: "dummy-token-replace-me-1234",
+			rexBlock: "blk_1",
+			queryRecords: async () => {
+				calls++;
+				if (calls === 1) return { ok: true, records: [] };
+				if (calls === 2) throw new Error("transient failure");
+				return {
+					ok: true,
+					records: [{ ownerPid: 4242, trusted: false, untrustedReason: "no_rule" }],
+				};
+			},
+		});
+		const ctx = h.makeCtx();
+
+		await h.emit("session_start", { type: "session_start" }, ctx);
+		await new Promise((r) => setTimeout(r, 15));
+		expect(h.state.warnedUntrusted).toBe(false);
+		expect(h.notifications).toHaveLength(0);
+
+		await h.emit("session_switch", { type: "session_switch" }, ctx);
+		await new Promise((r) => setTimeout(r, 15));
+		expect(h.state.warnedUntrusted).toBe(false);
+		expect(h.notifications).toHaveLength(0);
+
+		await h.emit("session_switch", { type: "session_switch" }, ctx);
+		await new Promise((r) => setTimeout(r, 15));
+		expect(h.state.warnedUntrusted).toBe(true);
+		expect(h.notifications).toHaveLength(1);
+		expect(h.notifications[0].msg).toContain("no_rule");
+
+		// Once latched, subsequent reports do not re-query.
+		await h.emit("session_switch", { type: "session_switch" }, ctx);
+		await new Promise((r) => setTimeout(r, 15));
+		expect(calls).toBe(3);
+	});
+
+	test("does not permanently cache transient rex rule errors and surfaces them in /rex status", async () => {
+		let attempts = 0;
+		const h = makeHarness({
+			token: "dummy-token-replace-me-1234",
+			queryActiveRuleDetailed: async () => {
+				attempts++;
+				if (attempts === 1) return { ok: false, error: "rex_timeout" };
+				if (attempts === 2) return { ok: true, rule: null };
+				return { ok: false, error: "broken_init_lua" };
+			},
+		});
+		const ctx = h.makeCtx();
+
+		await h.emit("session_start", { type: "session_start" }, ctx);
+		expect(attempts).toBe(1);
+		// Second report retries instead of using a permanently cached failure.
+		await h.emit("session_switch", { type: "session_switch" }, ctx);
+		expect(attempts).toBe(2);
+
+		const cmd = h.commands.get("rex");
+		await cmd.handler("status", ctx);
+		expect(h.notifications.at(-1)?.msg).toContain("Rex rule: unavailable (broken_init_lua)");
+	});
+
+	test("skips reporting when resumeMode=restore is not permitted by active Rex rule command", async () => {
+		const h = makeHarness({
+			token: "dummy-token-replace-me-1234",
+			config: { resumeMode: "restore" },
+			queryActiveRule: async () => ({
+				hasFlagsTable: false,
+				flags: {},
+				allowedVerbs: ["--resume"],
+			}),
+		});
+		await h.emit("session_start", { type: "session_start" }, h.makeCtx());
+		expect(h.writes).toHaveLength(0);
+		expect(h.state.lastSkipReason).toBe("resume_verb_not_in_rex_rule:--restore");
+	});
+
+	test("handles win32, uid=0, no_tty, resumeMode=restore, empty ctx.cwd, unknown /rex subcmd, /rex rule --write, and never leaks token", async () => {
+		const secret = "super-secret-osc7577-token-9999";
+
+		const winH = makeHarness({ token: secret, platform: "win32" });
+		await winH.emit("session_start", { type: "session_start" }, winH.makeCtx());
+		expect(winH.writes).toHaveLength(0);
+		expect(winH.state.lastSkipReason).toBe("unsupported_platform_win32");
+
+		const rootH = makeHarness({ token: secret, getUid: () => 0 });
+		await rootH.emit("session_start", { type: "session_start" }, rootH.makeCtx());
+		expect(rootH.writes).toHaveLength(0);
+		expect(rootH.state.lastSkipReason).toBe("unsupported_root_user");
+
+		const noTtyH = makeHarness({ token: secret, hasTty: () => false });
+		await noTtyH.emit("session_start", { type: "session_start" }, noTtyH.makeCtx());
+		expect(noTtyH.writes).toHaveLength(0);
+		expect(noTtyH.state.lastSkipReason).toBe("no_tty");
+
+		let failWrite = false;
+		const restoreH = makeHarness({
+			token: secret,
+			config: { resumeMode: "restore" },
+			env: { XDG_CONFIG_HOME: "/xdg/cfg" },
+			writeRuleFile: (variant) => {
+				if (failWrite) throw new Error("EACCES: denied");
+				return `/xdg/cfg/rex/omp-resume-${variant}.lua`;
+			},
+		});
+		const cmd = restoreH.commands.get("rex");
+		const ctx = restoreH.makeCtx({ cwd: "" });
+
+		await cmd.handler("report", ctx);
+		expect(restoreH.state.lastReport?.argv.slice(0, 2)).toEqual(["omp", "--restore"]);
+		expect(restoreH.notifications.at(-1)?.msg).toContain("Reported: omp --restore ");
+		expect(restoreH.notifications.at(-1)?.msg).not.toContain(secret);
+
+		await cmd.handler("status", ctx);
+		expect(restoreH.notifications.at(-1)?.msg).toContain("omp-rex status");
+		expect(restoreH.notifications.at(-1)?.msg).not.toContain(secret);
+
+		await cmd.handler("rule --write", ctx);
+		expect(restoreH.notifications.at(-1)?.level).toBe("info");
+		expect(restoreH.notifications.at(-1)?.msg).toContain("/xdg/cfg/rex/init.lua");
+		expect(restoreH.notifications.at(-1)?.msg).not.toContain(secret);
+
+		failWrite = true;
+		await cmd.handler("rule --write", ctx);
+		expect(restoreH.notifications.at(-1)?.level).toBe("error");
+		expect(restoreH.notifications.at(-1)?.msg).toContain("EACCES: denied");
+
+		await cmd.handler("bogus", ctx);
+		expect(restoreH.notifications.at(-1)?.level).toBe("warning");
+		expect(restoreH.notifications.at(-1)?.msg).toContain('Unknown /rex subcommand "bogus"');
 	});
 });

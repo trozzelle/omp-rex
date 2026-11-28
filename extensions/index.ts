@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import {
 	extractUserArgv,
 	filterLaunchArgsForResume,
@@ -7,14 +8,16 @@ import {
 import { loadConfig, type OmpRexConfig } from "../src/config.ts";
 import { formatOsc7577Clear, formatOsc7577Report, isValidUuid } from "../src/osc7577.ts";
 import {
-	queryActiveRexRule,
+	queryActiveRexRuleDetailed,
 	queryProgramResumeRecords,
+	type ActiveRuleQueryResult,
 	type RexResumeRecord,
 } from "../src/rex-cli.ts";
 import { appendRexContext, isValidRexBlock } from "../src/rex-context.ts";
 import {
 	detectRuleDrift,
 	generateRexRuleLua,
+	resolveRexConfigDir,
 	writeRexRuleFile,
 	type RuleVariant,
 } from "../src/rex-rule.ts";
@@ -29,6 +32,36 @@ import { hasInteractiveTty, writeOscAtomic, type TerminalWriteSink } from "../sr
 // Capture and scrub OSC7577_TOKEN immediately at module evaluation time.
 const PROCESS_STATE = getOrInitState();
 
+export interface OmpExtensionContext {
+	hasUI?: boolean;
+	cwd?: string;
+	sessionManager?: {
+		getSessionId?: () => string | undefined;
+		getSessionFile?: () => string | undefined;
+	};
+	ui?: {
+		notify?: (message: string, level?: "info" | "warning" | "error") => void;
+	};
+}
+
+export interface OmpBeforeAgentStartEvent {
+	systemPrompt?: string | string[];
+}
+
+export interface OmpExtensionApi {
+	on: (
+		event: string,
+		handler: (event: OmpBeforeAgentStartEvent | unknown, ctx: OmpExtensionContext) => unknown,
+	) => void;
+	registerCommand: (
+		name: string,
+		definition: {
+			description: string;
+			handler: (rawArgs: string, ctx: OmpExtensionContext) => Promise<void> | void;
+		},
+	) => void;
+}
+
 export interface ExtensionRuntimeDeps {
 	state?: OmpRexState;
 	config?: OmpRexConfig;
@@ -41,7 +74,9 @@ export interface ExtensionRuntimeDeps {
 	pid?: number;
 	nowMs?: () => number;
 	rexBlock?: string;
+	env?: NodeJS.ProcessEnv;
 	queryActiveRule?: () => Promise<ActiveRexRule | null>;
+	queryActiveRuleDetailed?: () => Promise<ActiveRuleQueryResult>;
 	queryRecords?: (
 		block: string,
 		pid: number,
@@ -50,7 +85,7 @@ export interface ExtensionRuntimeDeps {
 }
 
 export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
-	return function ompRexExtension(pi: any): void {
+	return function ompRexExtension(pi: OmpExtensionApi): void {
 		const state = deps.state ?? PROCESS_STATE;
 		const loaded = deps.config
 			? { config: deps.config, warning: deps.configWarning }
@@ -66,14 +101,19 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 		const nowMs = deps.nowMs ?? (() => Date.now());
 		const rexBlockRaw = deps.rexBlock !== undefined ? deps.rexBlock : process.env.REX_BLOCK;
 		const rexBlock = isValidRexBlock(rexBlockRaw) ? rexBlockRaw : null;
-		const fetchActiveRule = deps.queryActiveRule ?? (() => queryActiveRexRule());
+		const fetchActiveRule: () => Promise<ActiveRuleQueryResult> = deps.queryActiveRuleDetailed
+			? deps.queryActiveRuleDetailed
+			: deps.queryActiveRule
+				? async () => ({ ok: true, rule: await deps.queryActiveRule!() })
+				: () => queryActiveRexRuleDetailed();
 		const fetchRecords = deps.queryRecords ?? ((b, p) => queryProgramResumeRecords(b, p));
 		const persistRuleFile = deps.writeRuleFile ?? ((v) => writeRexRuleFile(v));
 
 		let cachedRule: ActiveRexRule | null | undefined;
 		let ruleGeneration = 0;
-		let inFlightRule: { generation: number; promise: Promise<ActiveRexRule | null> } | null = null;
+		let inFlightRule: { generation: number; promise: Promise<ActiveRuleQueryResult> } | null = null;
 		let reportGeneration = 0;
+		let verifyTrustInFlight = false;
 		let inFlightReport: {
 			sessionId: string;
 			sessionFile: string;
@@ -92,18 +132,18 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 			| { status: "skipped"; reason: string }
 			| { status: "superseded" };
 
-		async function ensureActiveRule(forceRefresh = false): Promise<ActiveRexRule | null> {
+		async function ensureActiveRule(forceRefresh = false): Promise<ActiveRuleQueryResult> {
 			if (!forceRefresh) {
-				if (cachedRule !== undefined) return cachedRule;
+				if (cachedRule !== undefined) return { ok: true, rule: cachedRule };
 				if (inFlightRule) return inFlightRule.promise;
 			}
 			const generation = ++ruleGeneration;
 			const promise = fetchActiveRule()
-				.then((rule) => {
-					if (generation === ruleGeneration) {
-						cachedRule = rule;
+				.then((result) => {
+					if (result.ok && generation === ruleGeneration) {
+						cachedRule = result.rule;
 					}
-					return rule;
+					return result;
 				})
 				.finally(() => {
 					if (inFlightRule?.generation === generation) {
@@ -134,27 +174,35 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 			}
 		}
 
-		function maybeVerifyTrustOnce(ctx: any): void {
-			if (state.warnedUntrusted || !rexBlock) return;
-			state.warnedUntrusted = true;
-			void fetchRecords(rexBlock, pid).then((res) => {
-				if (!res.ok || res.records.length === 0) return;
-				const rec = res.records[0];
-				if (rec.trusted) return;
-				const reason = rec.untrustedReason ?? "untrusted";
-				const hint =
-					reason === "no_rule"
-						? " Run `/rex rule` to add a Rex trust rule."
-						: " Run `/rex` for details.";
-				ctx.ui?.notify?.(
-					`omp-rex: Rex did not trust this resume record (${reason}).${hint}`,
-					"warning",
-				);
-			});
+		function maybeVerifyTrustOnce(ctx: OmpExtensionContext): void {
+			if (state.warnedUntrusted || verifyTrustInFlight || !rexBlock) return;
+			verifyTrustInFlight = true;
+			void fetchRecords(rexBlock, pid)
+				.then((res) => {
+					if (!res.ok || res.records.length === 0) return;
+					state.warnedUntrusted = true;
+					const rec = res.records[0];
+					if (rec.trusted) return;
+					const reason = rec.untrustedReason ?? "untrusted";
+					const hint =
+						reason === "no_rule"
+							? " Run `/rex rule` to add a Rex trust rule."
+							: " Run `/rex` for details.";
+					ctx.ui?.notify?.(
+						`omp-rex: Rex did not trust this resume record (${reason}).${hint}`,
+						"warning",
+					);
+				})
+				.catch(() => {
+					// Best-effort trust verification; retry on a later report.
+				})
+				.finally(() => {
+					verifyTrustInFlight = false;
+				});
 		}
 
 		async function reportForContext(
-			ctx: any,
+			ctx: OmpExtensionContext,
 			opts: { forceRuleRefresh?: boolean } = {},
 		): Promise<ReportOutcome> {
 			if (!ctx?.hasUI) return { status: "skipped", reason: "no_ui" };
@@ -183,7 +231,7 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 			const token = state.token;
 			const sessionId: string = ctx.sessionManager?.getSessionId?.() ?? "";
 			const sessionFile: string = ctx.sessionManager?.getSessionFile?.() ?? "";
-			const sessionCwd: string = ctx.cwd ?? state.launchCwd;
+			const sessionCwd: string = ctx.cwd || state.launchCwd;
 
 			if (!sessionId || !isValidUuid(sessionId)) {
 				invalidateInFlightReport();
@@ -219,10 +267,11 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 			const generation = invalidateInFlightReport();
 			const promise = (async (): Promise<ReportOutcome> => {
 				try {
-					const activeRule = await ensureActiveRule(opts.forceRuleRefresh);
+					const ruleResult = await ensureActiveRule(opts.forceRuleRefresh);
 					if (generation !== reportGeneration) {
 						return { status: "superseded" };
 					}
+					const activeRule = ruleResult.ok ? ruleResult.rule : null;
 
 					const filtered = filterLaunchArgsForResume({
 						rawArgv: state.launchArgv,
@@ -242,6 +291,11 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 					}
 
 					const verb = config.resumeMode === "restore" ? "--restore" : "--resume";
+					if (activeRule?.allowedVerbs && !activeRule.allowedVerbs.includes(verb)) {
+						const reason = `resume_verb_not_in_rex_rule:${verb}`;
+						clearIfPreviouslyReported(reason);
+						return { status: "skipped", reason };
+					}
 					const argv = ["omp", verb, sessionId, ...filtered.flags];
 					const timestamp = nextMonotonicTime(state, nowMs());
 					const formatted = formatOsc7577Report({
@@ -286,27 +340,28 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 			return promise;
 		}
 
-		pi.on("session_start", async (_event: any, ctx: any) => {
+		pi.on("session_start", async (_event, ctx) => {
 			await reportForContext(ctx);
 		});
 
-		pi.on("session_switch", async (_event: any, ctx: any) => {
+		pi.on("session_switch", async (_event, ctx) => {
 			await reportForContext(ctx);
 		});
 
-		const flushDeferred = async (_event: any, ctx: any) => {
+		const flushDeferred = async (_event: unknown, ctx: OmpExtensionContext) => {
 			if (!ctx?.hasUI || !state.pendingSessionId) return;
 			await reportForContext(ctx);
 		};
 		pi.on("agent_start", flushDeferred);
 		pi.on("agent_end", flushDeferred);
 
-		pi.on("before_agent_start", (event: any, ctx: any) => {
+		pi.on("before_agent_start", (event, ctx) => {
 			if (!ctx?.hasUI || !config.sessionContext || !rexBlock || launchHasNoTools) {
 				return;
 			}
-			const next = appendRexContext(event?.systemPrompt, rexBlock);
-			if (next !== undefined && next !== event?.systemPrompt) {
+			const promptEvent = event as OmpBeforeAgentStartEvent | undefined;
+			const next = appendRexContext(promptEvent?.systemPrompt, rexBlock);
+			if (next !== undefined && next !== promptEvent?.systemPrompt) {
 				return { systemPrompt: next };
 			}
 		});
@@ -314,9 +369,14 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 		pi.registerCommand("rex", {
 			description:
 				"Inspect Rex integration status, print or write resume.trust.omp rule, or force OSC 7577 report",
-			handler: async (rawArgs: string, ctx: any) => {
+			handler: async (rawArgs: string, ctx: OmpExtensionContext) => {
 				const tokens = (rawArgs ?? "").trim().split(/\s+/).filter(Boolean);
 				const sub = tokens[0] ?? "status";
+				const initLuaHint =
+					deps.env?.XDG_CONFIG_HOME?.startsWith("/") ||
+					(!deps.env && process.env.XDG_CONFIG_HOME?.startsWith("/"))
+						? path.join(resolveRexConfigDir(deps.env ?? process.env), "init.lua")
+						: "~/.config/rex/init.lua";
 
 				if (sub === "rule") {
 					const writeFlag = tokens.includes("--write");
@@ -324,10 +384,11 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 					if (writeFlag) {
 						try {
 							const dest = persistRuleFile(variant);
+							const initPath = path.join(path.dirname(dest), "init.lua");
 							ctx.ui?.notify?.(
 								[
 									`Wrote Rex ${variant} rule to ${dest} (mode 0600).`,
-									'Add `require("omp-resume")` to ~/.config/rex/init.lua, then run:',
+									`Add \`require("omp-resume")\` to ${initPath}, then run:`,
 									"  rex config check && rex config reload",
 								].join("\n"),
 								"info",
@@ -344,7 +405,7 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 						[
 							generateRexRuleLua(variant).trimEnd(),
 							"",
-							"After adding to ~/.config/rex/init.lua, run: rex config check && rex config reload",
+							`After adding to ${initLuaHint}, run: rex config check && rex config reload`,
 						].join("\n"),
 						"info",
 					);
@@ -361,11 +422,27 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 					return;
 				}
 
-				const activeRule = await ensureActiveRule(true);
+				if (sub !== "status") {
+					ctx.ui?.notify?.(
+						`Unknown /rex subcommand "${sub}". Usage: /rex [status | report | rule [full|minimal] [--write]]`,
+						"warning",
+					);
+					return;
+				}
+
+				const ruleResult = await ensureActiveRule(true);
+				const activeRule = ruleResult.ok ? ruleResult.rule : null;
+				const tokenStatus = state.tokenCaptured
+					? state.tokenCEnvironScrubbed
+						? "captured & scrubbed"
+						: "captured (JS env scrubbed; C environ scrub unavailable)"
+					: state.tokenInvalid
+						? "invalid format"
+						: "absent";
 				const lines: string[] = [
 					"omp-rex status",
 					`  REX_BLOCK: ${rexBlock ?? "(unset)"}`,
-					`  OSC7577_TOKEN: ${state.tokenCaptured ? "captured & scrubbed" : state.tokenInvalid ? "invalid format" : "absent"}`,
+					`  OSC7577_TOKEN: ${tokenStatus}`,
 					`  Config: resumeMode=${config.resumeMode}, sessionContext=${config.sessionContext}, allowEnvVars=[${config.allowEnvVars.join(", ")}]`,
 				];
 				if (loaded.warning) lines.push(`  Config warning: ${loaded.warning}`);
@@ -379,8 +456,10 @@ export function createOmpRexExtension(deps: ExtensionRuntimeDeps = {}) {
 						"  Warning: inline --system-prompt/--append-system-prompt is stored plaintext in Rex snapshots and may exceed the 2048B limit; prefer --system-prompt-template.",
 					);
 				}
-				if (activeRule) {
-					const drift = detectRuleDrift(activeRule);
+				if (!ruleResult.ok) {
+					lines.push(`  Rex rule: unavailable (${ruleResult.error})`);
+				} else if (activeRule) {
+					const drift = detectRuleDrift(activeRule, config.resumeMode);
 					lines.push(
 						`  Rex rule: ${activeRule.hasFlagsTable ? `full (${Object.keys(activeRule.flags).length} flags)` : "minimal (no flags)"}`,
 					);
