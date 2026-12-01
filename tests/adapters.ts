@@ -1,7 +1,16 @@
-import type { ProcessExecResult, RexProcessPort } from "../src/rex.ts";
+import type { ProcessExecResult, RexEventStreamHandle, RexProcessPort } from "../src/rex.ts";
+
+export interface FakeEventStream extends RexEventStreamHandle {
+	readonly bin: string;
+	readonly args: readonly string[];
+	killed: boolean;
+	emitLine(line: string): void;
+	emitClose(code?: number | null, error?: string): void;
+}
 
 export interface MemoryRexProcessAdapter extends RexProcessPort {
 	readonly calls: Array<{ bin: string; args: readonly string[]; timeoutMs: number }>;
+	readonly eventStreams: FakeEventStream[];
 }
 
 export function createMemoryRexProcessAdapter(opts: {
@@ -15,13 +24,49 @@ export function createMemoryRexProcessAdapter(opts: {
 }): MemoryRexProcessAdapter {
 	const bins = new Set<string>(opts.binaries ?? []);
 	const calls: Array<{ bin: string; args: readonly string[]; timeoutMs: number }> = [];
+	const eventStreams: FakeEventStream[] = [];
 
 	return {
 		platform: opts.platform ?? "darwin",
 		calls,
+		eventStreams,
 		async exec(bin, args, timeoutMs) {
 			calls.push({ bin, args: [...args], timeoutMs });
 			return opts.exec(bin, args, timeoutMs);
+		},
+		spawnEvents(bin, args) {
+			const lineCbs: Array<(line: string) => void> = [];
+			const closeCbs: Array<(code: number | null, error?: string) => void> = [];
+			let closed = false;
+			const stream: FakeEventStream = {
+				bin,
+				args: [...args],
+				killed: false,
+				onLine(cb) {
+					lineCbs.push(cb);
+				},
+				onClose(cb) {
+					closeCbs.push(cb);
+				},
+				kill() {
+					stream.killed = true;
+					if (!closed) {
+						closed = true;
+						for (const cb of closeCbs) cb(null);
+					}
+				},
+				emitLine(line) {
+					if (closed) return;
+					for (const cb of lineCbs) cb(line);
+				},
+				emitClose(code = null, error?: string) {
+					if (closed) return;
+					closed = true;
+					for (const cb of closeCbs) cb(code, error);
+				},
+			};
+			eventStreams.push(stream);
+			return stream;
 		},
 		hasBinary: (binPath) => bins.has(binPath),
 	};
