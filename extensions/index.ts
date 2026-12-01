@@ -1,6 +1,14 @@
 import { hasNoToolsFlag } from "../src/cli-flags.ts";
 import { loadConfig, type OmpRexConfig } from "../src/config.ts";
+import {
+	PANES_ENTRY_TYPE,
+	createPaneRegistry,
+	extractLatestPersistedPanes,
+} from "../src/pane-registry.ts";
+import { createPaneWatcher } from "../src/pane-watcher.ts";
+import { getRexArgumentCompletions, runRexCommand } from "../src/rex-commands.ts";
 import { appendRexContext } from "../src/rex-context.ts";
+import { createRexPaneTool, type RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
 import { createRexClient, isValidRexBlock, type RexProcessPort } from "../src/rex.ts";
 
 export interface OmpExtensionContext {
@@ -21,6 +29,18 @@ export interface OmpBeforeAgentStartEvent {
 	systemPrompt?: string | string[];
 }
 
+export interface OmpCustomMessage {
+	readonly customType: string;
+	readonly content: string;
+	readonly display?: boolean;
+	readonly attribution?: "user" | "agent";
+}
+
+export interface OmpSendMessageOptions {
+	readonly deliverAs?: "steer" | "followUp" | "nextTurn";
+	readonly triggerTurn?: boolean;
+}
+
 export interface OmpExtensionApi {
 	on: (
 		event: string,
@@ -34,44 +54,224 @@ export interface OmpExtensionApi {
 			handler: (rawArgs: string, ctx: OmpExtensionContext) => Promise<void> | void;
 		},
 	) => void;
+	registerTool?: (tool: RexPaneToolDefinition) => void;
+	appendEntry?: (customType: string, data: unknown) => void;
+	sendMessage?: (message: OmpCustomMessage, options?: OmpSendMessageOptions) => void;
 }
 
 export interface ExtensionOptions {
 	readonly config?: OmpRexConfig;
+	readonly configWarning?: string;
 	readonly env?: Readonly<NodeJS.ProcessEnv>;
+	readonly homeDir?: string;
+	readonly execPath?: string;
+	readonly pid?: number;
 	readonly argv?: readonly string[];
 	readonly rexProcess?: RexProcessPort;
+	readonly nowMs?: () => number;
 }
 
 export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpExtensionApi) => void {
 	const env = options.env ?? process.env;
-	const loaded = options.config ? { config: options.config } : loadConfig();
+	const loaded = options.config
+		? { config: options.config, warning: options.configWarning }
+		: loadConfig();
 	const rexBlock = isValidRexBlock(env.REX_BLOCK) ? env.REX_BLOCK : null;
 	const noTools = hasNoToolsFlag(options.argv ?? process.argv);
-	const rex = createRexClient({ processPort: options.rexProcess, env });
+	const ownerPid = options.pid ?? process.pid;
+	const nowMs = options.nowMs ?? (() => Date.now());
+	const rex = createRexClient({
+		processPort: options.rexProcess,
+		env,
+		homeDir: options.homeDir,
+		execPath: options.execPath,
+	});
+	const registry = createPaneRegistry(rexBlock ?? undefined);
 
 	return function extension(pi: OmpExtensionApi): void {
+		let cachedSessionId: string | null = null;
+		let resolvingSession: Promise<string | null> | null = null;
+		let latestNotify: ((message: string, level: "info" | "warning" | "error") => void) | null =
+			null;
+
+		function rememberUi(ctx: OmpExtensionContext | undefined): void {
+			if (ctx?.ui?.notify) {
+				latestNotify = ctx.ui.notify;
+			}
+		}
+
+		function persistPanes(): void {
+			if (!cachedSessionId) return;
+			try {
+				pi.appendEntry?.(PANES_ENTRY_TYPE, registry.toPersistedEntry(cachedSessionId));
+			} catch {
+				// Best-effort persistence (may be unavailable outside active session).
+			}
+		}
+
+		const watcher = createPaneWatcher({
+			rex,
+			registry,
+			wakeCooldownMs: loaded.config.wakeCooldownMs,
+			nowMs,
+			notify(message, level) {
+				latestNotify?.(message, level);
+			},
+			wake(payload) {
+				try {
+					pi.sendMessage?.(
+						{
+							customType: "omp-rex:pane-event",
+							content: payload.content,
+							display: true,
+							attribution: "agent",
+						},
+						{ deliverAs: "followUp", triggerTurn: true },
+					);
+				} catch {
+					// Best-effort wake delivery.
+				}
+			},
+			persist: persistPanes,
+		});
+
+		async function resolveSessionId(): Promise<string | null> {
+			if (!rexBlock) return null;
+			if (cachedSessionId) return cachedSessionId;
+			if (!resolvingSession) {
+				resolvingSession = rex
+					.inspectBlock(rexBlock)
+					.then((res) => {
+						if (res.ok) {
+							cachedSessionId = res.sessionId;
+							watcher.setSessionId(res.sessionId);
+							return res.sessionId;
+						}
+						return null;
+					})
+					.finally(() => {
+						resolvingSession = null;
+					});
+			}
+			return resolvingSession;
+		}
+
+		function onRegistryChanged(): void {
+			persistPanes();
+			watcher.sync();
+		}
+
+		async function reconcileSession(ctx: OmpExtensionContext): Promise<void> {
+			rememberUi(ctx);
+			if (!rexBlock) return;
+			const sessionId = await resolveSessionId();
+			if (!sessionId) return;
+
+			const entries =
+				ctx?.sessionManager?.getBranch?.() ?? ctx?.sessionManager?.getEntries?.() ?? [];
+			const persisted = extractLatestPersistedPanes(entries, sessionId);
+			if (!persisted) {
+				watcher.sync();
+				return;
+			}
+
+			const listed = await rex.listBlocks(sessionId);
+			if (!listed.ok) return;
+
+			const result = registry.reconcileFromPersisted(persisted, listed.blocks);
+			await Promise.all(
+				result.restored.map(async (blockId) => {
+					const [procRes, portsRes] = await Promise.all([
+						rex.queryBlockProcess(blockId),
+						rex.queryBlockPorts(blockId),
+					]);
+					if (procRes.ok) registry.recordForeground(blockId, procRes.foreground, nowMs());
+					if (portsRes.ok) registry.recordPorts(blockId, portsRes.ports);
+				}),
+			);
+
+			if (result.pruned.length > 0) {
+				persistPanes();
+			}
+			watcher.sync();
+		}
+
+		pi.on("session_start", async (_event, ctx) => {
+			await reconcileSession(ctx);
+		});
+
+		pi.on("session_switch", async (_event, ctx) => {
+			await reconcileSession(ctx);
+		});
+
 		pi.on("before_agent_start", (event, ctx) => {
+			rememberUi(ctx);
 			if (!ctx?.hasUI || !loaded.config.sessionContext || !rexBlock || noTools) {
 				return;
 			}
 			const promptEvent = event as OmpBeforeAgentStartEvent | undefined;
-			const next = appendRexContext(promptEvent?.systemPrompt, rexBlock);
+			const recentEvents = registry.drainUnreadEvents();
+			const next = appendRexContext(promptEvent?.systemPrompt, {
+				rexBlock,
+				sessionId: cachedSessionId,
+				panes: registry.list(),
+				recentEvents,
+			});
 			if (next !== undefined && next !== promptEvent?.systemPrompt) {
 				return { systemPrompt: next };
 			}
 		});
 
-		pi.registerCommand("rex", {
-			description: "Inspect Rex integration status or generate resume.trust.omp rule",
-			handler: async (rawArgs: string, ctx: OmpExtensionContext) => {
-				const sub = (rawArgs ?? "").trim().split(/\s+/)[0] || "status";
-				if (sub === "rule") {
-					const rendered = rex.renderRule("full");
-					ctx.ui?.notify?.(rendered.lua.trimEnd(), "info");
-					return;
+		pi.on("session_shutdown", async (_event, ctx) => {
+			rememberUi(ctx);
+			watcher.stop();
+			if (loaded.config.closeOwnedOnExit) {
+				const ownedIds = registry
+					.list()
+					.filter((e) => e.role === "owned")
+					.map((e) => e.blockId);
+				if (ownedIds.length > 0) {
+					await rex.closeBlocks(ownedIds);
+					registry.clearOwned();
 				}
-				ctx.ui?.notify?.(`omp-rex status\n  REX_BLOCK: ${rexBlock ?? "(unset)"}`, "info");
+			}
+		});
+
+		if (rexBlock) {
+			pi.registerTool?.(
+				createRexPaneTool({
+					rex,
+					registry,
+					config: loaded.config,
+					rexBlock,
+					resolveSessionId,
+					onRegistryChanged,
+					nowMs,
+				}),
+			);
+		}
+
+		pi.registerCommand("rex", {
+			description:
+				"Inspect Rex integration status, manage watched/owned panes, or generate resume.trust.omp rule",
+			getArgumentCompletions(prefix: string) {
+				return getRexArgumentCompletions(prefix, registry);
+			},
+			handler: async (rawArgs: string, ctx: OmpExtensionContext) => {
+				rememberUi(ctx);
+				const note = await runRexCommand(rawArgs, {
+					rex,
+					registry,
+					config: loaded.config,
+					configWarning: loaded.warning,
+					rexBlock,
+					ownerPid,
+					watcherStatus: () => watcher.status(),
+					resolveSessionId,
+					onRegistryChanged,
+					nowMs,
+				});
+				ctx.ui?.notify?.(note.message, note.level);
 			},
 		});
 	};
