@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  OMP_VERSION: "19.1.0"
+  OMP_VERSION: "19.4.1"
   BUN_VERSION: "1.4.5"
   NODE_VERSION: "22"
 
@@ -71,7 +71,7 @@ jobs:
           bun install -g "@oh-my-pi/pi-coding-agent@${OMP_VERSION}"
           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
 
-      - name: Test (unit + real OMP PTY)
+      - name: Test
         run: bun test
 
       - name: Load smoke and CLI flag drift check

@@ -24,7 +24,7 @@ export function buildCatalog({ version, ref, sha }) {
 			{
 				name: PLUGIN_NAME,
 				description:
-					"Rex terminal multiplexer integration for OMP: Program Resume (OSC 7577), synced trust rule generation, Rex context awareness, and /rex diagnostics.",
+					"Rex terminal multiplexer harness integration for OMP: managed companion panes, event-driven /rex watch, Rex context injection, and omp 19.3+ trust rule management.",
 				version: bare,
 				source: { source: "github", repo: REPO, ref, sha },
 				homepage: `https://github.com/${REPO}#readme`,

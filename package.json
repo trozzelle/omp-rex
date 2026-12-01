@@ -1,7 +1,7 @@
 {
   "name": "omp-rex",
   "version": "0.1.3",
-  "description": "Rex terminal multiplexer integration for OMP: Program Resume (OSC 7577), synced trust rule generation, Rex context awareness, and /rex diagnostics.",
+  "description": "Rex terminal multiplexer harness integration for OMP: managed companion panes, event-driven /rex watch, Rex context injection, and omp 19.3+ trust rule management.",
   "type": "module",
   "private": true,
   "license": "MIT",
@@ -10,7 +10,8 @@
     "oh-my-pi",
     "pi-extension",
     "rex",
-    "osc7577",
+    "companion-panes",
+    "multiplexer",
     "terminal"
   ],
   "repository": {
