@@ -974,4 +974,71 @@ describe("/rex commands", () => {
 		expect(unknownSub.message).toContain("agents");
 		expect(unknownSub.message).toContain("focus");
 	});
+
+	test("/rex focus resolves short IDs and labels that /rex agents --all lists from other sessions", async () => {
+		const focusedCalls: string[] = [];
+		const blocksBySession: Record<string, Array<Record<string, string>>> = {
+			"session:s1": [{ block_id: "block:self", label: "omp" }],
+			"session:s2": [
+				{ block_id: "block:01a2-far777", label: "far-agent" },
+				{ block_id: "block:01a2-dup111", label: "twin" },
+			],
+			"session:s3": [{ block_id: "block:01a2-dup222", label: "twin" }],
+		};
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							sessions: Object.keys(blocksBySession).map((session_id) => ({ session_id, label: session_id })),
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					const blocks = (blocksBySession[args[3]] ?? []).map((b) => ({
+						...b,
+						creator_name: "com.superlogical.terminal",
+						flavor: "com.superlogical.terminal.shell",
+						placement: "placed",
+					}));
+					return { ok: true, stdout: JSON.stringify({ blocks }) };
+				}
+				if (args[0] === "block" && args[1] === "focus") {
+					focusedCalls.push(args[2]);
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const deps = {
+			rex: createRexClient({ processPort: proc }),
+			registry: createPaneRegistry("block:self"),
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		};
+
+		expect(await runRexCommand("focus far777", deps)).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "far-agent" [far777].',
+		});
+		expect(await runRexCommand("focus far-agent", { ...deps, rexBlock: null })).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "far-agent" [far777].',
+		});
+		expect(focusedCalls).toEqual(["block:01a2-far777", "block:01a2-far777"]);
+
+		const ambiguous = await runRexCommand("focus twin", deps);
+		expect(ambiguous.level).toBe("error");
+		expect(ambiguous.message).toContain("ambiguous");
+		expect(focusedCalls).toHaveLength(2);
+
+		expect(await runRexCommand("focus nowhere", deps)).toEqual({
+			level: "error",
+			message: 'No Rex pane matching "nowhere".',
+		});
+	});
 });

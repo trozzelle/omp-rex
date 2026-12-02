@@ -93,6 +93,8 @@ export interface RexSpawnOptions {
 	readonly focus?: boolean;
 	readonly keepOpen?: boolean;
 	readonly shell?: "login" | "interactive" | "none";
+	/** Extra terminal environment, passed as `--env NAME=VALUE`. Saved with the terminal: never secrets. */
+	readonly env?: Readonly<Record<string, string>>;
 }
 
 export type RexSpawnResult =
@@ -226,13 +228,15 @@ export type RexSessionEvent =
 	| {
 			readonly kind: "program_status_changed";
 			readonly blockId: string;
-			readonly recordId: string;
+			/** True for the root record (absent or empty `id`); child records are false. */
+			readonly root: boolean;
 			readonly status: RexProgramStatus | null;
 	  }
 	| {
 			readonly kind: "program_status_removed";
 			readonly blockId: string;
-			readonly recordId: string;
+			/** True when the removed `ids` include the root record (`""`). */
+			readonly root: boolean;
 	  }
 	| {
 			readonly kind: "ports_changed";
@@ -665,12 +669,23 @@ export function supportsResumeEnvRules(
 	return Number(previewMatch[1]) >= 27;
 }
 
+// omp may run from source under a JS runtime; its execPath is then the runtime, not omp.
+// `bun -p <text>` evaluates code, so never hand a runtime binary to anything that appends omp flags.
+const JS_RUNTIME_BIN_RE = /^(?:bun|bunx|node|nodejs|deno)(?:\.exe)?$/i;
+
 export function resolveOmpBinPath(execPath: string | undefined = process.execPath): string {
-	if (!execPath || execPath.startsWith("~") || !path.isAbsolute(execPath)) {
+	if (
+		!execPath ||
+		execPath.startsWith("~") ||
+		!path.isAbsolute(execPath) ||
+		JS_RUNTIME_BIN_RE.test(path.basename(execPath))
+	) {
 		return "omp";
 	}
 	return execPath;
 }
+
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export function resolveOmpSessionsDir(env: Readonly<NodeJS.ProcessEnv> = process.env): string {
 	const agentDir = env.PI_CODING_AGENT_DIR?.trim();
@@ -1247,18 +1262,21 @@ export function parseSessionEventLine(line: string): RexSessionEvent | null {
 				blockId,
 				foreground: parseForegroundProcess(payload.foreground),
 			};
-		case "program_status_changed":
+		case "program_status_changed": {
+			const status = parseProgramStatus(payload.record);
+			const recordId = typeof payload.id === "string" ? payload.id : "";
 			return {
 				kind: "program_status_changed",
 				blockId,
-				recordId: typeof payload.id === "string" ? payload.id : "",
-				status: parseProgramStatus(payload.record),
+				root: recordId.length === 0 && status?.id === undefined,
+				status,
 			};
+		}
 		case "program_status_removed":
 			return {
 				kind: "program_status_removed",
 				blockId,
-				recordId: typeof payload.id === "string" ? payload.id : "",
+				root: Array.isArray(payload.ids) && payload.ids.includes(""),
 			};
 		case "ports_changed":
 			return {
@@ -1653,6 +1671,10 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			if (opts.cwd.includes("\0") || opts.label.includes("\0")) {
 				return { ok: false, error: "invalid_input" };
 			}
+			const envEntries = Object.entries(opts.env ?? {});
+			if (envEntries.some(([name, value]) => !ENV_NAME_RE.test(name) || value.includes("\0"))) {
+				return { ok: false, error: "invalid_input" };
+			}
 
 			const isWindow = opts.placement === "window";
 			const isFloat = opts.placement === "float";
@@ -1683,6 +1705,9 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				args.push("--interactive");
 			} else if (opts.shell === "none") {
 				args.push("--shell=none");
+			}
+			for (const [name, value] of envEntries) {
+				args.push(`--env=${name}=${value}`);
 			}
 
 			args.push("--json", "--", ...opts.command);

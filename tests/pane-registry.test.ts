@@ -520,7 +520,7 @@ describe("PaneRegistry", () => {
 		expect(reg.get("block:01a2-dsp002")?.lastDispatchedStatusAt).toBe("2026-12-02T10:05:00Z");
 	});
 
-	test("ignores child program status records and tracks blocked, error, and worker done transitions", () => {
+	test("tracks blocked, error, and worker done transitions of the root status record", () => {
 		const reg = createPaneRegistry("block:self");
 		reg.addOwned({
 			blockId: "block:01a2-wrk111",
@@ -540,29 +540,6 @@ describe("PaneRegistry", () => {
 		expect(
 			reg.recordProgramStatus("block:01a2-wrk111", { state: "working", message: "Thinking" }, 10),
 		).toBeNull();
-		expect(reg.get("block:01a2-wrk111")?.programStatus?.state).toBe("working");
-
-		// Child status record via recordId parameter is ignored completely
-		expect(
-			reg.recordProgramStatus(
-				"block:01a2-wrk111",
-				{ state: "blocked", kind: "approval", message: "Subagent prompt" },
-				11,
-				"subagent-1",
-			),
-		).toBeNull();
-		// Child status record via status.id is also ignored
-		expect(
-			reg.recordProgramStatus(
-				"block:01a2-wrk111",
-				{ id: "subagent-2", state: "error", message: "Subagent boom" },
-				12,
-			),
-		).toBeNull();
-		expect(reg.get("block:01a2-wrk111")?.programStatus?.state).toBe("working");
-
-		// Child removal does not clear root status
-		expect(reg.recordProgramStatus("block:01a2-wrk111", null, 13, "subagent-1")).toBeNull();
 		expect(reg.get("block:01a2-wrk111")?.programStatus?.state).toBe("working");
 
 		// Root blocked transition emits unread event with kind and message
@@ -604,7 +581,7 @@ describe("PaneRegistry", () => {
 		expect(
 			reg.recordProgramStatus("block:01a2-pln222", { state: "done", message: "Finished" }, 40),
 		).toBeNull();
-		// Unknown state normalizes to idle without unread events
+		// Unknown states stay unknown and raise no unread events
 		expect(reg.recordProgramStatus("block:01a2-pln222", { state: "custom_unknown" }, 41)).toBeNull();
 		expect(reg.recordProgramStatus("block:01a2-pln222", { state: "idle" }, 42)).toBeNull();
 
@@ -618,7 +595,6 @@ describe("PaneRegistry", () => {
 			"block:01a2-wrk111",
 			{ state: "blocked", kind: "input", message: "Enter code" },
 			50,
-			"",
 			{ suppressUnread: true },
 		);
 		expect(suppressedBlocked).toEqual({
@@ -633,7 +609,6 @@ describe("PaneRegistry", () => {
 				"block:01a2-wrk111",
 				{ state: "blocked", kind: "input", message: "Still waiting" },
 				51,
-				"",
 				{ suppressUnread: true },
 			),
 		).toBeNull();

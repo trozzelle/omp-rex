@@ -1,21 +1,15 @@
 import {
-	WORKER_MODES,
 	formatPaneRef,
+	formatProgramState,
 	isValidWorkerMode,
 	normalizeProgramState,
 	shortBlockId,
+	WORKER_MODES,
 	type NormalizedProgramState,
 	type PaneRegistry,
 	type PaneRole,
 	type WorkerMode,
 } from "./pane-registry.ts";
-export {
-	WORKER_MODES,
-	isValidWorkerMode,
-	normalizeProgramState,
-	type NormalizedProgramState,
-	type WorkerMode,
-};
 import {
 	REX_TERMINAL_CREATOR,
 	type RexBlockInfo,
@@ -67,6 +61,7 @@ const STATE_RANK: Readonly<Record<NormalizedProgramState, number>> = {
 	working: 2,
 	done: 3,
 	idle: 4,
+	unknown: 5,
 };
 
 export function isValidAgentRadarScope(v: unknown): v is AgentRadarScope {
@@ -75,6 +70,14 @@ export function isValidAgentRadarScope(v: unknown): v is AgentRadarScope {
 
 export function isValidAgentRadarStateFilter(v: unknown): v is AgentRadarStateFilter {
 	return typeof v === "string" && VALID_AGENT_RADAR_STATES.has(v);
+}
+
+function isValidWorkerThinkingLevel(v: unknown): v is WorkerThinkingLevel {
+	return typeof v === "string" && VALID_WORKER_THINKING_LEVELS.has(v);
+}
+
+function isValidWorkerApprovalMode(v: unknown): v is WorkerApprovalMode {
+	return typeof v === "string" && VALID_WORKER_APPROVAL_MODES.has(v);
 }
 
 export interface AgentRadarEntry {
@@ -86,7 +89,10 @@ export interface AgentRadarEntry {
 	readonly isSelf: boolean;
 	readonly trackedRole: PaneRole | null;
 	readonly workerMode?: WorkerMode;
+	readonly state: NormalizedProgramState;
 	readonly status: RexProgramStatus;
+	/** Set when title/message were dropped (see ScanAgentsOptions.redactForeignText). */
+	readonly textRedacted?: true;
 }
 
 export interface ScanAgentsDeps {
@@ -103,6 +109,11 @@ export interface ScanAgentsOptions {
 	readonly scope?: AgentRadarScope;
 	readonly state?: AgentRadarStateFilter;
 	readonly includeSelf?: boolean;
+	/**
+	 * Drop status title/message from untracked panes in other sessions. Any program can set that
+	 * text through OSC 7501, so it must not reach the model unmarked.
+	 */
+	readonly redactForeignText?: boolean;
 	readonly signal?: AbortSignal;
 }
 
@@ -165,9 +176,7 @@ function compareAgentEntries(
 	b: AgentRadarEntry,
 	currentSessionId: string | null,
 ): number {
-	const rankDiff =
-		STATE_RANK[normalizeProgramState(a.status.state)] -
-		STATE_RANK[normalizeProgramState(b.status.state)];
+	const rankDiff = STATE_RANK[a.state] - STATE_RANK[b.state];
 	if (rankDiff !== 0) return rankDiff;
 
 	const aIsCurrent = currentSessionId !== null && a.sessionId === currentSessionId;
@@ -346,13 +355,22 @@ export async function scanAgents(
 	for (const item of statusResults) {
 		if (!item || !item.res.ok || !item.res.root) continue;
 		const status = item.res.root;
-		if (stateFilter !== "all" && normalizeProgramState(status.state) !== stateFilter) {
+		const state = normalizeProgramState(status.state);
+		if (stateFilter !== "all" && state !== stateFilter) {
 			continue;
 		}
 		const { candidate } = item;
 		const tracked = deps.registry?.get(candidate.block.blockId);
 		const trackedRole: PaneRole | null = tracked ? tracked.role : null;
 		const workerMode = tracked?.workerMode;
+		const isSelf = deps.currentBlockId !== null && candidate.block.blockId === deps.currentBlockId;
+		const redact =
+			options.redactForeignText === true &&
+			trackedRole === null &&
+			!isSelf &&
+			candidate.sessionId !== deps.currentSessionId &&
+			(status.title !== undefined || status.message !== undefined);
+		const { title: _title, message: _message, ...statusWithoutText } = status;
 
 		agents.push({
 			sessionId: candidate.sessionId,
@@ -360,10 +378,12 @@ export async function scanAgents(
 			blockId: candidate.block.blockId,
 			label: candidate.block.label,
 			...(candidate.block.windowId !== undefined ? { windowId: candidate.block.windowId } : {}),
-			isSelf: deps.currentBlockId !== null && candidate.block.blockId === deps.currentBlockId,
+			isSelf,
 			trackedRole,
 			...(workerMode !== undefined ? { workerMode } : {}),
-			status,
+			state,
+			status: redact ? statusWithoutText : status,
+			...(redact ? { textRedacted: true as const } : {}),
 		});
 	}
 
@@ -420,9 +440,8 @@ export function formatAgentRadar(
 		let blockedCount = 0;
 		let errorCount = 0;
 		for (const entry of result.agents) {
-			const normalized = normalizeProgramState(entry.status.state);
-			if (normalized === "blocked") blockedCount++;
-			else if (normalized === "error") errorCount++;
+			if (entry.state === "blocked") blockedCount++;
+			else if (entry.state === "error") errorCount++;
 		}
 
 		const scopeDesc =
@@ -436,12 +455,7 @@ export function formatAgentRadar(
 		lines.push(`Rex agents (${scopeDesc}): ${result.agents.length} found${highlightSuffix}`);
 
 		for (const entry of result.agents) {
-			const normalized = normalizeProgramState(entry.status.state);
-			const kind =
-				normalized === "blocked" && entry.status.kind
-					? sanitizeSingleLine(entry.status.kind, 32)
-					: "";
-			let stateLabel = kind ? `BLOCKED(${kind})` : normalized.toUpperCase();
+			let stateLabel = formatProgramState(entry.status, { upperCase: true });
 			if (entry.status.progress !== undefined && Number.isFinite(entry.status.progress)) {
 				stateLabel = `${stateLabel} ${entry.status.progress}%`;
 			}
@@ -481,128 +495,117 @@ export function formatAgentRadar(
 			`Note: scanned first ${MAX_AGENT_SCAN_BLOCKS} terminal blocks (${result.skippedBlocks} skipped).`,
 		);
 	}
+	if (result.agents.some((a) => a.textRedacted)) {
+		lines.push(
+			"Note: status text from untracked panes in other Rex sessions is omitted; run /rex agents --all to see it.",
+		);
+	}
 	for (const warning of result.warnings) {
 		const cleaned = sanitizeSingleLine(warning, 200);
 		if (cleaned) lines.push(`Warning: ${cleaned}`);
 	}
-	if (result.agents.some((a) => normalizeProgramState(a.status.state) === "blocked")) {
+	if (result.agents.some((a) => a.state === "blocked")) {
 		lines.push("Use /rex focus <shortId> to jump to a blocked pane.");
 	}
 
 	return lines.join("\n");
 }
 
-export interface BuildOmpWorkerCommandOptions {
-	readonly ompBinPath: string;
+export interface OmpWorkerOptions {
 	readonly prompt: string;
-	readonly mode?: WorkerMode;
+	readonly mode: WorkerMode;
 	readonly model?: string;
-	readonly thinking?: string;
-	readonly approvalMode?: string;
+	readonly thinking?: WorkerThinkingLevel;
+	readonly approvalMode?: WorkerApprovalMode;
 	readonly noSession?: boolean;
 	readonly maxTime?: string;
 	readonly maxCost?: number;
 }
 
-export type BuildOmpWorkerCommandResult =
-	| { readonly ok: true; readonly command: readonly string[] }
+export type ParseOmpWorkerOptionsResult =
+	| { readonly ok: true; readonly options: OmpWorkerOptions }
 	| { readonly ok: false; readonly error: string };
 
-export function buildOmpWorkerCommand(
-	options: BuildOmpWorkerCommandOptions,
-): BuildOmpWorkerCommandResult {
-	if (typeof options.ompBinPath !== "string" || CONTROL_CHAR_RE.test(options.ompBinPath)) {
-		return { ok: false, error: "ompBinPath must be a single-line path without control characters." };
+/** The one validation layer for model-supplied worker arguments. */
+export function parseOmpWorkerOptions(
+	raw: Readonly<Record<string, unknown>>,
+): ParseOmpWorkerOptionsResult {
+	const fail = (error: string): ParseOmpWorkerOptionsResult => ({ ok: false, error });
+
+	if (typeof raw.prompt !== "string" || raw.prompt.trim().length === 0) {
+		return fail("worker requires a non-empty string prompt.");
 	}
-	const ompBin = options.ompBinPath.trim();
-	if (ompBin.length === 0) {
-		return { ok: false, error: "ompBinPath must not be empty." };
+	if (raw.prompt.includes("\0")) {
+		return fail("worker prompt must not contain null bytes.");
+	}
+	if (raw.mode !== undefined && !isValidWorkerMode(raw.mode)) {
+		return fail(`Invalid worker mode "${String(raw.mode)}". Expected one of: ${WORKER_MODES.join(", ")}.`);
 	}
 
-	if (typeof options.prompt !== "string" || options.prompt.trim().length === 0) {
-		return { ok: false, error: "Worker prompt must not be empty." };
-	}
-	if (options.prompt.includes("\0")) {
-		return { ok: false, error: "Worker prompt must not contain null bytes." };
-	}
-
-	const mode: WorkerMode = options.mode ?? "interactive";
-	if (!isValidWorkerMode(mode)) {
-		return {
-			ok: false,
-			error: `Invalid worker mode "${String(mode)}". Expected one of: ${WORKER_MODES.join(", ")}.`,
-		};
-	}
-
-	const flags: string[] = [];
-
-	if (options.model !== undefined) {
-		if (typeof options.model !== "string" || CONTROL_CHAR_RE.test(options.model)) {
-			return { ok: false, error: "model must not contain control characters or newlines." };
+	let model: string | undefined;
+	if (raw.model !== undefined) {
+		if (typeof raw.model !== "string" || CONTROL_CHAR_RE.test(raw.model)) {
+			return fail("worker model must be a string without control characters or newlines.");
 		}
-		const trimmedModel = options.model.trim();
-		if (trimmedModel.length === 0) {
-			return { ok: false, error: "model must not be empty." };
-		}
-		flags.push(`--model=${trimmedModel}`);
+		model = raw.model.trim();
+		if (model.length === 0) return fail("worker model must not be empty.");
 	}
 
-	if (options.thinking !== undefined) {
-		if (typeof options.thinking !== "string" || !VALID_WORKER_THINKING_LEVELS.has(options.thinking)) {
-			return {
-				ok: false,
-				error: `Invalid thinking level "${String(options.thinking)}". Expected one of: ${WORKER_THINKING_LEVELS.join(", ")}.`,
-			};
-		}
-		flags.push(`--thinking=${options.thinking}`);
+	if (raw.thinking !== undefined && !isValidWorkerThinkingLevel(raw.thinking)) {
+		return fail(
+			`Invalid worker thinking level "${String(raw.thinking)}". Expected one of: ${WORKER_THINKING_LEVELS.join(", ")}.`,
+		);
+	}
+	if (raw.approvalMode !== undefined && !isValidWorkerApprovalMode(raw.approvalMode)) {
+		return fail(
+			`Invalid worker approval mode "${String(raw.approvalMode)}". Expected one of: ${WORKER_APPROVAL_MODES.join(", ")}.`,
+		);
+	}
+	if (raw.noSession !== undefined && typeof raw.noSession !== "boolean") {
+		return fail("worker noSession must be a boolean.");
 	}
 
-	if (options.approvalMode !== undefined) {
-		if (
-			typeof options.approvalMode !== "string" ||
-			!VALID_WORKER_APPROVAL_MODES.has(options.approvalMode)
-		) {
-			return {
-				ok: false,
-				error: `Invalid approval mode "${String(options.approvalMode)}". Expected one of: ${WORKER_APPROVAL_MODES.join(", ")}.`,
-			};
+	let maxTime: string | undefined;
+	if (raw.maxTime !== undefined) {
+		if (typeof raw.maxTime !== "string" || CONTROL_CHAR_RE.test(raw.maxTime)) {
+			return fail("worker maxTime must be a string without control characters.");
 		}
-		flags.push(`--approval-mode=${options.approvalMode}`);
-	}
-
-	if (options.noSession !== undefined) {
-		if (typeof options.noSession !== "boolean") {
-			return { ok: false, error: "noSession must be a boolean." };
-		}
-		if (options.noSession) {
-			flags.push("--no-session");
+		maxTime = raw.maxTime.trim();
+		if (maxTime.length === 0 || /\s/.test(maxTime)) {
+			return fail("worker maxTime must be a non-empty duration without whitespace.");
 		}
 	}
 
-	if (options.maxTime !== undefined) {
-		if (typeof options.maxTime !== "string" || CONTROL_CHAR_RE.test(options.maxTime)) {
-			return { ok: false, error: "maxTime must not contain control characters." };
-		}
-		const trimmedMaxTime = options.maxTime.trim();
-		if (trimmedMaxTime.length === 0 || /\s/.test(trimmedMaxTime)) {
-			return { ok: false, error: "maxTime must be a non-empty duration without whitespace." };
-		}
-		flags.push(`--max-time=${trimmedMaxTime}`);
-	}
-
-	if (options.maxCost !== undefined) {
-		if (
-			typeof options.maxCost !== "number" ||
-			!Number.isFinite(options.maxCost) ||
-			options.maxCost <= 0
-		) {
-			return { ok: false, error: "maxCost must be a finite number greater than 0." };
-		}
-		flags.push(`--max-cost=${options.maxCost}`);
+	if (
+		raw.maxCost !== undefined &&
+		(typeof raw.maxCost !== "number" || !Number.isFinite(raw.maxCost) || raw.maxCost <= 0)
+	) {
+		return fail("worker maxCost must be a finite number greater than 0.");
 	}
 
 	return {
 		ok: true,
-		command: [ompBin, ...(mode === "print" ? ["-p"] : []), ...flags, "--", options.prompt],
+		options: {
+			prompt: raw.prompt,
+			mode: raw.mode ?? "interactive",
+			...(model !== undefined ? { model } : {}),
+			...(raw.thinking !== undefined ? { thinking: raw.thinking } : {}),
+			...(raw.approvalMode !== undefined ? { approvalMode: raw.approvalMode } : {}),
+			...(raw.noSession !== undefined ? { noSession: raw.noSession } : {}),
+			...(maxTime !== undefined ? { maxTime } : {}),
+			...(raw.maxCost !== undefined ? { maxCost: raw.maxCost } : {}),
+		},
 	};
+}
+
+/** argv for a visible omp worker: flags as `--flag=value` tokens and `--` before the prompt. */
+export function buildOmpWorkerCommand(ompBinPath: string, options: OmpWorkerOptions): readonly string[] {
+	const flags: string[] = [];
+	if (options.model !== undefined) flags.push(`--model=${options.model}`);
+	if (options.thinking !== undefined) flags.push(`--thinking=${options.thinking}`);
+	if (options.approvalMode !== undefined) flags.push(`--approval-mode=${options.approvalMode}`);
+	if (options.noSession) flags.push("--no-session");
+	if (options.maxTime !== undefined) flags.push(`--max-time=${options.maxTime}`);
+	if (options.maxCost !== undefined) flags.push(`--max-cost=${options.maxCost}`);
+	return [ompBinPath, ...(options.mode === "print" ? ["-p"] : []), ...flags, "--", options.prompt];
 }

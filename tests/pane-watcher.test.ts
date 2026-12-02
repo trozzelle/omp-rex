@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createPaneRegistry } from "../src/pane-registry.ts";
-import { createPaneWatcher } from "../src/pane-watcher.ts";
-import { createRexClient, type RexSessionEvent } from "../src/rex.ts";
+import { createPaneWatcher, type BlockStreamEvent } from "../src/pane-watcher.ts";
+import { createRexClient } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
 
 function makeSessionEvent(inner: unknown): string {
@@ -732,9 +732,9 @@ describe("PaneWatcher", () => {
 		watcher.setSessionId("session:s1");
 		watcher.sync();
 
-		const receivedSuppressed: RexSessionEvent[] = [];
-		const receivedSibling: RexSessionEvent[] = [];
-		const receivedUntracked: RexSessionEvent[] = [];
+		const receivedSuppressed: BlockStreamEvent[] = [];
+		const receivedSibling: BlockStreamEvent[] = [];
+		const receivedUntracked: BlockStreamEvent[] = [];
 
 		const releaseSuppress = watcher.suppressBlockEvents("block:01a2-tap001");
 		const unsubThrowing = watcher.subscribeBlockEvents("block:01a2-tap001", () => {
@@ -907,7 +907,7 @@ describe("PaneWatcher", () => {
 					block_id: "block:01a2-wrk777",
 					creator_name: "com.superlogical.terminal",
 					name: "program_status_removed",
-					payload: { id: "sub-1" },
+					payload: { ids: ["sub-1"], reason: "clear" },
 				},
 			}),
 		);
@@ -937,11 +937,25 @@ describe("PaneWatcher", () => {
 		expect(notifications).toHaveLength(1);
 		expect(notifications[0]).toEqual({
 			level: "warning",
-			msg: 'Rex pane "worker-1" [wrk777] blocked (approval): Approve tool line2. Use /rex focus wrk777 to inspect.',
+			msg: 'Rex pane "worker-1" [wrk777] blocked(approval): Approve tool line2. Use /rex focus wrk777 to inspect.',
 		});
 		expect(wakes).toHaveLength(0);
 		expect(execCalls.some((args) => args.includes("focus"))).toBe(false);
 
+		// Removing a child record leaves the root blocked status alone, so the next identical
+		// blocked report is still a duplicate: no second toast, no unread event
+		stream.emitLine(
+			makeSessionEvent({
+				type: "block_event",
+				payload: {
+					block_id: "block:01a2-wrk777",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_removed",
+					payload: { ids: ["sub-1"], reason: "clear" },
+				},
+			}),
+		);
+		expect(registry.get("block:01a2-wrk777")?.programStatus?.state).toBe("blocked");
 		// Repeated blocked heartbeat is deduplicated
 		stream.emitLine(
 			makeSessionEvent({
@@ -955,6 +969,9 @@ describe("PaneWatcher", () => {
 			}),
 		);
 		expect(notifications).toHaveLength(1);
+		expect(registry.drainUnreadEvents().map((e) => e.event.summary)).toEqual([
+			"worker-1 [wrk777] status=blocked(approval): Approve tool\nline2",
+		]);
 
 		// Worker done emits info toast and no wake
 		stream.emitLine(
@@ -998,7 +1015,7 @@ describe("PaneWatcher", () => {
 					block_id: "block:01a2-wrk777",
 					creator_name: "com.superlogical.terminal",
 					name: "program_status_removed",
-					payload: { id: "" },
+					payload: { ids: ["", "sub-1"], reason: "prompt" },
 				},
 			}),
 		);
@@ -1006,7 +1023,7 @@ describe("PaneWatcher", () => {
 		watcher.stop();
 	});
 
-	test("suppressBlockEvents respects keepBlockedNotifications across single and nested tokens", async () => {
+	test("status muting applies only while every suppression holder asked for it", async () => {
 		const notifications: Array<{ msg: string; level: string }> = [];
 		const wakes: string[] = [];
 
@@ -1051,8 +1068,8 @@ describe("PaneWatcher", () => {
 			);
 		};
 
-		// 1. Default suppression silences blocked, done, and error notifications/wakes/unreadEvents while updating registry
-		const releaseDefault = watcher.suppressBlockEvents("block:01a2-sup100");
+		// 1. A status-wait token silences blocked, done, and error notifications/wakes/unreadEvents while updating registry
+		const releaseMute = watcher.suppressBlockEvents("block:01a2-sup100", { muteStatus: true });
 		emitStatus("blocked", { kind: "input", msg: "Enter token" });
 		emitStatus("done");
 		emitStatus("error", { msg: "failed" });
@@ -1062,8 +1079,9 @@ describe("PaneWatcher", () => {
 		expect(registry.drainUnreadEvents()).toEqual([]);
 		expect(registry.get("block:01a2-sup100")?.programStatus?.state).toBe("error");
 
-		// 2. Adding a keepBlockedNotifications: true token allows blocked notifications through while keeping done/error and unreadEvents suppressed
+		// 2. A second status-wait token that keeps blocked notifications lets blocked through, still muting done/error
 		const releaseKeep = watcher.suppressBlockEvents("block:01a2-sup100", {
+			muteStatus: true,
 			keepBlockedNotifications: true,
 		});
 		emitStatus("blocked", { kind: "approval", msg: "Allow edit?" });
@@ -1073,31 +1091,103 @@ describe("PaneWatcher", () => {
 		expect(notifications).toHaveLength(1);
 		expect(notifications[0]).toEqual({
 			level: "warning",
-			msg: 'Rex pane "worker" [sup100] blocked (approval): Allow edit?. Use /rex focus sup100 to inspect.',
+			msg: 'Rex pane "worker" [sup100] blocked(approval): Allow edit?. Use /rex focus sup100 to inspect.',
 		});
 		expect(wakes).toHaveLength(0);
 		expect(registry.drainUnreadEvents()).toEqual([]);
 
-		// 3. Releasing the keepBlockedNotifications token while default suppression remains suppresses blocked again
+		// 3. Releasing the keep token while the mute token remains suppresses blocked again
 		releaseKeep();
 		emitStatus("working");
-		emitStatus("blocked", { msg: "Hidden while default-suppressed" });
+		emitStatus("blocked", { msg: "Hidden while muted" });
 		expect(notifications).toHaveLength(1);
 		expect(registry.drainUnreadEvents()).toEqual([]);
 
-		// 4. Releasing default suppression restores normal error + wake delivery and unreadEvents buffering
-		releaseDefault();
+		// 4. An exit wait or close (plain token) never opted out of status alerts: with one active,
+		// blocked and error alerts, wakes, and unread events flow even though the mute token remains
+		const releasePlain = watcher.suppressBlockEvents("block:01a2-sup100");
+		emitStatus("working");
+		emitStatus("blocked", { kind: "question", msg: "Pick one" });
 		emitStatus("error", { msg: "visible error" });
 		await flushAsync();
-		expect(notifications).toHaveLength(2);
-		expect(notifications[1]).toEqual({
-			level: "warning",
-			msg: 'Rex pane "worker" [sup100] status: error (visible error).',
-		});
+		expect(notifications.slice(1)).toEqual([
+			{
+				level: "warning",
+				msg: 'Rex pane "worker" [sup100] blocked(question): Pick one. Use /rex focus sup100 to inspect.',
+			},
+			{ level: "warning", msg: 'Rex pane "worker" [sup100] status: error (visible error).' },
+		]);
 		expect(wakes).toHaveLength(1);
-		const drainedAfterRelease = registry.drainUnreadEvents();
-		expect(drainedAfterRelease).toHaveLength(1);
-		expect(drainedAfterRelease[0].event.summary).toBe("worker [sup100] status=error: visible error");
+		expect(registry.drainUnreadEvents().map((e) => e.event.summary)).toEqual([
+			"worker [sup100] status=blocked(question): Pick one",
+			"worker [sup100] status=error: visible error",
+		]);
+
+		// 5. Plain token alone (exit wait) still alerts on worker done
+		releaseMute();
+		emitStatus("done", { msg: "Finished" });
+		await flushAsync();
+		expect(notifications.at(-1)).toEqual({ level: "info", msg: 'Rex worker "worker" [sup100] finished.' });
+		releasePlain();
+		watcher.stop();
+	});
+
+	test("block subscribers get stream_resumed after the event stream reconnects", async () => {
+		const timers: Array<() => void> = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) =>
+				args[0] === "block" && args[1] === "ls"
+					? {
+							ok: true,
+							stdout: JSON.stringify({
+								blocks: [
+									{
+										block_id: "block:01a2-rsm001",
+										label: "worker",
+										creator_name: "com.superlogical.terminal",
+										flavor: "com.superlogical.terminal.shell",
+										placement: "placed",
+									},
+								],
+							}),
+						}
+					: { ok: true, stdout: "" },
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-rsm001",
+			label: "worker",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		const watcher = createPaneWatcher({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			wakeCooldownMs: 0,
+			notify: () => {},
+			wake: () => {},
+			persist: () => {},
+			setTimer: (fn) => {
+				timers.push(fn);
+				return timers.length;
+			},
+			clearTimer: () => {},
+		});
+		watcher.setSessionId("session:s1");
+		watcher.sync();
+		const received: string[] = [];
+		const unsubscribe = watcher.subscribeBlockEvents("block:01a2-rsm001", (ev) => received.push(ev.kind));
+
+		proc.eventStreams[0].emitClose(1, "socket reset");
+		expect(watcher.status()).toBe("reconnecting");
+		expect(received).toEqual([]);
+		timers[0]();
+		expect(proc.eventStreams).toHaveLength(2);
+		expect(received).toEqual(["stream_resumed"]);
+		await flushAsync();
+		expect(registry.has("block:01a2-rsm001")).toBe(true);
+
+		unsubscribe();
 		watcher.stop();
 	});
 });

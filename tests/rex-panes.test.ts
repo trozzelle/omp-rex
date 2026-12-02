@@ -841,7 +841,7 @@ describe("RexClient pane and event operations", () => {
 		});
 	});
 
-	test("parseSessionEventLine preserves recordId on program_status_changed and program_status_removed", () => {
+	test("parseSessionEventLine marks root status records and root removals from the documented `ids` field", () => {
 		const wrap = (name: string, payload: Record<string, unknown>) =>
 			JSON.stringify({
 				type: "session_event",
@@ -868,7 +868,7 @@ describe("RexClient pane and event operations", () => {
 		).toEqual({
 			kind: "program_status_changed",
 			blockId: "block:b1",
-			recordId: "sub-1",
+			root: false,
 			status: { state: "working", id: "sub-1", app: "omp", title: "Lint" },
 		});
 
@@ -881,34 +881,30 @@ describe("RexClient pane and event operations", () => {
 		).toEqual({
 			kind: "program_status_changed",
 			blockId: "block:b1",
-			recordId: "",
+			root: true,
 			status: { state: "idle" },
 		});
 
+		// A record whose own id names a child is never root, even with an empty event id
 		expect(
-			parseSessionEventLine(
-				wrap("program_status_removed", {
-					id: "sub-1",
-				}),
-			),
-		).toEqual({
-			kind: "program_status_removed",
-			blockId: "block:b1",
-			recordId: "sub-1",
-		});
+			parseSessionEventLine(wrap("program_status_changed", { id: "", record: { state: "done", id: "sub-2" } })),
+		).toMatchObject({ kind: "program_status_changed", root: false });
 
-		expect(
-			parseSessionEventLine(
-				wrap("program_status_removed", {
-					ids: [""],
-					reason: "clear",
-				}),
-			),
-		).toEqual({
+		const removed = (payload: Record<string, unknown>) =>
+			parseSessionEventLine(wrap("program_status_removed", payload));
+		expect(removed({ ids: ["sub-1"], reason: "clear" })).toEqual({
 			kind: "program_status_removed",
 			blockId: "block:b1",
-			recordId: "",
+			root: false,
 		});
+		expect(removed({ ids: ["", "sub-1"], reason: "prompt" })).toEqual({
+			kind: "program_status_removed",
+			blockId: "block:b1",
+			root: true,
+		});
+		expect(removed({ ids: [""], reason: "clear" })).toMatchObject({ root: true });
+		// The undocumented singular `id` field is not a removal list
+		expect(removed({ id: "" })).toMatchObject({ root: false });
 	});
 
 	test("listSessions parses valid session lists and rejects malformed payloads", async () => {

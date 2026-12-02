@@ -10,7 +10,7 @@ import {
 	type PaneRegistry,
 } from "./pane-registry.ts";
 import type { ReleaseBlockSuppression, WatcherStatus } from "./pane-watcher.ts";
-import { formatAgentRadar, normalizeProgramState, scanAgents } from "./rex-agents.ts";
+import { formatAgentRadar, scanAgents } from "./rex-agents.ts";
 import {
 	REX_TERMINAL_CREATOR,
 	isValidRexBlock,
@@ -328,14 +328,65 @@ async function handleAgents(
 		};
 	}
 
-	const hasAlert = res.agents.some((agent) => {
-		const state = normalizeProgramState(agent.status.state);
-		return state === "blocked" || state === "error";
-	});
+	const hasAlert = res.agents.some((agent) => agent.state === "blocked" || agent.state === "error");
 
 	return {
 		level: hasAlert ? "warning" : "info",
 		message: formatAgentRadar(res, nowMs()),
+	};
+}
+
+type FocusTarget =
+	| { readonly ok: true; readonly blockId: string; readonly label: string | null }
+	| { readonly ok: false; readonly error: string };
+
+async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise<FocusTarget> {
+	const tracked = deps.registry.resolveTarget(target);
+	if (tracked.ok) return { ok: true, blockId: tracked.entry.blockId, label: tracked.entry.label };
+	if (tracked.reason !== "not_found") return { ok: false, error: tracked.error };
+
+	const notFound = (trimmed: string): string => `No Rex pane matching "${trimmed}".`;
+	const listErrors: string[] = [];
+	const currentSessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
+	if (currentSessionId) {
+		const listed = await deps.rex.listBlocks(currentSessionId);
+		if (listed.ok) {
+			deps.onSessionBlocksListed?.(listed.blocks);
+			const matched = resolveBlockTarget(target, listed.blocks, notFound);
+			if (matched.ok) return { ok: true, blockId: matched.item.blockId, label: matched.item.label || null };
+			if (matched.reason !== "not_found") return { ok: false, error: matched.error };
+		} else {
+			listErrors.push(listed.error);
+		}
+	}
+
+	if (target.startsWith("block:") && target.length > "block:".length && isValidRexBlock(target)) {
+		return { ok: true, blockId: target, label: null };
+	}
+
+	// Short IDs and labels listed by `/rex agents --all` can belong to other sessions.
+	const sessions = await deps.rex.listSessions();
+	if (sessions.ok) {
+		const others = sessions.sessions.filter((s) => s.sessionId !== currentSessionId);
+		const listedOthers = await Promise.all(others.map((s) => deps.rex.listBlocks(s.sessionId)));
+		const blocks: RexBlockInfo[] = [];
+		for (const listed of listedOthers) {
+			if (listed.ok) blocks.push(...listed.blocks);
+			else listErrors.push(listed.error);
+		}
+		const matched = resolveBlockTarget(target, blocks, notFound);
+		if (matched.ok) return { ok: true, blockId: matched.item.blockId, label: matched.item.label || null };
+		if (matched.reason !== "not_found") return { ok: false, error: matched.error };
+	} else {
+		listErrors.push(sessions.error);
+	}
+
+	return {
+		ok: false,
+		error:
+			listErrors.length > 0
+				? `No Rex pane matching "${target}" (failed to list session blocks: ${listErrors[0]}).`
+				: notFound(target),
 	};
 }
 
@@ -351,61 +402,13 @@ async function handleFocus(
 		};
 	}
 
-	const target = args[0];
-	let blockId: string | null = null;
-	let label: string | null = null;
-	let listError: string | null = null;
-
-	const tracked = deps.registry.resolveTarget(target);
-	if (tracked.ok) {
-		blockId = tracked.entry.blockId;
-		label = tracked.entry.label;
-	} else if (tracked.error.includes("is ambiguous")) {
-		return {
-			level: "error",
-			message: tracked.error,
-		};
-	} else if (deps.rexBlock) {
-		const sessionId = await deps.resolveSessionId();
-		if (sessionId) {
-			const listed = await deps.rex.listBlocks(sessionId);
-			if (listed.ok) {
-				deps.onSessionBlocksListed?.(listed.blocks);
-				let notFound = false;
-				const matched = resolveBlockTarget(target, listed.blocks, (trimmed) => {
-					notFound = true;
-					return `No Rex pane matching "${trimmed}".`;
-				});
-				if (matched.ok) {
-					blockId = matched.item.blockId;
-					label = matched.item.label || null;
-				} else if (!notFound) {
-					return {
-						level: "error",
-						message: matched.error,
-					};
-				}
-			} else {
-				listError = listed.error;
-			}
-		}
+	const resolved = await resolveFocusTarget(args[0], deps);
+	if (!resolved.ok) {
+		return { level: "error", message: resolved.error };
 	}
 
-	if (!blockId) {
-		if (target.startsWith("block:") && target.length > "block:".length && isValidRexBlock(target)) {
-			blockId = target;
-		} else {
-			return {
-				level: "error",
-				message: listError
-					? `No Rex pane matching "${target}" (failed to list session blocks: ${listError}).`
-					: `No Rex pane matching "${target}".`,
-			};
-		}
-	}
-
-	const ref = label ? formatPaneRef(label, blockId) : blockId;
-	const focused = await deps.rex.focusBlock(blockId);
+	const ref = resolved.label ? formatPaneRef(resolved.label, resolved.blockId) : resolved.blockId;
+	const focused = await deps.rex.focusBlock(resolved.blockId);
 	if (!focused.ok) {
 		return {
 			level: "error",

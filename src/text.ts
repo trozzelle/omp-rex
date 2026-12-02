@@ -57,3 +57,22 @@ export function tailBoundedOutput(
 		charTruncated,
 	};
 }
+
+export const MAX_CAPTURE_OUTPUT_CHARS = 65_536;
+
+/** Tail of captured pane output plus a banner describing any truncation. */
+export function formatBoundedCapture(
+	captured: { readonly text: string; readonly truncated?: boolean },
+	maxLines: number,
+): { readonly banner?: string; readonly text: string } {
+	const bounded = tailBoundedOutput(captured.text, maxLines, MAX_CAPTURE_OUTPUT_CHARS);
+	let banner: string | undefined;
+	if (bounded.charTruncated) {
+		banner = `[output truncated to last ${MAX_CAPTURE_OUTPUT_CHARS} chars; showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`;
+	} else if (captured.truncated) {
+		banner = `[output truncated from large scrollback; showing last ${bounded.shownLines} lines]`;
+	} else if (bounded.truncated) {
+		banner = `[showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`;
+	}
+	return { banner, text: bounded.text };
+}

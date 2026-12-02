@@ -8,6 +8,7 @@ import {
 	type RexListeningPort,
 	type RexProgramStatus,
 } from "./rex.ts";
+import { sanitizeSingleLine } from "./text.ts";
 
 export const PANES_ENTRY_TYPE = "omp-rex:panes";
 const MAX_UNREAD_EVENTS_PER_PANE = 10;
@@ -40,8 +41,12 @@ export function isValidWorkerMode(value: unknown): value is WorkerMode {
 	return typeof value === "string" && VALID_WORKER_MODES.has(value);
 }
 
-export type NormalizedProgramState = "blocked" | "error" | "working" | "done" | "idle";
+export type NormalizedProgramState = "blocked" | "error" | "working" | "done" | "idle" | "unknown";
 
+/**
+ * Rex ignores reports with unrecognized states, so an unrecognized value can only come from a
+ * newer server; it stays `unknown` rather than collapsing into `idle`.
+ */
 export function normalizeProgramState(state: string): NormalizedProgramState {
 	switch (state.trim().toLowerCase()) {
 		case "blocked":
@@ -53,9 +58,30 @@ export function normalizeProgramState(state: string): NormalizedProgramState {
 		case "done":
 			return "done";
 		case "idle":
-		default:
 			return "idle";
+		default:
+			return "unknown";
 	}
+}
+
+const MAX_STATE_LABEL_CHARS = 32;
+
+/** One label for a program status everywhere: `blocked(permission)`, `done`, or the raw unknown state. */
+export function formatProgramState(
+	status: Pick<RexProgramStatus, "state" | "kind">,
+	options?: { readonly upperCase?: boolean },
+): string {
+	const normalized = normalizeProgramState(status.state);
+	let state: string =
+		normalized === "unknown"
+			? sanitizeSingleLine(status.state, MAX_STATE_LABEL_CHARS) || "unknown"
+			: normalized;
+	if (options?.upperCase) state = state.toUpperCase();
+	const kind =
+		normalized === "blocked" && status.kind
+			? sanitizeSingleLine(status.kind, MAX_STATE_LABEL_CHARS)
+			: "";
+	return kind ? `${state}(${kind})` : state;
 }
 export interface PaneExitInfo {
 	readonly exitCode: number;
@@ -114,9 +140,11 @@ export interface PersistedPanesEntryV1 {
 	readonly panes: readonly PersistedPaneItemV1[];
 }
 
+export type TargetFailureReason = "empty" | "ambiguous" | "not_found";
+
 export type TargetResolution =
 	| { readonly ok: true; readonly entry: PaneEntry }
-	| { readonly ok: false; readonly error: string };
+	| { readonly ok: false; readonly reason: TargetFailureReason; readonly error: string };
 
 export interface AddOwnedPaneInput {
 	readonly blockId: string;
@@ -164,11 +192,11 @@ export interface PaneRegistry {
 		foreground: RexForegroundProcess | null,
 		at: number,
 	): PaneEventRecord | null;
+	/** Records the root status record; callers drop child records (see RexSessionEvent.root). */
 	recordProgramStatus(
 		blockId: string,
 		status: RexProgramStatus | null,
 		at: number,
-		recordId?: string,
 		options?: { readonly suppressUnread?: boolean },
 	): PaneEventRecord | null;
 	recordDispatched(blockId: string, at: number): void;
@@ -201,13 +229,7 @@ export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
 			: entry.foreground
 				? `running: ${entry.foreground.name}`
 				: entry.state;
-	const statusTag = entry.programStatus
-		? `, status=${
-				normalizeProgramState(entry.programStatus.state) === "blocked" && entry.programStatus.kind
-					? `blocked(${entry.programStatus.kind})`
-					: entry.programStatus.state
-			}`
-		: "";
+	const statusTag = entry.programStatus ? `, status=${formatProgramState(entry.programStatus)}` : "";
 	const ports =
 		entry.ports.length > 0
 			? `, ports: ${entry.ports.map((p) => `${p.address}:${p.port}`).join(", ")}`
@@ -235,10 +257,14 @@ export function resolveBlockTarget<T extends { readonly blockId: string; readonl
 	target: string,
 	items: readonly T[],
 	notFoundError: (trimmed: string) => string,
-): { readonly ok: true; readonly item: T } | { readonly ok: false; readonly error: string } {
+): { readonly ok: true; readonly item: T } | {
+	readonly ok: false;
+	readonly reason: TargetFailureReason;
+	readonly error: string;
+} {
 	const trimmed = target.trim();
 	if (trimmed.length === 0) {
-		return { ok: false, error: "Target pane identifier is required." };
+		return { ok: false, reason: "empty", error: "Target pane identifier is required." };
 	}
 
 	const exact = items.find((item) => item.blockId === trimmed);
@@ -264,11 +290,12 @@ export function resolveBlockTarget<T extends { readonly blockId: string; readonl
 			.join(", ");
 		return {
 			ok: false,
+			reason: "ambiguous",
 			error: `Target "${trimmed}" is ambiguous (matches: ${desc}). Use full block ID or short ID.`,
 		};
 	}
 
-	return { ok: false, error: notFoundError(trimmed) };
+	return { ok: false, reason: "not_found", error: notFoundError(trimmed) };
 }
 
 export async function refreshPaneMetadata(
@@ -515,12 +542,8 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			blockId: string,
 			status: RexProgramStatus | null,
 			at: number,
-			recordId = "",
 			options?: { readonly suppressUnread?: boolean },
 		): PaneEventRecord | null {
-			if (recordId.length > 0 || (status?.id !== undefined && status.id.length > 0)) {
-				return null;
-			}
 			const prev = entries.get(blockId);
 			if (!prev) return null;
 			const prevState = prev.programStatus
@@ -528,28 +551,17 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				: null;
 			const normalized = status ? normalizeProgramState(status.state) : null;
 			let event: PaneEventRecord | null = null;
-			if (status && normalized !== null && prevState !== normalized) {
+			const alertable =
+				normalized === "blocked" ||
+				normalized === "error" ||
+				(normalized === "done" && prev.workerMode !== undefined);
+			if (status && alertable && prevState !== normalized) {
 				const msgPart = status.message ? `: ${status.message}` : "";
-				if (normalized === "blocked") {
-					const kindPart = status.kind ? `(${status.kind})` : "";
-					event = {
-						at,
-						kind: "status_changed",
-						summary: `${prev.label} [${shortBlockId(blockId)}] status=blocked${kindPart}${msgPart}`,
-					};
-				} else if (normalized === "error") {
-					event = {
-						at,
-						kind: "status_changed",
-						summary: `${prev.label} [${shortBlockId(blockId)}] status=error${msgPart}`,
-					};
-				} else if (prev.workerMode !== undefined && normalized === "done") {
-					event = {
-						at,
-						kind: "status_changed",
-						summary: `${prev.label} [${shortBlockId(blockId)}] status=done${msgPart}`,
-					};
-				}
+				event = {
+					at,
+					kind: "status_changed",
+					summary: `${prev.label} [${shortBlockId(blockId)}] status=${formatProgramState(status)}${msgPart}`,
+				};
 			}
 			entries.set(blockId, {
 				...prev,

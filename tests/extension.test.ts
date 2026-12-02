@@ -1740,10 +1740,10 @@ describe("omp-rex v2 extension integration", () => {
 		await probeStarted;
 		await Promise.resolve();
 
-		// Verify spawnBlock used options.execPath via resolveOmpBinPath, ["--", "Run checks"], and --shell=none
+		// Verify spawnBlock used options.execPath via resolveOmpBinPath, ["--", "Run checks"], and the login shell
 		const splitCall = proc.calls.find((c) => c.args[0] === "split");
 		expect(splitCall).toBeDefined();
-		expect(splitCall!.args).toContain("--shell=none");
+		expect(splitCall!.args).not.toContain("--shell=none");
 		expect(splitCall!.args).toContain("--focus=false");
 		const sepIdx = splitCall!.args.indexOf("--");
 		expect(splitCall!.args.slice(sepIdx + 1)).toEqual(["/opt/omp/bin/omp", "--", "Run checks"]);
@@ -1787,7 +1787,7 @@ describe("omp-rex v2 extension integration", () => {
 		expect(notes).toHaveLength(1);
 		expect(notes[0].level).toBe("warning");
 		expect(notes[0].msg).toContain('"checker" [wrk001]');
-		expect(notes[0].msg).toContain("blocked (permission): Allow bash?");
+		expect(notes[0].msg).toContain("blocked(permission): Allow bash?");
 		expect(notes[0].msg).toContain("/rex focus wrk001");
 		expect(proc.calls.filter((c) => c.args[0] === "block" && c.args[1] === "focus")).toHaveLength(0);
 		expect(settled).toBe(false);

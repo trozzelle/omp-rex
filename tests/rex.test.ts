@@ -36,6 +36,9 @@ describe("rex trust rules for omp >= 19.3.0", () => {
 		expect(resolveOmpBinPath("/Users/u/.local/bin/omp")).toBe("/Users/u/.local/bin/omp");
 		expect(resolveOmpBinPath("~/bin/omp")).toBe("omp");
 		expect(resolveOmpBinPath("omp")).toBe("omp");
+		// omp running from source: the runtime binary must never stand in for omp
+		expect(resolveOmpBinPath("/opt/homebrew/bin/bun")).toBe("omp");
+		expect(resolveOmpBinPath("/usr/local/bin/node")).toBe("omp");
 	});
 
 	test("resolves default, profile, and PI_CODING_AGENT_DIR sessions dir", () => {

@@ -411,6 +411,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					subscribeBlockEvents: (blockId, listener) =>
 						watcher.subscribeBlockEvents(blockId, listener),
 					ompBinPath: resolveOmpBinPath(options.execPath ?? process.execPath),
+					env,
 					nowMs,
 				}),
 			);
