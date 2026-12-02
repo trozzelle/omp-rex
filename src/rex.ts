@@ -602,11 +602,8 @@ export function isValidRexBlock(value: string | undefined): value is string {
 const MAX_REX_LABEL_CHARS = 64;
 
 export function sanitizeRexLabel(raw: string): string | null {
-	const cleaned = sanitizeSingleLine(raw, MAX_REX_LABEL_CHARS)
-		.replace(/^-+/, "")
-		.trim()
-		.slice(0, MAX_REX_LABEL_CHARS)
-		.trim();
+	const stripped = sanitizeSingleLine(raw, Number.MAX_SAFE_INTEGER).replace(/^[-\s]+/, "");
+	const cleaned = sanitizeSingleLine(stripped, MAX_REX_LABEL_CHARS);
 	return cleaned.length > 0 ? cleaned : null;
 }
 
@@ -1209,6 +1206,52 @@ function splitDirectionForPlacement(
 ): string {
 	return placement.slice("split-".length);
 }
+
+function parseWaitOutcome(res: ProcessExecResult): RexWaitResult {
+	if (!res.ok && res.error === "aborted") {
+		return { ok: false, error: "aborted" };
+	}
+
+	const rawStdout = res.ok ? res.stdout : (res.stdout ?? "");
+	let parsed = rawStdout.trim().length > 0 ? parseJsonObject(rawStdout) : null;
+	if (!parsed && rawStdout.length > 0) {
+		const lines = rawStdout
+			.split(/\r?\n/)
+			.map((l) => l.trim())
+			.filter((l) => l.length > 0);
+		const lastLine = lines.length > 0 ? lines[lines.length - 1] : "";
+		parsed = lastLine.length > 0 ? parseJsonObject(lastLine) : null;
+	}
+	const payload = asRecord(parsed?.payload) ?? parsed;
+
+	if (payload && typeof payload.exit_code === "number") {
+		return {
+			ok: true,
+			outcome: "exited",
+			exitCode: payload.exit_code,
+			...(typeof payload.error === "string" ? { error: payload.error } : {}),
+		};
+	}
+	if (
+		parsed &&
+		(parsed.type === "block_closed" ||
+			(res.ok &&
+				parsed.type === undefined &&
+				typeof payload?.block_id === "string" &&
+				payload.exit_code === undefined &&
+				payload.error === undefined &&
+				parsed.error === undefined))
+	) {
+		return { ok: true, outcome: "closed" };
+	}
+	if (res.ok) {
+		return { ok: true, outcome: "exited", exitCode: 0 };
+	}
+	if (parsed?.type === "timeout" || /timed out|timeout|deadline|rex_timeout/i.test(res.error)) {
+		return { ok: true, outcome: "timed_out" };
+	}
+	return { ok: false, error: res.error };
+}
 const DEFAULT_REX_TIMEOUT_MS = 2500;
 const SPAWN_REX_TIMEOUT_MS = 5000;
 const DEFAULT_FLOAT_BOUNDS: readonly [number, number, number, number] = [0.15, 0.12, 0.7, 0.7];
@@ -1312,6 +1355,23 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 		const data = parseJsonObject(res.stdout);
 		if (!data) return { ok: false, error: "invalid_rex_json" };
 		return { ok: true, data };
+	}
+
+	async function renameTarget(
+		kind: "block" | "session",
+		id: string,
+		label: string,
+		signal?: AbortSignal,
+	): Promise<RexSimpleResult> {
+		if (!isValidRexBlock(id)) {
+			return { ok: false, error: kind === "block" ? "invalid_rex_block" : "invalid_rex_session" };
+		}
+		const sanitized = sanitizeRexLabel(label);
+		if (!sanitized) {
+			return { ok: false, error: "invalid_label" };
+		}
+		const res = await runRex([kind, "rename", id, sanitized], DEFAULT_REX_TIMEOUT_MS, signal);
+		return res.ok ? { ok: true } : { ok: false, error: res.error };
 	}
 
 	return {
@@ -1429,77 +1489,19 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				procTimeoutMs,
 				waitOpts.signal,
 			);
-			if (!res.ok && res.error === "aborted") {
-				return { ok: false, error: "aborted" };
-			}
-
-			const rawStdout = res.ok ? res.stdout : (res.stdout ?? "");
-			const lines = rawStdout
-				.split(/\r?\n/)
-				.map((l) => l.trim())
-				.filter((l) => l.length > 0);
-			const lastLine = lines.length > 0 ? lines[lines.length - 1] : "";
-			const parsed = lastLine.length > 0 ? parseJsonObject(lastLine) : null;
-			const payload = asRecord(parsed?.payload) ?? parsed;
-
-			if (payload && typeof payload.exit_code === "number") {
-				return {
-					ok: true,
-					outcome: "exited",
-					exitCode: payload.exit_code,
-					...(typeof payload.error === "string" ? { error: payload.error } : {}),
-				};
-			}
-			if (
-				parsed &&
-				(parsed.type === "block_closed" ||
-					(typeof payload?.block_id === "string" &&
-						payload.exit_code === undefined &&
-						payload.error === undefined &&
-						parsed.error === undefined &&
-						parsed.type !== "child_exited"))
-			) {
-				return { ok: true, outcome: "closed" };
-			}
-			if (res.ok) {
-				return { ok: true, outcome: "exited", exitCode: 0 };
-			}
-			if (/timed out|timeout|deadline|rex_timeout/i.test(res.error)) {
-				return { ok: true, outcome: "timed_out" };
-			}
-			return { ok: false, error: res.error };
+			return parseWaitOutcome(res);
 		},
 
-		async renameBlock(blockId: string, label: string, signal?: AbortSignal): Promise<RexSimpleResult> {
-			if (!isValidRexBlock(blockId)) {
-				return { ok: false, error: "invalid_rex_block" };
-			}
-			const sanitized = sanitizeRexLabel(label);
-			if (!sanitized) {
-				return { ok: false, error: "invalid_label" };
-			}
-			const res = await runRex(["block", "rename", blockId, sanitized], DEFAULT_REX_TIMEOUT_MS, signal);
-			return res.ok ? { ok: true } : { ok: false, error: res.error };
+		renameBlock(blockId: string, label: string, signal?: AbortSignal): Promise<RexSimpleResult> {
+			return renameTarget("block", blockId, label, signal);
 		},
 
-		async renameSession(
+		renameSession(
 			sessionId: string,
 			label: string,
 			signal?: AbortSignal,
 		): Promise<RexSimpleResult> {
-			if (!isValidRexBlock(sessionId)) {
-				return { ok: false, error: "invalid_rex_session" };
-			}
-			const sanitized = sanitizeRexLabel(label);
-			if (!sanitized) {
-				return { ok: false, error: "invalid_label" };
-			}
-			const res = await runRex(
-				["session", "rename", sessionId, sanitized],
-				DEFAULT_REX_TIMEOUT_MS,
-				signal,
-			);
-			return res.ok ? { ok: true } : { ok: false, error: res.error };
+			return renameTarget("session", sessionId, label, signal);
 		},
 
 		async inspectBlock(blockId: string, signal?: AbortSignal): Promise<RexBlockInspectResult> {

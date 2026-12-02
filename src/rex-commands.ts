@@ -9,7 +9,7 @@ import {
 	shortBlockId,
 	type PaneRegistry,
 } from "./pane-registry.ts";
-import type { WatcherStatus } from "./pane-watcher.ts";
+import type { ReleaseBlockSuppression, WatcherStatus } from "./pane-watcher.ts";
 import {
 	REX_TERMINAL_CREATOR,
 	supportsResumeEnvRules,
@@ -47,6 +47,7 @@ export interface RexCommandDeps {
 	readonly onRegistryChanged: () => void;
 	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
 	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
+	readonly suppressBlockEvents?: (blockId: string) => ReleaseBlockSuppression;
 	readonly nowMs?: () => number;
 }
 
@@ -67,6 +68,28 @@ const RULE_CONFLICTS: Readonly<Record<string, string>> = {
 	"--env": "--no-env",
 	"--no-env": "--env",
 };
+function completeExclusiveOptions(
+	candidates: readonly string[],
+	conflicts: Readonly<Record<string, string>>,
+	usedTokens: readonly string[],
+	current: string,
+	withPrefix: (candidate: string) => string,
+): Array<{ value: string; label: string }> | null {
+	const used = new Set(usedTokens);
+	const matches = candidates
+		.filter((candidate) => {
+			if (used.has(candidate)) return false;
+			const conflict = conflicts[candidate];
+			if (conflict && used.has(conflict)) return false;
+			return candidate.startsWith(current);
+		})
+		.map((candidate) => ({
+			value: withPrefix(candidate),
+			label: candidate,
+		}));
+	return matches.length > 0 ? matches : null;
+}
+
 export function getRexArgumentCompletions(
 	prefix: string,
 	registry?: PaneRegistry,
@@ -91,17 +114,13 @@ export function getRexArgumentCompletions(
 
 	if (sub === "watch") {
 		if (leadingTokens.length >= 2 && (hasTrailingSpace || current.startsWith("-"))) {
-			const used = new Set(leadingTokens.slice(2));
-			const matches = WATCH_FLAGS.filter((f) => {
-				if (used.has(f)) return false;
-				const conflict = WATCH_CONFLICTS[f];
-				if (conflict && used.has(conflict)) return false;
-				return f.startsWith(current);
-			}).map((f) => ({
-				value: withPrefix(f),
-				label: f,
-			}));
-			return matches.length > 0 ? matches : null;
+			return completeExclusiveOptions(
+				WATCH_FLAGS,
+				WATCH_CONFLICTS,
+				leadingTokens.slice(2),
+				current,
+				withPrefix,
+			);
 		}
 		return null;
 	}
@@ -124,17 +143,13 @@ export function getRexArgumentCompletions(
 	}
 
 	if (sub === "rule") {
-		const used = new Set(leadingTokens.slice(1));
-		const matches = RULE_ARGS.filter((a) => {
-			if (used.has(a)) return false;
-			const conflict = RULE_CONFLICTS[a];
-			if (conflict && used.has(conflict)) return false;
-			return a.startsWith(current);
-		}).map((a) => ({
-			value: withPrefix(a),
-			label: a,
-		}));
-		return matches.length > 0 ? matches : null;
+		return completeExclusiveOptions(
+			RULE_ARGS,
+			RULE_CONFLICTS,
+			leadingTokens.slice(1),
+			current,
+			withPrefix,
+		);
 	}
 
 	return null;
@@ -363,19 +378,26 @@ async function handleClean(deps: RexCommandDeps): Promise<RexCommandResult> {
 	if (ownedIds.length === 0) {
 		return { level: "info", message: "No owned companion panes to close." };
 	}
-	const closed = await deps.rex.closeBlocks(ownedIds);
-	if (!closed.ok) {
-		return { level: "error", message: `Failed to close owned panes: ${closed.error}` };
+	const releases = ownedIds.map((id) => deps.suppressBlockEvents?.(id));
+	try {
+		const closed = await deps.rex.closeBlocks(ownedIds);
+		if (!closed.ok) {
+			return { level: "error", message: `Failed to close owned panes: ${closed.error}` };
+		}
+		for (const id of ownedIds) {
+			deps.registry.remove(id);
+		}
+		deps.onBlocksClosed?.(ownedIds);
+		deps.onRegistryChanged();
+		return {
+			level: "info",
+			message: `Closed ${ownedIds.length} owned companion ${ownedIds.length === 1 ? "pane" : "panes"} (watched panes untouched).`,
+		};
+	} finally {
+		for (const release of releases) {
+			release?.();
+		}
 	}
-	for (const id of ownedIds) {
-		deps.registry.remove(id);
-	}
-	deps.onBlocksClosed?.(ownedIds);
-	deps.onRegistryChanged();
-	return {
-		level: "info",
-		message: `Closed ${ownedIds.length} owned companion ${ownedIds.length === 1 ? "pane" : "panes"} (watched panes untouched).`,
-	};
 }
 
 async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {

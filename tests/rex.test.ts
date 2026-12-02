@@ -351,5 +351,27 @@ describe("rex trust rules for omp >= 19.3.0", () => {
 		});
 		expect(envDrift.some((d) => d.includes("OMP_PROFILE"))).toBe(true);
 		expect(envDrift.some((d) => d.includes("PI_CODING_AGENT_DIR"))).toBe(false);
+
+		// Fallback nested rule.env object format (when kept_env array is omitted)
+		const parsedEnvObj = parseRexConfigCheck(
+			JSON.stringify({
+				resume_rules: [
+					{
+						name: "omp",
+						rule: {
+							command: ["/Users/u/.local/bin/omp", "--restore", { match: "any" }],
+							env: {
+								PI_CODING_AGENT_DIR: "keep",
+								OMP_PROFILE: "keep",
+								IGNORED_VAR: "drop",
+							},
+						},
+					},
+				],
+			}),
+		);
+		expect(parsedEnvObj.ok).toBe(true);
+		if (!parsedEnvObj.ok || !parsedEnvObj.rule) throw new Error("expected rule");
+		expect(parsedEnvObj.rule.keptEnv).toEqual(["PI_CODING_AGENT_DIR", "OMP_PROFILE"]);
 	});
 });

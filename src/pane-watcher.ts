@@ -36,12 +36,15 @@ export interface PaneWatcherDeps {
 	readonly clearTimer?: (handle: unknown) => void;
 }
 
+export type ReleaseBlockSuppression = (options?: { readonly exitHandled?: boolean }) => void;
+
 export interface PaneWatcher {
 	sync(): void;
 	stop(): void;
 	status(): WatcherStatus;
 	setSessionId(sessionId: string | null): void;
 	resetSession(): void;
+	suppressBlockEvents(blockId: string): ReleaseBlockSuppression;
 }
 
 const INITIAL_BACKOFF_MS = 500;
@@ -76,6 +79,30 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	let backoffMs = INITIAL_BACKOFF_MS;
 	let reconnectTimer: unknown = null;
 	const lastWakeAt = new Map<string, number>();
+	const suppressedBlocks = new Map<string, number>();
+	const handledExitBlocks = new Set<string>();
+
+	function isSuppressed(blockId: string): boolean {
+		return (suppressedBlocks.get(blockId) ?? 0) > 0;
+	}
+
+	function suppressBlockEvents(blockId: string): ReleaseBlockSuppression {
+		suppressedBlocks.set(blockId, (suppressedBlocks.get(blockId) ?? 0) + 1);
+		let released = false;
+		return (options) => {
+			if (released) return;
+			released = true;
+			const count = (suppressedBlocks.get(blockId) ?? 0) - 1;
+			if (count <= 0) {
+				suppressedBlocks.delete(blockId);
+			} else {
+				suppressedBlocks.set(blockId, count);
+			}
+			if (options?.exitHandled && deps.registry.has(blockId)) {
+				handledExitBlocks.add(blockId);
+			}
+		};
+	}
 
 	function shouldRun(): boolean {
 		return !stopped && Boolean(sessionId) && deps.registry.liveCount() > 0;
@@ -158,8 +185,17 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 
 		if (parsed.kind === "block_closed") {
 			deps.onBlocksClosed?.([parsed.blockId]);
-			const removed = deps.registry.recordClosed(parsed.blockId, nowMs());
 			lastWakeAt.delete(parsed.blockId);
+			handledExitBlocks.delete(parsed.blockId);
+			if (isSuppressed(parsed.blockId)) {
+				const removed = deps.registry.remove(parsed.blockId);
+				if (removed) {
+					deps.persist();
+					sync();
+				}
+				return;
+			}
+			const removed = deps.registry.recordClosed(parsed.blockId, nowMs());
 			if (removed) {
 				deps.persist();
 				const safeLabel = safeDisplayLabel(removed.label, parsed.blockId);
@@ -175,11 +211,16 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 
 		switch (parsed.kind) {
 			case "child_exited": {
-				deps.registry.recordExit(parsed.blockId, {
+				const exitInfo = {
 					exitCode: parsed.exitCode,
 					...(parsed.error !== undefined ? { error: parsed.error } : {}),
 					at: nowMs(),
-				});
+				};
+				if (isSuppressed(parsed.blockId) || handledExitBlocks.delete(parsed.blockId)) {
+					deps.registry.hydrateExit(parsed.blockId, exitInfo);
+					break;
+				}
+				deps.registry.recordExit(parsed.blockId, exitInfo);
 				const safeErr = parsed.error ? sanitizeSingleLine(parsed.error, MAX_DETAIL_DISPLAY_CHARS) : "";
 				const detail = safeErr ? ` (${safeErr})` : "";
 				deps.notify(
@@ -318,6 +359,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		bumpGeneration();
 		closeStreamOnly();
 		lastWakeAt.clear();
+		handledExitBlocks.clear();
 		backoffMs = INITIAL_BACKOFF_MS;
 		currentStatus = "idle";
 	}
@@ -338,5 +380,6 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			if (!stopped) sync();
 		},
 		resetSession,
+		suppressBlockEvents,
 	};
 }

@@ -11,11 +11,11 @@ A visible Rex terminal block (`role: "owned"`) spawned by the current OMP sessio
 _Avoid_: Background job, child pane, sub-terminal
 
 **Interactive Handoff**:
-The blocking `rex_pane` `handoff` workflow that opens a focused floating **Companion Pane** for human interaction, waits via `rex wait --for --json` (abortable via `AbortSignal`), captures trailing output, auto-closes and refocuses `REX_BLOCK` on exit `0`, and keeps the pane open for inspection on non-zero exit or timeout.
+The blocking `rex_pane` `handoff` workflow that opens a focused floating **Companion Pane** for human interaction, waits via `rex wait --for --json` (abortable via `AbortSignal`), captures trailing output, auto-closes on exit `0` by default (keeping the pane open for inspection on non-zero exit or timeout), and refocuses `REX_BLOCK` on exit or close (leaving focus on the floating pane on timeout/abort).
 _Avoid_: Interactive prompt, modal shell
 
 **Watched Pane**:
-An existing sibling Rex terminal block (`role: "watched"`) attached by the user via `/rex watch`. Read-only by default (opt-in `--writable`), never closed by the agent or `/rex clean`.
+An existing sibling Rex terminal block (`role: "watched"`) attached by the user via `/rex watch`. Read- and wait-only by default (opt-in `--writable` for `send`), never closed by the agent or `/rex clean`.
 _Avoid_: Monitored pane, attached block
 
 **Pane Registry**:

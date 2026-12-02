@@ -1250,4 +1250,351 @@ describe("omp-rex v2 extension integration", () => {
 		await Promise.all([p1, p2]);
 		expect(appliedOrder).toEqual(["Initial Title", "Older Title", "Newer Title"]);
 	});
+
+	test("autoRename skips non-UI lifecycle hooks, aborts in-flight/queued renames on shutdown, and refreshes sessionLabel on dedup", async () => {
+		const renameSignals: AbortSignal[] = [];
+		const applied: string[] = [];
+		let inspectSessionLabel = "Old Label";
+		let blockFirstRename = false;
+		let firstRenameStarted!: () => void;
+		const firstRenameGate = new Promise<void>((r) => {
+			firstRenameStarted = r;
+		});
+		let releaseFirstRename!: () => void;
+		let throwOnRename = false;
+
+		const proc = createMemoryRexProcessAdapter({
+			exec: async (_bin, args, _timeout, signal) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:self",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							label: inspectSessionLabel,
+							windows: [{}],
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks: [] }) };
+				}
+				if ((args[0] === "block" || args[0] === "session") && args[1] === "rename") {
+					if (throwOnRename) {
+						throw new Error("unexpected adapter throw");
+					}
+					if (signal) renameSignals.push(signal);
+					if (blockFirstRename) {
+						blockFirstRename = false;
+						firstRenameStarted();
+						await new Promise<void>((r) => {
+							releaseFirstRename = r;
+						});
+						if (signal?.aborted) return { ok: false, error: "aborted" };
+					}
+					applied.push(args[3]);
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		// 1. Non-UI session_start, session_switch, agent_end MUST NOT trigger autoRename
+		const fakeHeadless = createFakePi();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "block" },
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fakeHeadless.pi);
+		const nonUiCtx: OmpExtensionContext = {
+			hasUI: false,
+			sessionManager: { getBranch: () => [], getSessionName: () => "Headless Task" },
+		};
+		await fakeHeadless.handlers.get("session_start")?.({}, nonUiCtx);
+		await fakeHeadless.handlers.get("session_switch")?.({}, nonUiCtx);
+		await fakeHeadless.handlers.get("agent_end")?.({}, nonUiCtx);
+		expect(applied).toEqual([]);
+
+		// 2. session mode refreshes workspaceTopology.sessionLabel on dedup fast path after stale inspectSession
+		const fakeSession = createFakePi();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "session" },
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fakeSession.pi);
+		const uiCtx: OmpExtensionContext = {
+			hasUI: true,
+			sessionManager: { getBranch: () => [], getSessionName: () => "Feature Work" },
+		};
+		await fakeSession.handlers.get("session_start")?.({}, uiCtx);
+		expect(applied).toEqual(["Feature Work"]);
+		// Simulate a second reconcileSession whose inspectSession still returns stale "Old Label"
+		inspectSessionLabel = "Old Label";
+		await fakeSession.handlers.get("session_switch")?.({}, uiCtx);
+		// Dedup fast path should not invoke rename again, yet still keep sessionLabel="Feature Work"
+		expect(applied).toEqual(["Feature Work"]);
+		const turn = fakeSession.handlers.get("before_agent_start")?.(
+			{ systemPrompt: "Sys" },
+			uiCtx,
+		) as { systemPrompt?: string };
+		expect(turn.systemPrompt).toContain('session="Feature Work" [session:s1]');
+
+		// 3. Unexpected exception inside autoRename is swallowed safely
+		throwOnRename = true;
+		await fakeSession.handlers.get("agent_end")?.(
+			{},
+			{ hasUI: true, sessionManager: { getSessionName: () => "Crashy Rename" } },
+		);
+		throwOnRename = false;
+
+		// 4. session_shutdown aborts in-flight rename and suppresses queued renames
+		const fakeShutdown = createFakePi();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "block" },
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fakeShutdown.pi);
+		applied.length = 0;
+		renameSignals.length = 0;
+		blockFirstRename = true;
+		const p1 = fakeShutdown.handlers.get("agent_end")?.(
+			{},
+			{ hasUI: true, sessionManager: { getSessionName: () => "In-Flight" } },
+		);
+		await firstRenameGate;
+		const p2 = fakeShutdown.handlers.get("agent_end")?.(
+			{},
+			{ hasUI: true, sessionManager: { getSessionName: () => "Queued After Shutdown" } },
+		);
+		await fakeShutdown.handlers.get("session_shutdown")?.({}, { hasUI: true });
+		expect(renameSignals[0]?.aborted).toBe(true);
+		releaseFirstRename();
+		await Promise.all([p1, p2]);
+		expect(applied).toEqual([]);
+	});
+
+	test("suppresses duplicate PaneWatcher events and notifications during handoff, wait, and /rex clean", async () => {
+		const fake = createFakePi();
+		const notes: Array<{ msg: string; level: string }> = [];
+		let spawnN = 0;
+		let waitMode: "handoffClose" | "handoffKeep" | "handoffTimeout" | "waitFail" = "handoffClose";
+
+		const emitEvent = (event: Record<string, unknown>) => {
+			const stream = proc.eventStreams[proc.eventStreams.length - 1];
+			stream?.emitLine(JSON.stringify({ type: "session_event", payload: { event } }));
+		};
+
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:01a2-self00",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ session_id: "session:s1", label: "work", windows: [{}] }),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks: [] }) };
+				}
+				if (args[0] === "split") {
+					spawnN++;
+					return { ok: true, stdout: JSON.stringify({ block_ids: [`block:01a2-live0${spawnN}`] }) };
+				}
+				if (args[0] === "api" && args[1] === "call") {
+					return { ok: true, stdout: JSON.stringify({ layer_id: "l1", revision: 1 }) };
+				}
+				if (args[0] === "wait") {
+					const targetId = args[3];
+					if (waitMode === "handoffClose") {
+						// Live watcher receives child_exited before wait returns
+						emitEvent({
+							type: "block_event",
+							payload: {
+								block_id: targetId,
+								creator_name: "com.superlogical.terminal",
+								name: "child_exited",
+								payload: { exit_code: 0 },
+							},
+						});
+						return { ok: true, stdout: JSON.stringify({ exit_code: 0 }) };
+					}
+					if (waitMode === "handoffKeep") {
+						return { ok: true, stdout: JSON.stringify({ exit_code: 0 }) };
+					}
+					if (waitMode === "handoffTimeout") {
+						return { ok: false, error: "wait timed out" };
+					}
+					// waitFail: live watcher sees non-zero exit concurrently on a wakeOnFail pane
+					emitEvent({
+						type: "block_event",
+						payload: {
+							block_id: targetId,
+							creator_name: "com.superlogical.terminal",
+							name: "child_exited",
+							payload: { exit_code: 1, error: "exit status 1" },
+						},
+					});
+					return {
+						ok: false,
+						error: "exit status 1",
+						exitCode: 1,
+						stdout: JSON.stringify({ exit_code: 1, error: "exit status 1" }),
+					};
+				}
+				if (args[0] === "capture") return { ok: true, stdout: "done\n" };
+				if (args[0] === "block" && args[1] === "close") {
+					// Live watcher receives block_closed while closeBlocks is in flight
+					for (const id of args.slice(2)) {
+						emitEvent({ type: "block_closed", payload: { block_id: id } });
+					}
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: { REX_BLOCK: "block:01a2-self00" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+
+		const ctx: OmpExtensionContext = {
+			hasUI: true,
+			ui: { notify: (msg, level) => notes.push({ msg, level }) },
+			sessionManager: { getBranch: () => [] },
+		};
+		await fake.handlers.get("session_start")?.({}, ctx);
+
+		// 1. Handoff auto-close with concurrent child_exited + block_closed on live PaneWatcher
+		const ho1 = await fake.tools.get("rex_pane")!.execute(
+			"h1",
+			{ action: "handoff", command: ["gh", "auth"], label: "auth" },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(ho1.details).toMatchObject({ outcome: "exited", exitCode: 0, closed: true });
+		// Only the handoff-opened notice should be emitted (no duplicate exited/closed notices)
+		expect(notes).toHaveLength(1);
+		expect(notes[0].msg).toContain("Interactive handoff opened");
+		const turn1 = fake.handlers.get("before_agent_start")?.(
+			{ systemPrompt: "Base" },
+			ctx,
+		) as { systemPrompt?: string };
+		expect(turn1.systemPrompt).not.toContain("Recent pane events");
+
+		// 2. Handoff with closeOnExit: false where child_exited arrives on watcher AFTER handoff returns
+		notes.length = 0;
+		waitMode = "handoffKeep";
+		const ho2 = await fake.tools.get("rex_pane")!.execute(
+			"h2",
+			{ action: "handoff", command: ["echo", "hi"], label: "keep", closeOnExit: false },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(ho2.details).toMatchObject({ outcome: "exited", exitCode: 0, closed: false });
+		emitEvent({
+			type: "block_event",
+			payload: {
+				block_id: "block:01a2-live02",
+				creator_name: "com.superlogical.terminal",
+				name: "child_exited",
+				payload: { exit_code: 0 },
+			},
+		});
+		expect(notes).toHaveLength(1);
+		const turn2 = fake.handlers.get("before_agent_start")?.(
+			{ systemPrompt: "Base" },
+			ctx,
+		) as { systemPrompt?: string };
+		expect(turn2.systemPrompt).not.toContain("Recent pane events");
+
+		// 3. rex_pane wait on a wakeOnFail owned pane suppresses duplicate event, notification, and wake
+		notes.length = 0;
+		await fake.tools.get("rex_pane")!.execute(
+			"sp3",
+			{ action: "spawn", command: ["bun", "test"], label: "tests", wakeOnFail: true },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		waitMode = "waitFail";
+		const wt3 = await fake.tools.get("rex_pane")!.execute("w3", {
+			action: "wait",
+			target: "tests",
+		});
+		expect(wt3.details).toMatchObject({ outcome: "exited", exitCode: 1 });
+		await Promise.resolve();
+		expect(notes).toEqual([]);
+		expect(fake.sentMessages).toEqual([]);
+
+		// 4. Handoff timeout releases suppression so a later exit IS notified & recorded normally
+		notes.length = 0;
+		waitMode = "handoffTimeout";
+		await fake.tools.get("rex_pane")!.execute(
+			"h4",
+			{ action: "handoff", command: ["vim"], label: "editor" },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(notes).toHaveLength(1);
+		emitEvent({
+			type: "block_event",
+			payload: {
+				block_id: "block:01a2-live04",
+				creator_name: "com.superlogical.terminal",
+				name: "child_exited",
+				payload: { exit_code: 0 },
+			},
+		});
+		expect(notes).toHaveLength(2);
+		expect(notes[1].msg).toContain("exited with code 0");
+
+		// 5. /rex clean suppresses watcher block_closed notification & orphaned events
+		notes.length = 0;
+		fake.handlers.get("before_agent_start")?.({ systemPrompt: "Base" }, ctx); // drain prior exit
+		await fake.commands.get("rex")!.handler("clean", ctx);
+		expect(notes).toHaveLength(1);
+		expect(notes[0].msg).toContain("Closed 3 owned companion panes");
+		const turnAfterClean = fake.handlers.get("before_agent_start")?.(
+			{ systemPrompt: "Base" },
+			ctx,
+		) as { systemPrompt?: string };
+		expect(turnAfterClean.systemPrompt).not.toContain("Recent pane events");
+	});
 });

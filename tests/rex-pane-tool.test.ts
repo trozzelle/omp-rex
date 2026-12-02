@@ -450,7 +450,7 @@ describe("rex_pane tool", () => {
 		const closedCallbacks: string[][] = [];
 		const focused: string[] = [];
 		const proc = createMemoryRexProcessAdapter({
-			exec: (_bin, args, _timeout, signal) => {
+			exec: (_bin, args) => {
 				if (args[0] === "split") return { ok: true, stdout: JSON.stringify({ block_ids: [`block:01a2-hov00${++n}`] }) };
 				if (args[0] === "api") return { ok: true, stdout: JSON.stringify({ layer_id: "l1", revision: 1 }) };
 				if (args[0] === "block" && args[1] === "focus") {
@@ -470,7 +470,6 @@ describe("rex_pane tool", () => {
 					if (mode === "closed") {
 						return { ok: true, stdout: JSON.stringify({ type: "block_closed", block_id: `block:01a2-hov00${n}` }) };
 					}
-					if (signal?.aborted) return { ok: false, error: "aborted" };
 					return { ok: false, error: "aborted" };
 				}
 				if (args[0] === "capture") return { ok: true, stdout: "tail output\n" };
@@ -650,5 +649,117 @@ describe("rex_pane tool", () => {
 		const abortedLive = await tool.execute("wt4", { action: "wait", target: "test4" }, acLive.signal);
 		expect(abortedLive.isError).toBe(true);
 		expect(abortedLive.content[0].text).toContain("aborted");
+	});
+
+	test("handles abort during handoff capture, handoff float_block, listBlocks, and sanitizes user labels", async () => {
+		const closed: string[] = [];
+		const focused: string[] = [];
+		const notifications: string[] = [];
+		let n = 0;
+		let abortOnFloat: AbortController | null = null;
+		let abortOnCapture: AbortController | null = null;
+		let abortOnList: AbortController | null = null;
+
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "split") {
+					return { ok: true, stdout: JSON.stringify({ block_ids: [`block:01a2-ab000${++n}`] }) };
+				}
+				if (args[0] === "api" && args[1] === "call" && args[2] === "session.float_block") {
+					if (abortOnFloat) {
+						abortOnFloat.abort();
+						return { ok: false, error: "aborted" };
+					}
+					return { ok: true, stdout: JSON.stringify({ layer_id: "l1", revision: 1 }) };
+				}
+				if (args[0] === "block" && args[1] === "focus") {
+					focused.push(args[2]);
+					return { ok: true, stdout: "" };
+				}
+				if (args[0] === "wait") {
+					return { ok: true, stdout: JSON.stringify({ exit_code: 0 }) };
+				}
+				if (args[0] === "capture") {
+					if (abortOnCapture) {
+						abortOnCapture.abort();
+						return { ok: false, error: "aborted" };
+					}
+					return { ok: true, stdout: "ok\n" };
+				}
+				if (args[0] === "block" && args[1] === "close") {
+					closed.push(...args.slice(2));
+					return { ok: true, stdout: "" };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					if (abortOnList) {
+						abortOnList.abort();
+						return { ok: false, error: "aborted" };
+					}
+					return { ok: true, stdout: JSON.stringify({ blocks: [] }) };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			notify: (msg) => notifications.push(msg),
+		});
+
+		// 1. Abort during post-wait capture in handoff -> returns error, does NOT close pane or refocus
+		const acCap = new AbortController();
+		abortOnCapture = acCap;
+		const capAborted = await tool.execute(
+			"hc1",
+			{ action: "handoff", command: ["gh", "auth"], label: "auth\n\x1b[31minject" },
+			acCap.signal,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		abortOnCapture = null;
+		expect(capAborted.isError).toBe(true);
+		expect(capAborted.content[0].text).toContain("aborted");
+		expect(closed).toEqual([]);
+		expect(focused).toEqual(["block:01a2-ab0001"]);
+		expect(registry.get("block:01a2-ab0001")?.state).toBe("exited");
+		expect(registry.get("block:01a2-ab0001")?.label).toBe("auth inject");
+		expect(notifications[0]).not.toContain("\n");
+		expect(notifications[0]).not.toContain("\x1b");
+
+		// 2. Abort during session.float_block -> tracks pane without emitting "Interactive handoff opened" notification
+		notifications.length = 0;
+		const acFloat = new AbortController();
+		abortOnFloat = acFloat;
+		const floatAborted = await tool.execute(
+			"hf1",
+			{ action: "handoff", command: ["vim"] },
+			acFloat.signal,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		abortOnFloat = null;
+		expect(floatAborted.isError).toBe(true);
+		expect(floatAborted.content[0].text).toContain("aborted");
+		expect(notifications).toEqual([]);
+		expect(registry.has("block:01a2-ab0002")).toBe(true);
+
+		// 3. Abort during listBlocks in handleList -> returns error
+		const acList = new AbortController();
+		abortOnList = acList;
+		const listAborted = await tool.execute(
+			"hl1",
+			{ action: "list", includeSessionBlocks: true },
+			acList.signal,
+		);
+		abortOnList = null;
+		expect(listAborted.isError).toBe(true);
+		expect(listAborted.content[0].text).toContain("aborted");
 	});
 });

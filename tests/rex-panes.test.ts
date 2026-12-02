@@ -496,10 +496,15 @@ describe("RexClient pane and event operations", () => {
 		expect(proc.eventStreams[0].killed).toBe(true);
 	});
 
-	test("sanitizeRexLabel trims, strips control chars and leading dashes, and caps length", () => {
+	test("sanitizeRexLabel trims, strips control chars and leading dashes/spaces before truncation, and caps length", () => {
 		expect(sanitizeRexLabel("  Fix\nbuild\tloop  ")).toBe("Fix build loop");
 		expect(sanitizeRexLabel("--flag-like")).toBe("flag-like");
+		expect(sanitizeRexLabel("- --help")).toBe("help");
+		expect(sanitizeRexLabel("-- -s")).toBe("s");
+		expect(sanitizeRexLabel("- --force")).toBe("force");
 		expect(sanitizeRexLabel("   ---   ")).toBeNull();
+		expect(sanitizeRexLabel("-".repeat(70))).toBeNull();
+		expect(sanitizeRexLabel(`${"-".repeat(70)} actual title`)).toBe("actual title");
 		expect(sanitizeRexLabel("a".repeat(80))?.length).toBe(64);
 	});
 
@@ -553,7 +558,7 @@ describe("RexClient pane and event operations", () => {
 		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: false, error: "aborted" });
 	});
 
-	test("waitBlock does not misclassify error or child_exited payloads without exit_code as closed", async () => {
+	test("waitBlock handles multi-line JSON and does not misclassify !ok or error payloads as closed", async () => {
 		let mode = "errorPayload";
 		const proc = createMemoryRexProcessAdapter({
 			exec: () => {
@@ -576,6 +581,36 @@ describe("RexClient pane and event operations", () => {
 						}),
 					};
 				}
+				if (mode === "nonOkTimeoutBlockId") {
+					return {
+						ok: false,
+						error: "exit status 1",
+						exitCode: 1,
+						stdout: JSON.stringify({ type: "timeout", block_id: "block:b1" }),
+					};
+				}
+				if (mode === "nonOkBareBlockId") {
+					return {
+						ok: false,
+						error: "exit status 1",
+						exitCode: 1,
+						stdout: JSON.stringify({ block_id: "block:b1" }),
+					};
+				}
+				if (mode === "prettyExit") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ exit_code: 0 }, null, 2),
+					};
+				}
+				if (mode === "prettyClosed") {
+					return {
+						ok: false,
+						error: "exit status 1",
+						exitCode: 1,
+						stdout: JSON.stringify({ type: "block_closed", block_id: "block:b1" }, null, 2),
+					};
+				}
 				return { ok: true, stdout: JSON.stringify({ block_id: "block:b1" }) };
 			},
 		});
@@ -584,6 +619,18 @@ describe("RexClient pane and event operations", () => {
 		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: false, error: "exec failed" });
 		mode = "childExitedNoCode";
 		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: false, error: "spawn error" });
+		mode = "nonOkTimeoutBlockId";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: true, outcome: "timed_out" });
+		mode = "nonOkBareBlockId";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: false, error: "exit status 1" });
+		mode = "prettyExit";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({
+			ok: true,
+			outcome: "exited",
+			exitCode: 0,
+		});
+		mode = "prettyClosed";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: true, outcome: "closed" });
 		mode = "bareClosed";
 		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: true, outcome: "closed" });
 	});
