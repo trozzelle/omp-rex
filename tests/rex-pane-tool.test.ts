@@ -305,4 +305,141 @@ describe("rex_pane tool", () => {
 		expect(readTrunc.content[0].text).toContain("truncated from large scrollback");
 		expect(readTrunc.content[0].text).toContain("tail line 2");
 	});
+
+	test("handoff spawns focused float pane, notifies UI, auto-closes and refocuses on exit 0", async () => {
+		const notes: Array<{ msg: string; level: string }> = [];
+		const closed: string[] = [];
+		const focused: string[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "split") return { ok: true, stdout: JSON.stringify({ block_ids: ["block:01a2-hnd001"] }) };
+				if (args[0] === "api" && args[2] === "session.float_block") {
+					return { ok: true, stdout: JSON.stringify({ layer_id: "layer:1", revision: 2 }) };
+				}
+				if (args[0] === "block" && args[1] === "focus") {
+					focused.push(args[2]);
+					return { ok: true, stdout: "" };
+				}
+				if (args[0] === "wait") return { ok: true, stdout: JSON.stringify({ exit_code: 0 }) };
+				if (args[0] === "capture") return { ok: true, stdout: "Successfully rebased\n" };
+				if (args[0] === "block" && args[1] === "close") {
+					closed.push(...args.slice(2));
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			notify: (msg, level) => notes.push({ msg, level }),
+		});
+
+		const res = await tool.execute(
+			"h1",
+			{ action: "handoff", command: ["git", "rebase", "-i", "HEAD~2"], prompt: "Pick commits" },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(res.isError).toBeFalsy();
+		expect(notes[0].msg).toContain("Pick commits");
+		expect(res.content[0].text).toContain("Successfully rebased");
+		expect(closed).toEqual(["block:01a2-hnd001"]);
+		expect(focused).toEqual(["block:01a2-hnd001", "block:self"]);
+		expect(registry.has("block:01a2-hnd001")).toBe(false);
+		expect(res.details).toMatchObject({ outcome: "exited", exitCode: 0, closed: true });
+	});
+
+	test("handoff keeps pane open on non-zero exit (refocuses) and on timeout (does not steal focus)", async () => {
+		let waitMode: "fail" | "timeout" = "fail";
+		const focused: string[] = [];
+		const closed: string[] = [];
+		let n = 0;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "split") return { ok: true, stdout: JSON.stringify({ block_ids: [`block:01a2-hnd00${++n}`] }) };
+				if (args[0] === "api") return { ok: true, stdout: JSON.stringify({ layer_id: "layer:1", revision: 2 }) };
+				if (args[0] === "block" && args[1] === "focus") {
+					focused.push(args[2]);
+					return { ok: true, stdout: "" };
+				}
+				if (args[0] === "wait") {
+					return waitMode === "fail"
+						? { ok: false, error: "exit status 1", exitCode: 1, stdout: JSON.stringify({ exit_code: 1, error: "exit status 1" }) }
+						: { ok: false, error: "wait timed out" };
+				}
+				if (args[0] === "capture") return { ok: true, stdout: "CONFLICT\n" };
+				if (args[0] === "block" && args[1] === "close") {
+					closed.push(...args.slice(2));
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		});
+
+		const failRes = await tool.execute("h2", { action: "handoff", command: ["git", "rebase", "-i"] }, undefined, undefined, { cwd: "/repo" });
+		expect(failRes.isError).toBeFalsy();
+		expect(failRes.details).toMatchObject({ outcome: "exited", exitCode: 1, closed: false });
+		expect(registry.has("block:01a2-hnd001")).toBe(true);
+		expect(closed).toEqual([]);
+		expect(focused).toEqual(["block:01a2-hnd001", "block:self"]);
+
+		focused.length = 0;
+		waitMode = "timeout";
+		const timeoutRes = await tool.execute("h3", { action: "handoff", command: ["ssh", "box"], timeoutSeconds: 10 }, undefined, undefined, { cwd: "/repo" });
+		expect(timeoutRes.isError).toBeFalsy();
+		expect(timeoutRes.details).toMatchObject({ outcome: "timed_out", closed: false });
+		expect(registry.has("block:01a2-hnd002")).toBe(true);
+		expect(focused).toEqual(["block:01a2-hnd002"]); // did NOT steal focus back to self on timeout
+	});
+
+	test("wait returns immediately for already-exited panes and awaits live tracked panes", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "wait") return { ok: true, stdout: JSON.stringify({ exit_code: 0 }) };
+				if (args[0] === "capture") return { ok: true, stdout: "build ok\n" };
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({ blockId: "block:01a2-bld111", label: "build", placement: "split-below", createdAt: 1 });
+
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		});
+
+		const liveWait = await tool.execute("w1", { action: "wait", target: "build", timeoutSeconds: 30 }, undefined, undefined, { cwd: "/repo" });
+		expect(liveWait.isError).toBeFalsy();
+		expect(liveWait.content[0].text).toContain("build ok");
+		expect(liveWait.details).toMatchObject({ outcome: "exited", exitCode: 0, alreadyExited: false });
+
+		const callCountBefore = proc.calls.length;
+		const cachedWait = await tool.execute("w2", { action: "wait", target: "build", includeOutput: false }, undefined, undefined, { cwd: "/repo" });
+		expect(cachedWait.isError).toBeFalsy();
+		expect(cachedWait.details).toMatchObject({ outcome: "exited", exitCode: 0, alreadyExited: true });
+		expect(proc.calls.length).toBe(callCountBefore);
+	});
 });

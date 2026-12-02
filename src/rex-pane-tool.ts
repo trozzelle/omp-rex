@@ -16,7 +16,7 @@ import {
 	type PaneEntry,
 	type PaneRegistry,
 } from "./pane-registry.ts";
-import { asRecord, type RexClient } from "./rex.ts";
+import { asRecord, type RexBlockInfo, type RexClient } from "./rex.ts";
 import { tailBoundedOutput } from "./text.ts";
 
 const SHELL_MODES = ["login", "interactive", "none"] as const;
@@ -24,8 +24,9 @@ type ShellMode = (typeof SHELL_MODES)[number];
 const VALID_SHELL_MODES: ReadonlySet<string> = new Set(SHELL_MODES);
 
 export interface RexPaneToolParams {
-	readonly action: "spawn" | "list" | "read" | "send" | "close";
+	readonly action: "spawn" | "list" | "read" | "send" | "close" | "handoff" | "wait";
 	readonly command?: readonly string[];
+	readonly prompt?: string;
 	readonly label?: string;
 	readonly cwd?: string;
 	readonly placement?: PaneSpawnPlacement;
@@ -34,6 +35,9 @@ export interface RexPaneToolParams {
 	readonly keepOpen?: boolean;
 	readonly shell?: ShellMode;
 	readonly wakeOnFail?: boolean;
+	readonly timeoutSeconds?: number;
+	readonly closeOnExit?: boolean;
+	readonly includeOutput?: boolean;
 	readonly includeSessionBlocks?: boolean;
 	readonly target?: string;
 	readonly lines?: number;
@@ -70,6 +74,8 @@ export interface RexPaneToolDeps {
 	readonly rex: Pick<
 		RexClient,
 		| "spawnBlock"
+		| "focusBlock"
+		| "waitBlock"
 		| "listBlocks"
 		| "captureBlock"
 		| "sendText"
@@ -83,6 +89,8 @@ export interface RexPaneToolDeps {
 	readonly rexBlock: string;
 	readonly resolveSessionId: () => Promise<string | null>;
 	readonly onRegistryChanged: () => void;
+	readonly notify?: (message: string, level: "info" | "warning" | "error") => void;
+	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
 	readonly nowMs?: () => number;
 }
 
@@ -277,6 +285,7 @@ async function handleList(
 		if (sessionId) {
 			const listed = await deps.rex.listBlocks(sessionId, signal);
 			if (listed.ok) {
+				deps.onSessionBlocksListed?.(listed.blocks);
 				const siblings = getUntrackedSiblingTerminals(listed.blocks, deps.rexBlock, deps.registry);
 				if (siblings.length > 0) {
 					out.push("", "Untracked sibling terminal blocks (attach with /rex watch <id>):");
@@ -411,6 +420,273 @@ async function handleClose(
 	return okResult(`Closed owned Rex pane ${formatPaneRef(entry.label, entry.blockId)}.`);
 }
 
+async function captureBoundedTail(
+	rex: Pick<RexClient, "captureBlock">,
+	blockId: string,
+	maxLines: number,
+	signal?: AbortSignal,
+): Promise<string> {
+	const captured = await rex.captureBlock(blockId, signal);
+	if (!captured.ok) return "";
+	const bounded = tailBoundedOutput(captured.text, maxLines, MAX_READ_OUTPUT_CHARS);
+	const parts: string[] = [];
+	if (bounded.charTruncated) {
+		parts.push(
+			`[output truncated to last ${MAX_READ_OUTPUT_CHARS} chars; showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`,
+		);
+	} else if (captured.truncated) {
+		parts.push(`[output truncated from large scrollback; showing last ${bounded.shownLines} lines]`);
+	} else if (bounded.truncated) {
+		parts.push(`[showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`);
+	}
+	if (bounded.text.length > 0) parts.push(bounded.text);
+	return parts.join("\n");
+}
+
+async function handleHandoff(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	nowMs: () => number,
+	signal?: AbortSignal,
+	ctx?: RexPaneToolContext,
+): Promise<RexPaneToolResult> {
+	if (!isStringArray(raw.command) || raw.command.length === 0 || raw.command[0].length === 0) {
+		return errorResult("handoff requires a non-empty command array of strings.");
+	}
+	if (raw.prompt !== undefined && typeof raw.prompt !== "string") {
+		return errorResult("handoff prompt must be a string.");
+	}
+	if (raw.label !== undefined && typeof raw.label !== "string") {
+		return errorResult("handoff label must be a string.");
+	}
+	if (raw.cwd !== undefined && typeof raw.cwd !== "string") {
+		return errorResult("handoff cwd must be a string.");
+	}
+	if (raw.shell !== undefined && !isValidShellMode(raw.shell)) {
+		return errorResult('handoff shell must be "login", "interactive", or "none".');
+	}
+	if (
+		raw.timeoutSeconds !== undefined &&
+		(typeof raw.timeoutSeconds !== "number" || !Number.isFinite(raw.timeoutSeconds))
+	) {
+		return errorResult("handoff timeoutSeconds must be a finite number.");
+	}
+	if (raw.closeOnExit !== undefined && typeof raw.closeOnExit !== "boolean") {
+		return errorResult("handoff closeOnExit must be a boolean.");
+	}
+	if (raw.lines !== undefined && (typeof raw.lines !== "number" || !Number.isFinite(raw.lines))) {
+		return errorResult("handoff lines must be a finite number.");
+	}
+
+	const sessionId = await deps.resolveSessionId();
+	if (signal?.aborted) {
+		return errorResult("rex_pane handoff aborted.");
+	}
+	if (!sessionId) {
+		return errorResult("Unable to resolve current Rex session for REX_BLOCK.");
+	}
+
+	const existingLabels = new Set(deps.registry.list().map((p) => p.label.toLowerCase()));
+	const label = deriveLabel(raw.label, raw.command, existingLabels);
+	const cwd = raw.cwd || ctx?.cwd || process.cwd();
+	const timeoutSeconds = clampInt(raw.timeoutSeconds ?? 300, 5, 3600);
+	const maxLines = clampInt(raw.lines ?? deps.config.captureMaxLines, 1, 2000);
+
+	const spawned = await deps.rex.spawnBlock(
+		{
+			sessionId,
+			anchorBlockId: deps.rexBlock,
+			command: raw.command,
+			cwd,
+			label,
+			placement: "float",
+			focus: true,
+			keepOpen: true,
+			shell: raw.shell ?? "login",
+		},
+		signal,
+	);
+	if (!spawned.ok) {
+		return errorResult(`Failed to spawn handoff pane: ${spawned.error}`);
+	}
+
+	const entry = deps.registry.addOwned({
+		blockId: spawned.blockId,
+		label,
+		placement: spawned.placement,
+		command: raw.command,
+		cwd,
+		wakeOnFail: false,
+		createdAt: nowMs(),
+	});
+	deps.onRegistryChanged();
+
+	const promptText = raw.prompt?.trim();
+	deps.notify?.(
+		`Interactive handoff opened in Rex ${entry.placement} pane ${formatPaneRef(entry.label, entry.blockId)}.${promptText ? ` ${promptText}` : ""}`,
+		"info",
+	);
+
+	const waited = await deps.rex.waitBlock(sessionId, entry.blockId, { timeoutSeconds, signal });
+	if (!waited.ok) {
+		const msg =
+			waited.error === "aborted"
+				? `Interactive handoff in ${formatPaneRef(entry.label, entry.blockId)} was aborted; pane remains open and tracked.`
+				: `Interactive handoff wait failed for ${formatPaneRef(entry.label, entry.blockId)}: ${waited.error} (pane remains tracked).`;
+		return errorResult(msg);
+	}
+
+	const output =
+		waited.outcome !== "closed"
+			? await captureBoundedTail(deps.rex, entry.blockId, maxLines, signal)
+			: "";
+
+	if (waited.outcome === "exited") {
+		deps.registry.recordExit(entry.blockId, {
+			exitCode: waited.exitCode,
+			...(waited.error ? { error: waited.error } : {}),
+			at: nowMs(),
+		});
+	} else if (waited.outcome === "closed") {
+		deps.registry.remove(entry.blockId);
+		deps.onRegistryChanged();
+	}
+
+	let closed = waited.outcome === "closed";
+	const shouldClose =
+		waited.outcome === "exited" && (raw.closeOnExit !== undefined ? raw.closeOnExit : waited.exitCode === 0);
+	if (shouldClose) {
+		const closeRes = await deps.rex.closeBlocks([entry.blockId]);
+		if (closeRes.ok) {
+			deps.registry.remove(entry.blockId);
+			deps.onRegistryChanged();
+			closed = true;
+		}
+	}
+
+	if (waited.outcome === "exited" || waited.outcome === "closed") {
+		await deps.rex.focusBlock(deps.rexBlock);
+	}
+
+	const headerLines: string[] = [];
+	if (waited.outcome === "exited") {
+		const errPart = waited.error ? ` (${waited.error})` : "";
+		headerLines.push(
+			`Handoff pane ${formatPaneRef(entry.label, entry.blockId)} exited with code ${waited.exitCode}${errPart} (${closed ? "closed" : "kept open"}).`,
+		);
+	} else if (waited.outcome === "closed") {
+		headerLines.push(`Handoff pane ${formatPaneRef(entry.label, entry.blockId)} was closed.`);
+	} else {
+		headerLines.push(
+			`Handoff pane ${formatPaneRef(entry.label, entry.blockId)} timed out after ${timeoutSeconds}s (kept open and focused).`,
+		);
+	}
+	if (spawned.warning) headerLines.push(`warning: ${spawned.warning}`);
+	if (output.length > 0) headerLines.push("", output);
+
+	return okResult(headerLines.join("\n"), {
+		blockId: entry.blockId,
+		label: entry.label,
+		placement: entry.placement,
+		outcome: waited.outcome,
+		...(waited.outcome === "exited" ? { exitCode: waited.exitCode } : {}),
+		closed,
+	});
+}
+
+async function handleWait(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	nowMs: () => number,
+	signal?: AbortSignal,
+): Promise<RexPaneToolResult> {
+	if (
+		raw.timeoutSeconds !== undefined &&
+		(typeof raw.timeoutSeconds !== "number" || !Number.isFinite(raw.timeoutSeconds))
+	) {
+		return errorResult("wait timeoutSeconds must be a finite number.");
+	}
+	if (raw.lines !== undefined && (typeof raw.lines !== "number" || !Number.isFinite(raw.lines))) {
+		return errorResult("wait lines must be a finite number.");
+	}
+	if (raw.includeOutput !== undefined && typeof raw.includeOutput !== "boolean") {
+		return errorResult("wait includeOutput must be a boolean.");
+	}
+
+	const target = resolveTrackedTarget(raw.target, "wait", deps.registry);
+	if (!target.ok) return target.result;
+	const entry = target.entry;
+	if (!deps.registry.canRead(entry.blockId)) {
+		return errorResult(`Pane ${formatPaneRef(entry.label, entry.blockId)} cannot be waited on.`);
+	}
+
+	const maxLines = clampInt(raw.lines ?? deps.config.captureMaxLines, 1, 2000);
+	const includeOutput = raw.includeOutput !== false;
+
+	if (entry.state === "exited" && entry.lastExit) {
+		const output = includeOutput
+			? await captureBoundedTail(deps.rex, entry.blockId, maxLines, signal)
+			: "";
+		const errPart = entry.lastExit.error ? ` (${entry.lastExit.error})` : "";
+		const header = `Pane ${formatPaneRef(entry.label, entry.blockId)} already exited with code ${entry.lastExit.exitCode}${errPart}.`;
+		return okResult(output.length > 0 ? `${header}\n\n${output}` : header, {
+			blockId: entry.blockId,
+			label: entry.label,
+			outcome: "exited",
+			exitCode: entry.lastExit.exitCode,
+			alreadyExited: true,
+		});
+	}
+
+	const sessionId = await deps.resolveSessionId();
+	if (signal?.aborted) {
+		return errorResult("rex_pane wait aborted.");
+	}
+	if (!sessionId) {
+		return errorResult("Unable to resolve current Rex session for REX_BLOCK.");
+	}
+
+	const timeoutSeconds = clampInt(raw.timeoutSeconds ?? 120, 1, 3600);
+	const waited = await deps.rex.waitBlock(sessionId, entry.blockId, { timeoutSeconds, signal });
+	if (!waited.ok) {
+		return errorResult(`Failed waiting for pane ${formatPaneRef(entry.label, entry.blockId)}: ${waited.error}`);
+	}
+
+	if (waited.outcome === "exited") {
+		deps.registry.recordExit(entry.blockId, {
+			exitCode: waited.exitCode,
+			...(waited.error ? { error: waited.error } : {}),
+			at: nowMs(),
+		});
+	} else if (waited.outcome === "closed") {
+		deps.registry.remove(entry.blockId);
+		deps.onRegistryChanged();
+	}
+
+	const output =
+		includeOutput && waited.outcome !== "closed"
+			? await captureBoundedTail(deps.rex, entry.blockId, maxLines, signal)
+			: "";
+
+	let header: string;
+	if (waited.outcome === "exited") {
+		const errPart = waited.error ? ` (${waited.error})` : "";
+		header = `Pane ${formatPaneRef(entry.label, entry.blockId)} exited with code ${waited.exitCode}${errPart}.`;
+	} else if (waited.outcome === "closed") {
+		header = `Pane ${formatPaneRef(entry.label, entry.blockId)} closed.`;
+	} else {
+		header = `Timed out waiting for pane ${formatPaneRef(entry.label, entry.blockId)} after ${timeoutSeconds}s.`;
+	}
+
+	return okResult(output.length > 0 ? `${header}\n\n${output}` : header, {
+		blockId: entry.blockId,
+		label: entry.label,
+		outcome: waited.outcome,
+		...(waited.outcome === "exited" ? { exitCode: waited.exitCode } : {}),
+		alreadyExited: false,
+	});
+}
+
 export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition {
 	const nowMs = deps.nowMs ?? (() => Date.now());
 
@@ -418,19 +694,23 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 		name: "rex_pane",
 		label: "Rex Pane",
 		description:
-			"Manage visible companion Rex terminal panes owned by this OMP session and read user-watched Rex panes. Owned panes support spawn/list/read/send/close; watched panes are read-only unless opted in via /rex watch --writable.",
+			"Manage visible companion Rex terminal panes owned by this OMP session and read user-watched Rex panes. Supports spawn/list/read/send/close, blocking floating handoff for human interaction, and wait for tracked panes.",
 		parameters: {
 			type: "object",
 			properties: {
 				action: {
 					type: "string",
-					enum: ["spawn", "list", "read", "send", "close"],
+					enum: ["spawn", "list", "read", "send", "close", "handoff", "wait"],
 					description: "Operation to perform on Rex panes.",
 				},
 				command: {
 					type: "array",
 					items: { type: "string" },
-					description: "For spawn: argv array to run in the companion pane.",
+					description: "For spawn/handoff: argv array to run in the companion pane.",
+				},
+				prompt: {
+					type: "string",
+					description: "For handoff: short instructions shown to the user when opening the floating pane.",
 				},
 				label: {
 					type: "string",
@@ -465,6 +745,18 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				wakeOnFail: {
 					type: "boolean",
 					description: "For spawn: queue a follow-up turn if the pane exits non-zero or reports error status (default false).",
+				},
+				timeoutSeconds: {
+					type: "number",
+					description: "For handoff (5-3600, default 300) or wait (1-3600, default 120): max seconds to wait.",
+				},
+				closeOnExit: {
+					type: "boolean",
+					description: "For handoff: override whether to auto-close the floating pane after exit (default closes on exit 0, keeps open on non-zero/timeout).",
+				},
+				includeOutput: {
+					type: "boolean",
+					description: "For wait: include trailing captured output when done (default true).",
 				},
 				includeSessionBlocks: {
 					type: "boolean",
@@ -515,9 +807,13 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 					return handleSend(raw, deps, signal);
 				case "close":
 					return handleClose(raw, deps, signal);
+				case "handoff":
+					return handleHandoff(raw, deps, nowMs, signal, ctx);
+				case "wait":
+					return handleWait(raw, deps, nowMs, signal);
 				default:
 					return errorResult(
-						`Unknown rex_pane action "${String(raw.action)}". Expected spawn, list, read, send, or close.`,
+						`Unknown rex_pane action "${String(raw.action)}". Expected spawn, list, read, send, close, handoff, or wait.`,
 					);
 			}
 		},
