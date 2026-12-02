@@ -254,4 +254,55 @@ describe("rex_pane tool", () => {
 		expect(aborted.isError).toBe(true);
 		expect(registry.list()).toHaveLength(1);
 	});
+
+	test("sends text on writable pane, suffixes duplicate labels, and notes stream-truncated scrollback", async () => {
+		let spawnCount = 0;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "split") {
+					spawnCount++;
+					return { ok: true, stdout: JSON.stringify({ block_ids: [`block:01a2-dup00${spawnCount}`] }) };
+				}
+				if (args[0] === "capture") {
+					return { ok: true, stdout: "tail line 1\ntail line 2\n", truncated: true };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		});
+
+		const s1 = await tool.execute("s1", { action: "spawn", command: ["bun", "dev"], label: "dev" });
+		const s2 = await tool.execute("s2", { action: "spawn", command: ["bun", "dev"], label: "dev" });
+		const s3 = await tool.execute("s3", { action: "spawn", command: ["bun", "dev"], label: "dev" });
+		expect(s1.details?.label).toBe("dev");
+		expect(s2.details?.label).toBe("dev-2");
+		expect(s3.details?.label).toBe("dev-3");
+
+		const sendTextRes = await tool.execute("t1", {
+			action: "send",
+			target: "dev-2",
+			text: "echo hi\n",
+		});
+		expect(sendTextRes.isError).toBeFalsy();
+		expect(proc.calls.some((c) => c.args[0] === "send" && c.args.includes("echo hi\n"))).toBe(true);
+
+		const readTrunc = await tool.execute("r1", {
+			action: "read",
+			target: "dev",
+			includeMeta: false,
+			lines: 50,
+		});
+		expect(readTrunc.isError).toBeFalsy();
+		expect(readTrunc.content[0].text).toContain("truncated from large scrollback");
+		expect(readTrunc.content[0].text).toContain("tail line 2");
+	});
 });

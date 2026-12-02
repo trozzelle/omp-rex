@@ -1,0 +1,59 @@
+export interface TailBoundedOutput {
+	readonly text: string;
+	readonly totalLines: number;
+	readonly shownLines: number;
+	readonly truncated: boolean;
+	readonly charTruncated: boolean;
+}
+
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+
+export function sanitizeSingleLine(raw: string, maxChars = 160): string {
+	const cleaned = raw
+		.replace(ANSI_ESCAPE_RE, " ")
+		.replace(/[\x00-\x1f\x7f]+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (cleaned.length <= maxChars) return cleaned;
+	return maxChars <= 1 ? cleaned.slice(0, maxChars) : `${cleaned.slice(0, maxChars - 1)}…`;
+}
+
+export function safeMarkdownFence(content: string): string {
+	let maxRun = 2;
+	const matches = content.match(/`+/g);
+	if (matches) {
+		for (const run of matches) {
+			if (run.length > maxRun) maxRun = run.length;
+		}
+	}
+	return "`".repeat(maxRun + 1);
+}
+
+export function tailBoundedOutput(
+	text: string,
+	maxLines: number,
+	maxChars: number,
+): TailBoundedOutput {
+	const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n$/, "");
+	if (normalized.length === 0) {
+		return { text: "", totalLines: 0, shownLines: 0, truncated: false, charTruncated: false };
+	}
+	const allLines = normalized.split("\n");
+	let sliced = allLines.length <= maxLines ? allLines : allLines.slice(-maxLines);
+	let truncated = allLines.length > maxLines;
+	let charTruncated = false;
+	let joined = sliced.join("\n");
+	if (joined.length > maxChars) {
+		joined = joined.slice(joined.length - maxChars);
+		sliced = joined.split("\n");
+		truncated = true;
+		charTruncated = true;
+	}
+	return {
+		text: joined,
+		totalLines: allLines.length,
+		shownLines: sliced.length,
+		truncated,
+		charTruncated,
+	};
+}

@@ -1,4 +1,9 @@
-import type { ProcessExecResult, RexEventStreamHandle, RexProcessPort } from "../src/rex.ts";
+import type {
+	ProcessExecOptions,
+	ProcessExecResult,
+	RexEventStreamHandle,
+	RexProcessPort,
+} from "../src/rex.ts";
 
 export interface FakeEventStream extends RexEventStreamHandle {
 	readonly bin: string;
@@ -9,7 +14,12 @@ export interface FakeEventStream extends RexEventStreamHandle {
 }
 
 export interface MemoryRexProcessAdapter extends RexProcessPort {
-	readonly calls: Array<{ bin: string; args: readonly string[]; timeoutMs: number }>;
+	readonly calls: Array<{
+		bin: string;
+		args: readonly string[];
+		timeoutMs: number;
+		options?: ProcessExecOptions;
+	}>;
 	readonly eventStreams: FakeEventStream[];
 }
 
@@ -21,20 +31,26 @@ export function createMemoryRexProcessAdapter(opts: {
 		args: readonly string[],
 		timeoutMs: number,
 		signal?: AbortSignal,
+		options?: ProcessExecOptions,
 	) => Promise<ProcessExecResult> | ProcessExecResult;
 }): MemoryRexProcessAdapter {
 	const bins = new Set<string>(opts.binaries ?? []);
-	const calls: Array<{ bin: string; args: readonly string[]; timeoutMs: number }> = [];
+	const calls: Array<{
+		bin: string;
+		args: readonly string[];
+		timeoutMs: number;
+		options?: ProcessExecOptions;
+	}> = [];
 	const eventStreams: FakeEventStream[] = [];
 
 	return {
 		platform: opts.platform ?? "darwin",
 		calls,
 		eventStreams,
-		async exec(bin, args, timeoutMs, signal) {
-			calls.push({ bin, args: [...args], timeoutMs });
+		async exec(bin, args, timeoutMs, signal, options) {
+			calls.push({ bin, args: [...args], timeoutMs, ...(options ? { options } : {}) });
 			if (signal?.aborted) return { ok: false, error: "aborted" };
-			return opts.exec(bin, args, timeoutMs, signal);
+			return opts.exec(bin, args, timeoutMs, signal, options);
 		},
 		spawnEvents(bin, args) {
 			const lineCbs: Array<(line: string) => void> = [];

@@ -4,8 +4,11 @@ import {
 	createPaneRegistry,
 	extractLatestPersistedPanes,
 	formatPaneSummary,
+	refreshPaneMetadata,
 	shortBlockId,
 } from "../src/pane-registry.ts";
+import { createRexClient } from "../src/rex.ts";
+import { createMemoryRexProcessAdapter } from "./adapters.ts";
 
 describe("PaneRegistry", () => {
 	test("enforces owned vs watched vs untracked vs self permissions", () => {
@@ -155,11 +158,10 @@ describe("PaneRegistry", () => {
 		);
 		expect(extracted).toEqual(persisted);
 
-		const cleared = reg.clearOwned();
-		expect(cleared.map((e) => e.blockId)).toEqual(["block:o1"]);
+		const removed = reg.remove("block:o1");
+		expect(removed?.blockId).toBe("block:o1");
 		expect(reg.has("block:w1")).toBe(true);
 		expect(reg.has("block:o1")).toBe(false);
-
 		const restored = createPaneRegistry("block:self");
 		const result = restored.reconcileFromPersisted(extracted!, [
 			{
@@ -175,6 +177,70 @@ describe("PaneRegistry", () => {
 		expect(restored.get("block:w1")?.label).toBe("tests-renamed");
 		expect(restored.get("block:w1")?.writable).toBe(true);
 		expect(restored.get("block:o1")).toBeUndefined();
+	});
+
+	test("hydrates exited state from block call process last_exit without emitting spurious unread events and preserves concurrent entries on reconcile", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "call" && args[4] === "process") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							foreground: null,
+							last_exit: { exit_code: 2, error: "exit status 2" },
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "call" && args[4] === "ports") {
+					return { ok: true, stdout: JSON.stringify({ status: "ok", ports: [] }) };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const reg = createPaneRegistry("block:self");
+		reg.addOwned({
+			blockId: "block:concurrent",
+			label: "live",
+			placement: "split-right",
+			createdAt: 5,
+		});
+		const result = reg.reconcileFromPersisted(
+			{
+				version: 1,
+				sessionId: "session:s1",
+				panes: [
+					{
+						blockId: "block:exited1",
+						label: "done",
+						role: "owned",
+						writable: true,
+						wakeOnFail: false,
+						placement: "split-below",
+						createdAt: 1,
+					},
+				],
+			},
+			[
+				{
+					blockId: "block:exited1",
+					label: "done",
+					creatorName: "com.superlogical.terminal",
+					flavor: "com.superlogical.terminal.shell",
+					placement: "placed",
+				},
+			],
+			{ preserveExisting: true },
+		);
+		expect(result.restored).toEqual(["block:exited1"]);
+		expect(reg.has("block:concurrent")).toBe(true);
+
+		await refreshPaneMetadata(rex, reg, "block:exited1", 100);
+		const entry = reg.get("block:exited1")!;
+		expect(entry.state).toBe("exited");
+		expect(entry.lastExit).toEqual({ exitCode: 2, error: "exit status 2", at: 100 });
+		expect(formatPaneSummary(entry)).toContain("exited(2)");
+		expect(reg.drainUnreadEvents()).toEqual([]);
 	});
 
 	test("prioritizes exact short labels over suffix collisions and fails closed on 4+ char label/suffix ambiguity", () => {

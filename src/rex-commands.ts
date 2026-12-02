@@ -1,6 +1,9 @@
 import type { OmpRexConfig } from "./config.ts";
 import {
+	formatPaneRef,
 	formatPaneSummary,
+	formatSiblingTerminalSummary,
+	getUntrackedSiblingTerminals,
 	refreshPaneMetadata,
 	resolveBlockTarget,
 	shortBlockId,
@@ -40,19 +43,19 @@ export interface RexCommandDeps {
 
 const SUBCOMMANDS = ["status", "panes", "watch", "unwatch", "clean", "rule"] as const;
 const WATCH_FLAGS = ["--writable", "--readonly", "--wake", "--no-wake"] as const;
-const WATCH_FLAG_LOOKUP: Readonly<Record<string, true>> = {
-	"--writable": true,
-	"--readonly": true,
-	"--wake": true,
-	"--no-wake": true,
+const WATCH_FLAG_SET: ReadonlySet<string> = new Set(WATCH_FLAGS);
+const WATCH_CONFLICTS: Readonly<Record<string, string>> = {
+	"--writable": "--readonly",
+	"--readonly": "--writable",
+	"--wake": "--no-wake",
+	"--no-wake": "--wake",
 };
 const RULE_ARGS = ["full", "minimal", "--write"] as const;
-const RULE_ARG_LOOKUP: Readonly<Record<string, true>> = {
-	full: true,
-	minimal: true,
-	"--write": true,
+const RULE_ARG_SET: ReadonlySet<string> = new Set(RULE_ARGS);
+const RULE_CONFLICTS: Readonly<Record<string, string>> = {
+	full: "minimal",
+	minimal: "full",
 };
-
 export function getRexArgumentCompletions(
 	prefix: string,
 	registry?: PaneRegistry,
@@ -76,9 +79,14 @@ export function getRexArgumentCompletions(
 	const withPrefix = (candidate: string): string => `${leadingPrefix} ${candidate}`;
 
 	if (sub === "watch") {
-		if (tokens.length >= 2 && (hasTrailingSpace || current.startsWith("-"))) {
+		if (leadingTokens.length >= 2 && (hasTrailingSpace || current.startsWith("-"))) {
 			const used = new Set(leadingTokens.slice(2));
-			const matches = WATCH_FLAGS.filter((f) => !used.has(f) && f.startsWith(current)).map((f) => ({
+			const matches = WATCH_FLAGS.filter((f) => {
+				if (used.has(f)) return false;
+				const conflict = WATCH_CONFLICTS[f];
+				if (conflict && used.has(conflict)) return false;
+				return f.startsWith(current);
+			}).map((f) => ({
 				value: withPrefix(f),
 				label: f,
 			}));
@@ -106,7 +114,12 @@ export function getRexArgumentCompletions(
 
 	if (sub === "rule") {
 		const used = new Set(leadingTokens.slice(1));
-		const matches = RULE_ARGS.filter((a) => !used.has(a) && a.startsWith(current)).map((a) => ({
+		const matches = RULE_ARGS.filter((a) => {
+			if (used.has(a)) return false;
+			const conflict = RULE_CONFLICTS[a];
+			if (conflict && used.has(conflict)) return false;
+			return a.startsWith(current);
+		}).map((a) => ({
 			value: withPrefix(a),
 			label: a,
 		}));
@@ -118,7 +131,7 @@ export function getRexArgumentCompletions(
 
 function handleRule(tokens: readonly string[], deps: RexCommandDeps): RexCommandResult {
 	const extraArgs = tokens.slice(1);
-	const unknown = extraArgs.filter((a) => !Object.hasOwn(RULE_ARG_LOOKUP, a));
+	const unknown = extraArgs.filter((a) => !RULE_ARG_SET.has(a));
 	if (unknown.length > 0) {
 		return {
 			level: "warning",
@@ -182,16 +195,11 @@ async function handlePanes(deps: RexCommandDeps): Promise<RexCommandResult> {
 	if (sessionId) {
 		const listed = await deps.rex.listBlocks(sessionId);
 		if (listed.ok) {
-			const siblings = listed.blocks.filter(
-				(b) =>
-					b.blockId !== deps.rexBlock &&
-					!deps.registry.has(b.blockId) &&
-					b.creatorName === REX_TERMINAL_CREATOR,
-			);
+			const siblings = getUntrackedSiblingTerminals(listed.blocks, deps.rexBlock, deps.registry);
 			if (siblings.length > 0) {
 				lines.push(`Untracked sibling terminal blocks (${siblings.length}):`);
 				for (const b of siblings) {
-					lines.push(`  - ${b.label || "(unlabeled)"} [${shortBlockId(b.blockId)}] (${b.blockId})`);
+					lines.push(formatSiblingTerminalSummary(b, "  "));
 				}
 				lines.push("Run `/rex watch <id> [--writable] [--wake]` to attach one.");
 			}
@@ -217,7 +225,7 @@ async function handleWatch(
 	}
 
 	const rawFlags = tokens.slice(2);
-	const unknownFlags = rawFlags.filter((f) => !Object.hasOwn(WATCH_FLAG_LOOKUP, f));
+	const unknownFlags = rawFlags.filter((f) => !WATCH_FLAG_SET.has(f));
 	if (unknownFlags.length > 0) {
 		return {
 			level: "warning",
@@ -274,7 +282,7 @@ async function handleWatch(
 	if (existing?.role === "owned" && writable === false) {
 		return {
 			level: "warning",
-			message: `"${existing.label}" [${shortBlockId(block.blockId)}] is an owned companion pane and cannot be set --readonly.`,
+			message: `${formatPaneRef(existing.label, block.blockId)} is an owned companion pane and cannot be set --readonly.`,
 		};
 	}
 	const entry = deps.registry.upsertWatched({
@@ -290,8 +298,8 @@ async function handleWatch(
 
 	const note =
 		existing?.role === "owned"
-			? `Updated owned pane "${entry.label}" [${shortBlockId(entry.blockId)}] (wake=${entry.wakeOnFail}).`
-			: `Watching "${entry.label}" [${shortBlockId(entry.blockId)}] (${entry.writable ? "rw" : "ro"}, wake=${entry.wakeOnFail}).`;
+			? `Updated owned pane ${formatPaneRef(entry.label, entry.blockId)} (wake=${entry.wakeOnFail}).`
+			: `Watching ${formatPaneRef(entry.label, entry.blockId)} (${entry.writable ? "rw" : "ro"}, wake=${entry.wakeOnFail}).`;
 	return { level: "info", message: note };
 }
 
@@ -307,14 +315,14 @@ function handleUnwatch(tokens: readonly string[], deps: RexCommandDeps): RexComm
 	if (resolved.entry.role === "owned") {
 		return {
 			level: "warning",
-			message: `"${resolved.entry.label}" is an owned companion pane. Use /rex clean or rex_pane close instead.`,
+			message: `${formatPaneRef(resolved.entry.label, resolved.entry.blockId)} is an owned companion pane. Use /rex clean or rex_pane close instead.`,
 		};
 	}
 	deps.registry.remove(resolved.entry.blockId);
 	deps.onRegistryChanged();
 	return {
 		level: "info",
-		message: `Stopped watching "${resolved.entry.label}" [${shortBlockId(resolved.entry.blockId)}] (pane left open).`,
+		message: `Stopped watching ${formatPaneRef(resolved.entry.label, resolved.entry.blockId)} (pane left open).`,
 	};
 }
 

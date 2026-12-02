@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
 	createOmpRexExtension,
 	type OmpExtensionApi,
@@ -9,7 +12,6 @@ import { PANES_ENTRY_TYPE } from "../src/pane-registry.ts";
 import { REX_CONTEXT_MARKER } from "../src/rex-context.ts";
 import type { RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
-
 function createFakePi() {
 	const handlers = new Map<string, (event: unknown, ctx: OmpExtensionContext) => unknown>();
 	const commands = new Map<
@@ -415,5 +417,375 @@ describe("omp-rex v2 extension integration", () => {
 
 		const listAfter = await fake.tools.get("rex_pane")!.execute("l1", { action: "list" });
 		expect(listAfter.content[0].text).toContain("No tracked Rex panes.");
+	});
+
+	test("isolates PaneRegistry across multiple bindings of the same extension factory and respects options.env/homeDir for config", async () => {
+		const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-ext-home-"));
+		try {
+			const cfgDir = path.join(tmpHome, ".omp", "agent", "omp-rex");
+			fs.mkdirSync(cfgDir, { recursive: true });
+			fs.writeFileSync(
+				path.join(cfgDir, "config.json"),
+				JSON.stringify({ closeOwnedOnExit: true, defaultPlacement: "float" }),
+			);
+
+			const closedBlocks: string[] = [];
+			let spawnN = 0;
+			const proc = createMemoryRexProcessAdapter({
+				exec: (_bin, args) => {
+					if (args[0] === "block" && args[1] === "inspect") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								session_id: "session:s1",
+								block: {
+									block_id: "block:self",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+							}),
+						};
+					}
+					if (args[0] === "split") {
+						spawnN++;
+						return { ok: true, stdout: JSON.stringify({ block_ids: [`block:own${spawnN}`] }) };
+					}
+					if (args[0] === "api" && args[1] === "call") {
+						return { ok: true, stdout: JSON.stringify({ layer_id: "layer:1", revision: 1 }) };
+					}
+					if (args[0] === "block" && args[1] === "close") {
+						closedBlocks.push(...args.slice(2));
+						return { ok: true, stdout: "" };
+					}
+					return { ok: true, stdout: "{}" };
+				},
+			});
+
+			const factory = createOmpRexExtension({
+				env: { REX_BLOCK: "block:self" },
+				homeDir: tmpHome,
+				argv: ["omp", "cli.ts"],
+				rexProcess: proc,
+			});
+
+			const fake1 = createFakePi();
+			const fake2 = createFakePi();
+			factory(fake1.pi);
+			factory(fake2.pi);
+
+			// Instance 1 spawns an owned pane (using defaultPlacement="float" loaded from tmpHome)
+			const spawnRes = await fake1.tools.get("rex_pane")!.execute("s1", {
+				action: "spawn",
+				command: ["bun", "dev"],
+				label: "dev1",
+			});
+			expect(spawnRes.details?.placement).toBe("float");
+
+			// Instance 2 starts with empty persisted state and shuts down -> MUST NOT wipe or close Instance 1's pane
+			await fake2.handlers.get("session_start")?.({}, { hasUI: true, sessionManager: { getBranch: () => [] } });
+			await fake2.handlers.get("session_shutdown")?.({}, { hasUI: true });
+			expect(closedBlocks).toEqual([]);
+
+			const list1 = await fake1.tools.get("rex_pane")!.execute("l1", { action: "list" });
+			expect(list1.content[0].text).toContain("dev1");
+
+			// Instance 1 shutdown closes only its own pane within the 1500ms shutdown budget
+			await fake1.handlers.get("session_shutdown")?.({}, { hasUI: true });
+			expect(closedBlocks).toEqual(["block:own1"]);
+			const closeCall = proc.calls.find((c) => c.args[0] === "block" && c.args[1] === "close");
+			expect(closeCall?.timeoutMs).toBeLessThanOrEqual(1500);
+		} finally {
+			fs.rmSync(tmpHome, { recursive: true, force: true });
+		}
+	});
+
+	test("quiesces session state before awaits on session_switch, cancels in-flight wakes, handles branch hooks, and preserves unread events on revive/missing prompt", async () => {
+		const fake = createFakePi();
+		let resolveCapture!: (v: { ok: true; stdout: string }) => void;
+		let listFail = false;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:self",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					if (listFail) return { ok: false, error: "rex_timeout" };
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:self",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-live01",
+									label: "dev",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-br0002",
+									label: "branch-pane",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				if (args[0] === "capture") {
+					return new Promise((resolve) => {
+						resolveCapture = resolve;
+					});
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		const ext = createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		});
+		ext(fake.pi);
+
+		// Verify session_tree, session_branch, and session_clear are subscribed
+		expect(fake.handlers.has("session_tree")).toBe(true);
+		expect(fake.handlers.has("session_branch")).toBe(true);
+		expect(fake.handlers.has("session_clear")).toBe(true);
+
+		const makeEntry = (blockId: string, label: string, wakeOnFail = true) => [
+			{
+				type: "custom",
+				customType: PANES_ENTRY_TYPE,
+				data: {
+					version: 1,
+					sessionId: "session:s1",
+					panes: [
+						{
+							blockId,
+							label,
+							role: "owned",
+							writable: true,
+							wakeOnFail,
+							placement: "split-right",
+							createdAt: 1,
+						},
+					],
+				},
+			},
+		];
+
+		// Session A starts with dev pane
+		await fake.handlers.get("session_start")?.(
+			{},
+			{ hasUI: true, sessionManager: { getBranch: () => makeEntry("block:01a2-live01", "dev") } },
+		);
+
+		// Trigger child_exited wake in Session A (captureBlock stays pending)
+		proc.eventStreams[0].emitLine(
+			JSON.stringify({
+				type: "session_event",
+				payload: {
+					session_id: "session:s1",
+					event: {
+						type: "block_event",
+						payload: {
+							block_id: "block:01a2-live01",
+							creator_name: "com.superlogical.terminal",
+							name: "child_exited",
+							payload: { exit_code: 1 },
+						},
+					},
+				},
+			}),
+		);
+
+		// Missing systemPrompt and reason="revive" MUST NOT drain unread events
+		expect(fake.handlers.get("before_agent_start")?.({}, { hasUI: true })).toBeUndefined();
+		expect(
+			fake.handlers.get("before_agent_start")?.(
+				{ systemPrompt: "Revive prompt", reason: "revive" },
+				{ hasUI: true },
+			),
+		).toBeUndefined();
+
+		// Real turn with string[] prompt receives the preserved unread event!
+		const realTurn = fake.handlers.get("before_agent_start")?.(
+			{ systemPrompt: ["Base array prompt."] },
+			{ hasUI: true },
+		) as { systemPrompt?: string[] };
+		expect(Array.isArray(realTurn?.systemPrompt)).toBe(true);
+		expect(realTurn.systemPrompt?.[1]).toContain("Recent Rex pane events:");
+		expect(realTurn.systemPrompt?.[1]).toContain("exited with code 1");
+
+		// Switch to Session B while listBlocks FAILS -> Session A panes MUST still be cleared, and Session A's in-flight wake MUST NOT fire into Session B
+		listFail = true;
+		await fake.handlers.get("session_switch")?.(
+			{},
+			{ hasUI: true, sessionManager: { getBranch: () => makeEntry("block:01a2-br0002", "branch-pane") } },
+		);
+		resolveCapture({ ok: true, stdout: "Session A error output\n" });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(fake.sentMessages).toHaveLength(0);
+		const listAfterFailedSwitch = await fake.tools.get("rex_pane")!.execute("l1", { action: "list" });
+		expect(listAfterFailedSwitch.content[0].text).toContain("No tracked Rex panes.");
+
+		// Branch switch via session_tree restores branch-pane cleanly when listBlocks succeeds
+		listFail = false;
+		await fake.handlers.get("session_tree")?.(
+			{},
+			{ hasUI: true, sessionManager: { getBranch: () => makeEntry("block:01a2-br0002", "branch-pane") } },
+		);
+		const listAfterTree = await fake.tools.get("rex_pane")!.execute("l2", { action: "list" });
+		expect(listAfterTree.content[0].text).toContain("branch-pane");
+
+		// session_clear clears tracked panes
+		await fake.handlers.get("session_clear")?.({}, { hasUI: true, sessionManager: { getBranch: () => [] } });
+		const listAfterClear = await fake.tools.get("rex_pane")!.execute("l3", { action: "list" });
+		expect(listAfterClear.content[0].text).toContain("No tracked Rex panes.");
+	});
+
+	test("overlapping session_start/session_switch aborts stale listBlocks and ignores superseded reconcile", async () => {
+		const fake = createFakePi();
+		let listCount = 0;
+		let resolveFirstList!: (v: { ok: true; stdout: string }) => void;
+		let markFirstListStarted!: () => void;
+		const firstListStarted = new Promise<void>((resolve) => {
+			markFirstListStarted = resolve;
+		});
+		let firstSignalAborted = false;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args, _timeout, signal) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:self",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					listCount++;
+					if (listCount === 1) {
+						signal?.addEventListener("abort", () => {
+							firstSignalAborted = true;
+						});
+						markFirstListStarted();
+						return new Promise((resolve) => {
+							resolveFirstList = resolve;
+						});
+					}
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:01a2-sessB2",
+									label: "paneB",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		const ext = createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		});
+		ext(fake.pi);
+
+		const mkEntries = (blockId: string, label: string) => [
+			{
+				type: "custom",
+				customType: PANES_ENTRY_TYPE,
+				data: {
+					version: 1,
+					sessionId: "session:s1",
+					panes: [
+						{
+							blockId,
+							label,
+							role: "owned",
+							writable: true,
+							wakeOnFail: false,
+							placement: "split-right",
+							createdAt: 1,
+						},
+					],
+				},
+			},
+		];
+
+		const startA = fake.handlers.get("session_start")?.(
+			{},
+			{ hasUI: true, sessionManager: { getBranch: () => mkEntries("block:01a2-sessA1", "paneA") } },
+		);
+		await firstListStarted;
+		// Supersede with session_switch to Session B before Session A's listBlocks completes
+		const switchB = fake.handlers.get("session_switch")?.(
+			{},
+			{ hasUI: true, sessionManager: { getBranch: () => mkEntries("block:01a2-sessB2", "paneB") } },
+		);
+		await switchB;
+		expect(firstSignalAborted).toBe(true);
+
+		// Resolve Session A's stale listBlocks -> must not overwrite Session B's panes
+		resolveFirstList({
+			ok: true,
+			stdout: JSON.stringify({
+				blocks: [
+					{
+						block_id: "block:01a2-sessA1",
+						label: "paneA",
+						creator_name: "com.superlogical.terminal",
+						flavor: "com.superlogical.terminal.shell",
+						placement: "placed",
+					},
+				],
+			}),
+		});
+		await startA;
+
+		const listed = await fake.tools.get("rex_pane")!.execute("l1", { action: "list" });
+		expect(listed.content[0].text).toContain("paneB");
+		expect(listed.content[0].text).not.toContain("paneA");
 	});
 });

@@ -77,7 +77,9 @@ console.log("smoke: isolated registration OK");
 ' "$scratch/plugin/extensions/index.ts"
 
 echo "smoke: verifying CLI flag catalog against omp --help"
-HOME="$scratch/home" "$omp_bin" --help >"$scratch/help.txt" 2>&1
+env -u PI_CODING_AGENT_DIR -u PI_CONFIG_DIR -u PI_CONFIG_FILES -u OMP_PROFILE -u PI_PROFILE \
+	-u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u REX_BLOCK \
+	HOME="$scratch/home" "$omp_bin" --help >"$scratch/help.txt" 2>&1
 bun -e '
 import fs from "node:fs";
 import { OMP_FLAG_SPECS } from "./src/cli-flags.ts";

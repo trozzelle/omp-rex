@@ -1,5 +1,5 @@
 import { hasNoToolsFlag } from "../src/cli-flags.ts";
-import { loadConfig, type OmpRexConfig } from "../src/config.ts";
+import { loadConfig, resolveConfigPath, type OmpRexConfig } from "../src/config.ts";
 import {
 	PANES_ENTRY_TYPE,
 	createPaneRegistry,
@@ -16,18 +16,12 @@ export interface OmpExtensionContext {
 	hasUI?: boolean;
 	cwd?: string;
 	sessionManager?: {
-		getSessionId?: () => string | undefined;
-		getSessionFile?: () => string | undefined;
 		getBranch?: () => readonly unknown[];
 		getEntries?: () => readonly unknown[];
 	};
 	ui?: {
 		notify?: (message: string, level: "info" | "warning" | "error") => void;
 	};
-}
-
-export interface OmpBeforeAgentStartEvent {
-	systemPrompt?: string | string[];
 }
 
 export interface OmpCustomMessage {
@@ -43,10 +37,7 @@ export interface OmpSendMessageOptions {
 }
 
 export interface OmpExtensionApi {
-	on: (
-		event: string,
-		handler: (event: OmpBeforeAgentStartEvent | unknown, ctx: OmpExtensionContext) => unknown,
-	) => void;
+	on: (event: string, handler: (event: unknown, ctx: OmpExtensionContext) => unknown) => void;
 	registerCommand: (
 		name: string,
 		definition: {
@@ -72,11 +63,20 @@ export interface ExtensionOptions {
 	readonly nowMs?: () => number;
 }
 
+const SHUTDOWN_CLOSE_TIMEOUT_MS = 1500;
+const RECONCILE_EVENTS = [
+	"session_start",
+	"session_switch",
+	"session_tree",
+	"session_branch",
+	"session_clear",
+] as const;
+
 export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpExtensionApi) => void {
 	const env = options.env ?? process.env;
 	const loaded = options.config
 		? { config: options.config, warning: options.configWarning }
-		: loadConfig();
+		: loadConfig(resolveConfigPath(env, options.homeDir));
 	const rexBlock = isValidRexBlock(env.REX_BLOCK) ? env.REX_BLOCK : null;
 	const noTools = hasNoToolsFlag(options.argv ?? process.argv);
 	const ownerPid = options.pid ?? process.pid;
@@ -87,12 +87,13 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		homeDir: options.homeDir,
 		execPath: options.execPath,
 	});
-	const registry = createPaneRegistry(rexBlock ?? undefined);
 
 	return function extension(pi: OmpExtensionApi): void {
+		const registry = createPaneRegistry(rexBlock ?? undefined);
 		let cachedSessionId: string | null = null;
 		let resolvingSession: Promise<string | null> | null = null;
 		let reconcileGeneration = 0;
+		let reconcileAbort: AbortController | null = null;
 		let latestNotify: ((message: string, level: "info" | "warning" | "error") => void) | null =
 			null;
 
@@ -165,8 +166,14 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 
 		async function reconcileSession(ctx: OmpExtensionContext): Promise<void> {
 			const generation = ++reconcileGeneration;
+			reconcileAbort?.abort();
+			const abortController = new AbortController();
+			reconcileAbort = abortController;
 			rememberUi(ctx);
+			watcher.resetSession();
+			registry.clear();
 			if (!rexBlock) return;
+
 			const sessionId = await resolveSessionId();
 			if (generation !== reconcileGeneration || !sessionId) return;
 
@@ -174,20 +181,19 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 				ctx?.sessionManager?.getBranch?.() ?? ctx?.sessionManager?.getEntries?.() ?? [];
 			const persisted = extractLatestPersistedPanes(entries, sessionId);
 			if (!persisted) {
-				registry.clear();
-				watcher.clearCooldowns();
 				watcher.sync();
 				return;
 			}
 
-			const listed = await rex.listBlocks(sessionId);
+			const listed = await rex.listBlocks(sessionId, abortController.signal);
 			if (generation !== reconcileGeneration || !listed.ok) return;
 
-			const result = registry.reconcileFromPersisted(persisted, listed.blocks);
-			watcher.clearCooldowns();
+			const result = registry.reconcileFromPersisted(persisted, listed.blocks, {
+				preserveExisting: true,
+			});
 			await Promise.all(
 				result.restored.map((blockId) =>
-					refreshPaneMetadata(rex, registry, blockId, nowMs()),
+					refreshPaneMetadata(rex, registry, blockId, nowMs(), abortController.signal),
 				),
 			);
 			if (generation !== reconcileGeneration) return;
@@ -198,13 +204,11 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			watcher.sync();
 		}
 
-		pi.on("session_start", async (_event, ctx) => {
-			await reconcileSession(ctx);
-		});
-
-		pi.on("session_switch", async (_event, ctx) => {
-			await reconcileSession(ctx);
-		});
+		for (const eventName of RECONCILE_EVENTS) {
+			pi.on(eventName, async (_event, ctx) => {
+				await reconcileSession(ctx);
+			});
+		}
 
 		pi.on("before_agent_start", (event, ctx) => {
 			rememberUi(ctx);
@@ -212,12 +216,18 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 				return;
 			}
 			const eventRec = asRecord(event);
+			if (eventRec?.reason === "revive") {
+				return;
+			}
 			const rawPrompt = eventRec?.systemPrompt;
 			const currentPrompt =
 				typeof rawPrompt === "string" ||
 				(Array.isArray(rawPrompt) && rawPrompt.every((s): s is string => typeof s === "string"))
 					? rawPrompt
 					: undefined;
+			if (currentPrompt === undefined) {
+				return;
+			}
 			const recentEvents = registry.drainUnreadEvents();
 			const next = appendRexContext(currentPrompt, {
 				rexBlock,
@@ -232,6 +242,8 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 
 		pi.on("session_shutdown", async (_event, ctx) => {
 			reconcileGeneration++;
+			reconcileAbort?.abort();
+			reconcileAbort = null;
 			rememberUi(ctx);
 			watcher.stop();
 			if (loaded.config.closeOwnedOnExit) {
@@ -240,9 +252,11 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					.filter((e) => e.role === "owned")
 					.map((e) => e.blockId);
 				if (ownedIds.length > 0) {
-					const closed = await rex.closeBlocks(ownedIds);
+					const closed = await rex.closeBlocks(ownedIds, undefined, SHUTDOWN_CLOSE_TIMEOUT_MS);
 					if (closed.ok) {
-						registry.clearOwned();
+						for (const id of ownedIds) {
+							registry.remove(id);
+						}
 					}
 				}
 			}

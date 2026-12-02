@@ -18,10 +18,13 @@ afterEach(() => {
 });
 
 describe("config v2", () => {
-	test("resolves default and PI_CODING_AGENT_DIR paths", () => {
+	test("resolves default and trimmed PI_CODING_AGENT_DIR paths", () => {
 		expect(resolveConfigPath({}, "/home/u")).toBe("/home/u/.omp/agent/omp-rex/config.json");
-		expect(resolveConfigPath({ PI_CODING_AGENT_DIR: "/custom/agent" }, "/home/u")).toBe(
+		expect(resolveConfigPath({ PI_CODING_AGENT_DIR: "  /custom/agent  " }, "/home/u")).toBe(
 			"/custom/agent/omp-rex/config.json",
+		);
+		expect(resolveConfigPath({ PI_CODING_AGENT_DIR: "   " }, "/home/u")).toBe(
+			"/home/u/.omp/agent/omp-rex/config.json",
 		);
 	});
 
@@ -84,5 +87,19 @@ describe("config v2", () => {
 		expect(res.warning).toContain("captureMaxLines");
 		expect(res.warning).toContain("closeOwnedOnExit");
 		expect(res.warning).toContain("wakeCooldownMs");
+	});
+
+	test("warns and falls back to defaults on malformed JSON or non-object config", () => {
+		const badJson = path.join(mkTmpDir(), "bad.json");
+		fs.writeFileSync(badJson, "{not valid json");
+		const res1 = loadConfig(badJson);
+		expect(res1.config).toEqual(DEFAULT_CONFIG);
+		expect(res1.warning).toContain("Invalid JSON");
+
+		const arrayJson = path.join(mkTmpDir(), "arr.json");
+		fs.writeFileSync(arrayJson, "[]");
+		const res2 = loadConfig(arrayJson);
+		expect(res2.config).toEqual(DEFAULT_CONFIG);
+		expect(res2.warning).toContain("JSON object");
 	});
 });

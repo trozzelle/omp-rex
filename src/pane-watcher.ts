@@ -1,13 +1,15 @@
-import { shortBlockId, type PaneRegistry, type PaneRole } from "./pane-registry.ts";
 import {
-	REX_TERMINAL_CREATOR,
-	asRecord,
-	parseForegroundProcess,
-	parseListeningPorts,
-	parseProgramStatus,
+	formatPaneRef,
+	shortBlockId,
+	type PaneRegistry,
+	type PaneRole,
+} from "./pane-registry.ts";
+import {
+	parseSessionEventLine,
 	type RexClient,
 	type RexEventStreamHandle,
 } from "./rex.ts";
+import { safeMarkdownFence, sanitizeSingleLine, tailBoundedOutput } from "./text.ts";
 
 export type WatcherStatus = "idle" | "running" | "reconnecting";
 export type WatcherNotifyLevel = "info" | "warning" | "error";
@@ -36,59 +38,20 @@ export interface PaneWatcher {
 	stop(): void;
 	status(): WatcherStatus;
 	setSessionId(sessionId: string | null): void;
-	clearCooldowns(): void;
+	resetSession(): void;
 }
 
 const INITIAL_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 10_000;
 const WAKE_TAIL_LINES = 40;
 const MAX_WAKE_TAIL_CHARS = 8192;
+const MAX_LABEL_DISPLAY_CHARS = 80;
+const MAX_DETAIL_DISPLAY_CHARS = 160;
 
-export function tailBoundedOutput(
-	text: string,
-	maxLines: number,
-	maxChars: number,
-): {
-	readonly text: string;
-	readonly totalLines: number;
-	readonly shownLines: number;
-	readonly truncated: boolean;
-	readonly charTruncated: boolean;
-} {
-	const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n$/, "");
-	if (normalized.length === 0) {
-		return { text: "", totalLines: 0, shownLines: 0, truncated: false, charTruncated: false };
-	}
-	const allLines = normalized.split("\n");
-	let sliced = allLines.length <= maxLines ? allLines : allLines.slice(-maxLines);
-	let truncated = allLines.length > maxLines;
-	let charTruncated = false;
-	let joined = sliced.join("\n");
-	if (joined.length > maxChars) {
-		joined = joined.slice(joined.length - maxChars);
-		sliced = joined.split("\n");
-		truncated = true;
-		charTruncated = true;
-	}
-	return {
-		text: joined,
-		totalLines: allLines.length,
-		shownLines: sliced.length,
-		truncated,
-		charTruncated,
-	};
+function safeDisplayLabel(label: string, blockId: string): string {
+	return sanitizeSingleLine(label, MAX_LABEL_DISPLAY_CHARS) || shortBlockId(blockId);
 }
 
-function safeMarkdownFence(content: string): string {
-	let maxRun = 2;
-	const matches = content.match(/`+/g);
-	if (matches) {
-		for (const run of matches) {
-			if (run.length > maxRun) maxRun = run.length;
-		}
-	}
-	return "`".repeat(maxRun + 1);
-}
 export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	const nowMs = deps.nowMs ?? Date.now;
 	const setTimer =
@@ -102,6 +65,8 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		deps.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
 
 	let sessionId: string | null = null;
+	let sessionGeneration = 0;
+	let sessionAbort = new AbortController();
 	let stream: RexEventStreamHandle | null = null;
 	let currentStatus: WatcherStatus = "idle";
 	let stopped = false;
@@ -129,6 +94,12 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		}
 	}
 
+	function bumpGeneration(): void {
+		sessionGeneration++;
+		sessionAbort.abort();
+		sessionAbort = new AbortController();
+	}
+
 	async function triggerWake(
 		blockId: string,
 		label: string,
@@ -136,7 +107,9 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		reason: string,
 		requireStillTracked: boolean,
 	): Promise<void> {
+		const expectedGen = sessionGeneration;
 		const expectedSessionId = sessionId;
+		const signal = sessionAbort.signal;
 		const now = nowMs();
 		const prev = lastWakeAt.get(blockId);
 		if (prev !== undefined && now - prev < deps.wakeCooldownMs) {
@@ -146,7 +119,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 
 		let tail = "";
 		try {
-			const captured = await deps.rex.captureBlock(blockId);
+			const captured = await deps.rex.captureBlock(blockId, signal);
 			if (captured.ok) {
 				tail = tailBoundedOutput(captured.text, WAKE_TAIL_LINES, MAX_WAKE_TAIL_CHARS).text;
 			}
@@ -154,119 +127,118 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			// Still wake with the event reason even if capture fails.
 		}
 
-		if (stopped || sessionId !== expectedSessionId) return;
-		if (requireStillTracked && !deps.registry.has(blockId)) return;
+		if (stopped || sessionGeneration !== expectedGen || sessionId !== expectedSessionId) return;
+		const current = deps.registry.get(blockId);
+		if (requireStillTracked && !current) return;
+		if (current && !current.wakeOnFail) return;
 
+		const safeLabel = safeDisplayLabel(label, blockId);
+		const safeReason = sanitizeSingleLine(reason, MAX_DETAIL_DISPLAY_CHARS);
 		const kindLabel = role === "owned" ? "Rex companion pane" : "Rex watched pane";
-		const header = `${kindLabel} "${label}" [${shortBlockId(blockId)}] ${reason}.`;
+		const header = `${kindLabel} ${formatPaneRef(safeLabel, blockId)} ${safeReason}.`;
 		let content = header;
 		if (tail.length > 0) {
 			const fence = safeMarkdownFence(tail);
 			content = `${header}\n\nRecent output (last ${WAKE_TAIL_LINES} lines):\n${fence}\n${tail}\n${fence}`;
 		}
-		deps.wake({ blockId, label, reason, content });
+		deps.wake({ blockId, label: safeLabel, reason: safeReason, content });
 	}
 
 	function handleLine(line: string): void {
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(line);
-		} catch {
-			return;
-		}
-		const outer = asRecord(parsed);
-		if (!outer || outer.type !== "session_event") return;
-		const sessionPayload = asRecord(outer.payload);
-		const innerRec = asRecord(sessionPayload?.event);
-		if (!innerRec) return;
+		const parsed = parseSessionEventLine(line);
+		if (!parsed) return;
 
 		// Receiving a valid session event indicates healthy stream; reset backoff.
 		backoffMs = INITIAL_BACKOFF_MS;
 
-		if (innerRec.type === "block_closed") {
-			const payload = asRecord(innerRec.payload);
-			const blockId = typeof payload?.block_id === "string" ? payload.block_id : null;
-			if (!blockId) return;
-			const removed = deps.registry.recordClosed(blockId, nowMs());
-			lastWakeAt.delete(blockId);
+		if (parsed.kind === "other") return;
+
+		if (parsed.kind === "block_closed") {
+			const removed = deps.registry.recordClosed(parsed.blockId, nowMs());
+			lastWakeAt.delete(parsed.blockId);
 			if (removed) {
 				deps.persist();
-				deps.notify(`Rex pane "${removed.label}" [${shortBlockId(blockId)}] closed.`, "info");
+				const safeLabel = safeDisplayLabel(removed.label, parsed.blockId);
+				deps.notify(`Rex pane ${formatPaneRef(safeLabel, parsed.blockId)} closed.`, "info");
 				sync();
 			}
 			return;
 		}
 
-		if (innerRec.type !== "block_event") return;
-		const ev = asRecord(innerRec.payload);
-		if (!ev || ev.creator_name !== REX_TERMINAL_CREATOR) return;
-		const blockId = typeof ev.block_id === "string" ? ev.block_id : null;
-		const name = typeof ev.name === "string" ? ev.name : null;
-		if (!blockId || !name) return;
-
-		const entry = deps.registry.get(blockId);
+		const entry = deps.registry.get(parsed.blockId);
 		if (!entry) return;
+		const safeLabel = safeDisplayLabel(entry.label, parsed.blockId);
 
-		const payload = asRecord(ev.payload) ?? {};
-
-		switch (name) {
+		switch (parsed.kind) {
 			case "child_exited": {
-				const exitCode = typeof payload.exit_code === "number" ? payload.exit_code : -1;
-				const error = typeof payload.error === "string" ? payload.error : undefined;
-				deps.registry.recordExit(blockId, { exitCode, error, at: nowMs() });
-				const detail = error ? ` (${error})` : "";
+				deps.registry.recordExit(parsed.blockId, {
+					exitCode: parsed.exitCode,
+					...(parsed.error !== undefined ? { error: parsed.error } : {}),
+					at: nowMs(),
+				});
+				const safeErr = parsed.error ? sanitizeSingleLine(parsed.error, MAX_DETAIL_DISPLAY_CHARS) : "";
+				const detail = safeErr ? ` (${safeErr})` : "";
 				deps.notify(
-					`Rex pane "${entry.label}" [${shortBlockId(blockId)}] exited with code ${exitCode}${detail}.`,
-					exitCode === 0 ? "info" : "warning",
+					`Rex pane ${formatPaneRef(safeLabel, parsed.blockId)} exited with code ${parsed.exitCode}${detail}.`,
+					parsed.exitCode === 0 ? "info" : "warning",
 				);
-				if (exitCode !== 0 && entry.wakeOnFail) {
-					void triggerWake(blockId, entry.label, entry.role, `exited with code ${exitCode}${detail}`, false);
+				if (parsed.exitCode !== 0 && entry.wakeOnFail) {
+					void triggerWake(
+						parsed.blockId,
+						entry.label,
+						entry.role,
+						`exited with code ${parsed.exitCode}${detail}`,
+						false,
+					);
 				}
 				break;
 			}
 			case "process_changed": {
-				const foreground = parseForegroundProcess(payload.foreground);
-				deps.registry.recordForeground(blockId, foreground, nowMs());
+				deps.registry.recordForeground(parsed.blockId, parsed.foreground, nowMs());
 				break;
 			}
 			case "program_status_changed": {
-				const status = parseProgramStatus(payload.record);
-				const event = deps.registry.recordProgramStatus(blockId, status, nowMs());
+				const status = parsed.status;
+				const event = deps.registry.recordProgramStatus(parsed.blockId, status, nowMs());
 				if (event && status) {
+					const safeState = sanitizeSingleLine(status.state, 40);
+					const safeMsg = status.message
+						? sanitizeSingleLine(status.message, MAX_DETAIL_DISPLAY_CHARS)
+						: "";
 					deps.notify(
-						`Rex pane "${entry.label}" [${shortBlockId(blockId)}] status: ${status.state}${status.message ? ` (${status.message})` : ""}.`,
+						`Rex pane ${formatPaneRef(safeLabel, parsed.blockId)} status: ${safeState}${safeMsg ? ` (${safeMsg})` : ""}.`,
 						"warning",
 					);
 					if (status.state === "error" && entry.wakeOnFail) {
-						const reason = status.message
-							? `reported error status (${status.message})`
-							: "reported error status";
-						void triggerWake(blockId, entry.label, entry.role, reason, true);
+						const reason = safeMsg ? `reported error status (${safeMsg})` : "reported error status";
+						void triggerWake(parsed.blockId, entry.label, entry.role, reason, true);
 					}
 				}
 				break;
 			}
 			case "program_status_removed": {
-				deps.registry.recordProgramStatus(blockId, null, nowMs());
+				deps.registry.recordProgramStatus(parsed.blockId, null, nowMs());
 				break;
 			}
 			case "ports_changed": {
-				deps.registry.recordPorts(blockId, parseListeningPorts(payload.ports));
+				deps.registry.recordPorts(parsed.blockId, parsed.ports);
 				break;
 			}
-			default:
-				break;
 		}
 	}
 
 	async function reconcileAfterReconnect(): Promise<void> {
+		const expectedGen = sessionGeneration;
 		const expectedSessionId = sessionId;
+		const signal = sessionAbort.signal;
 		if (!expectedSessionId || stopped) return;
 		const candidateIds = new Set(deps.registry.list().map((e) => e.blockId));
 		if (candidateIds.size === 0) return;
 		try {
-			const listed = await deps.rex.listBlocks(expectedSessionId);
-			if (!listed.ok || stopped || sessionId !== expectedSessionId) return;
+			const listed = await deps.rex.listBlocks(expectedSessionId, signal);
+			if (!listed.ok || stopped || sessionGeneration !== expectedGen || sessionId !== expectedSessionId) {
+				return;
+			}
 			const liveIds = new Set(listed.blocks.map((b) => b.blockId));
 			let changed = false;
 			for (const blockId of candidateIds) {
@@ -337,14 +309,19 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		}
 	}
 
+	function resetSession(): void {
+		bumpGeneration();
+		closeStreamOnly();
+		lastWakeAt.clear();
+		backoffMs = INITIAL_BACKOFF_MS;
+		currentStatus = "idle";
+	}
+
 	return {
 		sync,
 		stop() {
 			stopped = true;
-			closeStreamOnly();
-			lastWakeAt.clear();
-			backoffMs = INITIAL_BACKOFF_MS;
-			currentStatus = "idle";
+			resetSession();
 		},
 		status() {
 			return currentStatus;
@@ -352,16 +329,9 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		setSessionId(nextSessionId: string | null) {
 			if (nextSessionId === sessionId) return;
 			sessionId = nextSessionId;
-			lastWakeAt.clear();
-			backoffMs = INITIAL_BACKOFF_MS;
-			if (stream !== null || reconnectTimer !== null) {
-				closeStreamOnly();
-				currentStatus = "idle";
-				if (!stopped) sync();
-			}
+			resetSession();
+			if (!stopped) sync();
 		},
-		clearCooldowns() {
-			lastWakeAt.clear();
-		},
+		resetSession,
 	};
 }

@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 // @ts-expect-error -- untyped ESM release helper script
 import { MARKETPLACE_NAME, PLUGIN_NAME, REPO, buildCatalog } from "../scripts/omp/marketplace-catalog.mjs";
@@ -49,5 +51,29 @@ describe("marketplace-catalog", () => {
 			{ encoding: "utf8" },
 		);
 		expect(res.status).toBe(0);
+	});
+
+	test("CLI entrypoint writes validated marketplace.json and exits 2 on missing arguments", () => {
+		const scriptPath = path.resolve(import.meta.dir, "../scripts/omp/marketplace-catalog.mjs");
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-cat-"));
+		const outFile = path.join(tmpDir, "marketplace.json");
+		try {
+			const ok = spawnSync(
+				process.execPath,
+				[scriptPath, "--version", "v0.2.0", "--ref", "v0.2.0", "--sha", VALID_SHA, "--out", outFile],
+				{ encoding: "utf8" },
+			);
+			expect(ok.status).toBe(0);
+			const parsed = JSON.parse(fs.readFileSync(outFile, "utf8"));
+			expect(parsed.plugins[0].version).toBe("0.2.0");
+			expect(parsed.plugins[0].source.sha).toBe(VALID_SHA);
+
+			const bad = spawnSync(process.execPath, [scriptPath, "--version", "v0.2.0"], {
+				encoding: "utf8",
+			});
+			expect(bad.status).toBe(2);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });

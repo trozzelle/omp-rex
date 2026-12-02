@@ -13,6 +13,7 @@ export const REX_TERMINAL_CREATOR = "com.superlogical.terminal";
 const REX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SAFE_PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_EVENT_LINE_BYTES = 1024 * 1024;
+const CAPTURE_TAIL_BYTES = 2 * 1024 * 1024;
 const KILL_ESCALATION_MS = 1500;
 export type RuleVariant = "full" | "minimal";
 export type RexFlagValuesArity = FlagValuesArity | "many";
@@ -100,7 +101,7 @@ export type RexSpawnResult =
 	| { readonly ok: false; readonly error: string };
 
 export type RexCaptureResult =
-	| { readonly ok: true; readonly text: string }
+	| { readonly ok: true; readonly text: string; readonly truncated?: boolean }
 	| { readonly ok: false; readonly error: string };
 
 export type RexSimpleResult = { readonly ok: true } | { readonly ok: false; readonly error: string };
@@ -111,8 +112,17 @@ export interface RexForegroundProcess {
 	readonly cwd?: string;
 }
 
+export interface RexLastExit {
+	readonly exitCode: number;
+	readonly error?: string;
+}
+
 export type RexBlockProcessResult =
-	| { readonly ok: true; readonly foreground: RexForegroundProcess | null }
+	| {
+			readonly ok: true;
+			readonly foreground: RexForegroundProcess | null;
+			readonly lastExit: RexLastExit | null;
+	  }
 	| { readonly ok: false; readonly error: string };
 
 export interface RexListeningPort {
@@ -132,9 +142,31 @@ export interface RexProgramStatus {
 	readonly message?: string;
 }
 
-export type RexBlockProgramStatusResult =
-	| { readonly ok: true; readonly status: RexProgramStatus | null }
-	| { readonly ok: false; readonly error: string };
+export type RexSessionEvent =
+	| { readonly kind: "block_closed"; readonly blockId: string }
+	| {
+			readonly kind: "child_exited";
+			readonly blockId: string;
+			readonly exitCode: number;
+			readonly error?: string;
+	  }
+	| {
+			readonly kind: "process_changed";
+			readonly blockId: string;
+			readonly foreground: RexForegroundProcess | null;
+	  }
+	| {
+			readonly kind: "program_status_changed";
+			readonly blockId: string;
+			readonly status: RexProgramStatus | null;
+	  }
+	| { readonly kind: "program_status_removed"; readonly blockId: string }
+	| {
+			readonly kind: "ports_changed";
+			readonly blockId: string;
+			readonly ports: readonly RexListeningPort[];
+	  }
+	| { readonly kind: "other" };
 
 export interface RexEventStreamHandle {
 	onLine(cb: (line: string) => void): void;
@@ -142,8 +174,12 @@ export interface RexEventStreamHandle {
 	kill(): void;
 }
 
+export interface ProcessExecOptions {
+	readonly maxTailBytes?: number;
+}
+
 export type ProcessExecResult =
-	| { readonly ok: true; readonly stdout: string }
+	| { readonly ok: true; readonly stdout: string; readonly truncated?: boolean }
 	| { readonly ok: false; readonly error: string; readonly enoent?: boolean };
 
 export interface RexProcessPort {
@@ -153,11 +189,11 @@ export interface RexProcessPort {
 		args: readonly string[],
 		timeoutMs: number,
 		signal?: AbortSignal,
+		options?: ProcessExecOptions,
 	): Promise<ProcessExecResult>;
 	spawnEvents(bin: string, args: readonly string[]): RexEventStreamHandle;
 	hasBinary(binPath: string): boolean;
 }
-
 function createFailedEventStream(error: string): RexEventStreamHandle {
 	return {
 		onLine() {},
@@ -168,9 +204,206 @@ function createFailedEventStream(error: string): RexEventStreamHandle {
 	};
 }
 
+function isEnoentError(err: unknown): boolean {
+	return (
+		typeof err === "object" &&
+		err !== null &&
+		"code" in err &&
+		(err as { code?: unknown }).code === "ENOENT"
+	);
+}
+
+function formatSpawnError(err: unknown): string {
+	const msg = err instanceof Error ? err.message : String(err);
+	return isEnoentError(err) && !msg.includes("ENOENT") ? `ENOENT: ${msg}` : msg;
+}
+
+function createChildTerminator(child: ReturnType<typeof spawn>): {
+	terminate: () => void;
+	clearKillTimer: () => void;
+} {
+	let killTimer: ReturnType<typeof setTimeout> | null = null;
+	let terminating = false;
+
+	const clearKillTimer = () => {
+		if (killTimer !== null) {
+			clearTimeout(killTimer);
+			killTimer = null;
+		}
+	};
+
+	const terminate = () => {
+		if (terminating) return;
+		terminating = true;
+		try {
+			child.stdout?.destroy();
+			child.stderr?.destroy();
+			child.kill("SIGTERM");
+		} catch {
+			// Process already exited.
+		}
+		if (child.exitCode === null && child.signalCode === null && killTimer === null) {
+			killTimer = setTimeout(() => {
+				killTimer = null;
+				try {
+					child.kill("SIGKILL");
+				} catch {
+					// Already gone.
+				}
+			}, KILL_ESCALATION_MS);
+			killTimer.unref?.();
+		}
+	};
+
+	return { terminate, clearKillTimer };
+}
+
+function execStreamingTail(
+	bin: string,
+	args: readonly string[],
+	timeoutMs: number,
+	maxTailBytes: number,
+	signal?: AbortSignal,
+): Promise<ProcessExecResult> {
+	return new Promise((resolve) => {
+		if (signal?.aborted) {
+			resolve({ ok: false, error: "aborted" });
+			return;
+		}
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn(bin, [...args], { stdio: ["ignore", "pipe", "pipe"] });
+		} catch (err) {
+			if (isEnoentError(err)) {
+				resolve({ ok: false, error: "rex_not_found", enoent: true });
+				return;
+			}
+			resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
+			return;
+		}
+
+		const { terminate, clearKillTimer } = createChildTerminator(child);
+		const chunks: Buffer[] = [];
+		let totalBytes = 0;
+		let truncated = false;
+		let stderrBuf = "";
+		let settled = false;
+		let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+
+		const onAbort = () => {
+			terminate();
+			finish({ ok: false, error: "aborted" });
+		};
+
+		const cleanupTimers = () => {
+			if (timeoutHandle !== null) {
+				clearTimeout(timeoutHandle);
+				timeoutHandle = null;
+			}
+			if (signal) {
+				signal.removeEventListener("abort", onAbort);
+			}
+		};
+
+		const finish = (result: ProcessExecResult) => {
+			if (settled) return;
+			settled = true;
+			cleanupTimers();
+			resolve(result);
+		};
+
+		if (signal) {
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
+
+		if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+			timeoutHandle = setTimeout(() => {
+				timeoutHandle = null;
+				terminate();
+				finish({ ok: false, error: "rex_timeout" });
+			}, timeoutMs);
+			timeoutHandle.unref?.();
+		}
+
+		child.stdout?.on("error", () => {});
+		child.stdout?.on("data", (rawChunk: Buffer | string) => {
+			if (settled) return;
+			const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+			if (chunk.length === 0) return;
+			if (chunk.length >= maxTailBytes) {
+				chunks.length = 0;
+				chunks.push(chunk.subarray(chunk.length - maxTailBytes));
+				totalBytes = maxTailBytes;
+				truncated = true;
+				return;
+			}
+			chunks.push(chunk);
+			totalBytes += chunk.length;
+			while (totalBytes > maxTailBytes && chunks.length > 0) {
+				const excess = totalBytes - maxTailBytes;
+				const head = chunks[0];
+				if (head.length <= excess) {
+					chunks.shift();
+					totalBytes -= head.length;
+				} else {
+					chunks[0] = head.subarray(excess);
+					totalBytes -= excess;
+				}
+				truncated = true;
+			}
+		});
+
+		child.stderr?.setEncoding("utf8");
+		child.stderr?.on("error", () => {});
+		child.stderr?.on("data", (chunk: string) => {
+			if (stderrBuf.length < 4096) {
+				stderrBuf = (stderrBuf + chunk).slice(0, 4096);
+			}
+		});
+
+		child.on("error", (err: Error) => {
+			clearKillTimer();
+			if (isEnoentError(err)) {
+				finish({ ok: false, error: "rex_not_found", enoent: true });
+				return;
+			}
+			finish({ ok: false, error: err.message });
+		});
+
+		child.on("close", (code: number | null, sig: NodeJS.Signals | null) => {
+			clearKillTimer();
+			if (settled) return;
+			if (code === 0) {
+				let combined = Buffer.concat(chunks, totalBytes);
+				if (truncated) {
+					let start = 0;
+					while (start < combined.length && (combined[start] & 0xc0) === 0x80) {
+						start++;
+					}
+					if (start > 0) combined = combined.subarray(start);
+				}
+				const stdout = combined.toString("utf8");
+				finish(truncated ? { ok: true, stdout, truncated: true } : { ok: true, stdout });
+				return;
+			}
+			const trimmedErr = stderrBuf.trim();
+			finish({
+				ok: false,
+				error:
+					trimmedErr.length > 0
+						? trimmedErr
+						: `rex exited with ${code !== null ? `code ${code}` : `signal ${sig ?? "unknown"}`}`,
+			});
+		});
+	});
+}
+
 export const nodeRexProcessAdapter: RexProcessPort = {
 	platform: process.platform,
-	exec(bin, args, timeoutMs, signal) {
+	exec(bin, args, timeoutMs, signal, options) {
+		if (options?.maxTailBytes && options.maxTailBytes > 0) {
+			return execStreamingTail(bin, args, timeoutMs, options.maxTailBytes, signal);
+		}
 		return new Promise((resolve) => {
 			if (signal?.aborted) {
 				resolve({ ok: false, error: "aborted" });
@@ -208,6 +441,10 @@ export const nodeRexProcessAdapter: RexProcessPort = {
 					},
 				);
 			} catch (err) {
+				if (isEnoentError(err)) {
+					resolve({ ok: false, error: "rex_not_found", enoent: true });
+					return;
+				}
 				resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
 			}
 		});
@@ -217,24 +454,16 @@ export const nodeRexProcessAdapter: RexProcessPort = {
 		try {
 			child = spawn(bin, [...args], { stdio: ["ignore", "pipe", "pipe"] });
 		} catch (err) {
-			return createFailedEventStream(err instanceof Error ? err.message : String(err));
+			return createFailedEventStream(formatSpawnError(err));
 		}
+		const { terminate, clearKillTimer } = createChildTerminator(child);
 		const lineListeners: Array<(line: string) => void> = [];
 		const closeListeners: Array<(code: number | null, error?: string) => void> = [];
 		let buffer = "";
 		let closed = false;
 		let stderrBuf = "";
-		let killTimer: ReturnType<typeof setTimeout> | null = null;
-
-		const clearKillTimer = () => {
-			if (killTimer !== null) {
-				clearTimeout(killTimer);
-				killTimer = null;
-			}
-		};
 
 		const emitClose = (code: number | null, error?: string) => {
-			clearKillTimer();
 			if (closed) return;
 			closed = true;
 			if (buffer.length > 0) {
@@ -254,11 +483,7 @@ export const nodeRexProcessAdapter: RexProcessPort = {
 			buffer += chunk;
 			if (buffer.length > MAX_EVENT_LINE_BYTES) {
 				buffer = "";
-				try {
-					child.kill("SIGTERM");
-				} catch {
-					// Best-effort termination.
-				}
+				terminate();
 				emitClose(null, "event_line_too_large");
 				return;
 			}
@@ -280,7 +505,8 @@ export const nodeRexProcessAdapter: RexProcessPort = {
 		});
 
 		child.on("error", (err: Error) => {
-			emitClose(null, err.message);
+			clearKillTimer();
+			emitClose(null, formatSpawnError(err));
 		});
 
 		child.on("close", (code: number | null) => {
@@ -302,24 +528,7 @@ export const nodeRexProcessAdapter: RexProcessPort = {
 				buffer = "";
 				lineListeners.length = 0;
 				closeListeners.length = 0;
-				try {
-					child.stdout?.destroy();
-					child.stderr?.destroy();
-					child.kill("SIGTERM");
-				} catch {
-					// Process already exited.
-				}
-				if (child.exitCode === null && child.signalCode === null) {
-					killTimer = setTimeout(() => {
-						killTimer = null;
-						try {
-							child.kill("SIGKILL");
-						} catch {
-							// Already gone.
-						}
-					}, KILL_ESCALATION_MS);
-					killTimer.unref?.();
-				}
+				terminate();
 			},
 		};
 	},
@@ -345,7 +554,7 @@ export function resolveOmpSessionsDir(env: Readonly<NodeJS.ProcessEnv> = process
 		return path.join(agentDir, "sessions");
 	}
 	const profile = (env.OMP_PROFILE || env.PI_PROFILE || "").trim();
-	if (profile.length > 0 && SAFE_PROFILE_RE.test(profile) && profile !== "." && profile !== "..") {
+	if (profile.length > 0 && SAFE_PROFILE_RE.test(profile)) {
 		return `~/.omp/profiles/${profile}/agent/sessions`;
 	}
 	return "~/.omp/agent/sessions";
@@ -430,15 +639,15 @@ function parseFlagRuleEntry(raw: unknown, isBareOverride = false): RexTrustFlagR
 		}
 		return { action: scalarAction, values: 0 };
 	}
-	if (raw && typeof raw === "object") {
-		if (Array.isArray(raw)) {
-			const action = normalizeAction(raw[0]);
-			if (action !== null) {
-				return { action, values: 0 };
-			}
-			return null;
+	if (Array.isArray(raw)) {
+		const action = normalizeAction(raw[0]);
+		if (action !== null) {
+			return { action, values: 0 };
 		}
-		const obj = raw as Record<string, unknown>;
+		return null;
+	}
+	const obj = asRecord(raw);
+	if (obj) {
 		const action = normalizeAction(obj["1"] ?? obj.action ?? obj.mode);
 		const values = normalizeArity(obj.values);
 		if (action !== null && values !== null) {
@@ -454,9 +663,8 @@ function extractOverriddenFlags(rawChanges: unknown): ReadonlySet<string> {
 	const overridden = new Set<string>();
 	if (!Array.isArray(rawChanges)) return overridden;
 	for (const entry of rawChanges) {
-		if (!entry || typeof entry !== "object") continue;
-		const rec = entry as Record<string, unknown>;
-		if (rec.removed === true || typeof rec.key !== "string") continue;
+		const rec = asRecord(entry);
+		if (!rec || rec.removed === true || typeof rec.key !== "string") continue;
 		if (rec.key.startsWith(OMP_FLAG_CHANGE_PREFIX)) {
 			const flagName = rec.key.slice(OMP_FLAG_CHANGE_PREFIX.length);
 			if (flagName.length > 0) overridden.add(flagName);
@@ -490,9 +698,8 @@ function parseAllowedVerbs(rawCommand: unknown): Array<"--resume" | "--restore">
 
 function parseSessionMatcher(rawCommand: unknown): RexSessionMatcher | undefined {
 	if (!Array.isArray(rawCommand) || rawCommand.length < 3) return undefined;
-	const slot = rawCommand[2];
-	if (!slot || typeof slot !== "object" || Array.isArray(slot)) return undefined;
-	const rec = slot as Record<string, unknown>;
+	const rec = asRecord(rawCommand[2]);
+	if (!rec) return undefined;
 	if (rec.match === "under" && typeof rec.dir === "string") {
 		return { kind: "under", dir: rec.dir };
 	}
@@ -510,22 +717,19 @@ export function parseRexConfigCheck(rawJson: string): RexTrustRuleQueryResult {
 
 	if (Array.isArray(rawRules)) {
 		for (const item of rawRules) {
-			if (item && typeof item === "object" && (item as Record<string, unknown>).name === "omp") {
-				ompEntry = item as Record<string, unknown>;
+			const rec = asRecord(item);
+			if (rec && rec.name === "omp") {
+				ompEntry = rec;
 				break;
 			}
 		}
-	} else if (rawRules && typeof rawRules === "object") {
-		const maybe = (rawRules as Record<string, unknown>).omp;
-		if (maybe && typeof maybe === "object") ompEntry = maybe as Record<string, unknown>;
+	} else {
+		ompEntry = asRecord(asRecord(rawRules)?.omp);
 	}
 
 	if (!ompEntry) return { ok: true, rule: null };
 
-	const nestedRule =
-		ompEntry.rule && typeof ompEntry.rule === "object"
-			? (ompEntry.rule as Record<string, unknown>)
-			: ompEntry;
+	const nestedRule = asRecord(ompEntry.rule) ?? ompEntry;
 	if (ompEntry.enabled === false || nestedRule.enabled === false) {
 		return { ok: true, rule: null };
 	}
@@ -533,7 +737,7 @@ export function parseRexConfigCheck(rawJson: string): RexTrustRuleQueryResult {
 	const program = parseCommandProgram(nestedRule.command);
 	const allowedVerbs = parseAllowedVerbs(nestedRule.command);
 	const sessionMatcher = parseSessionMatcher(nestedRule.command);
-	const rawFlags = nestedRule.flags;
+	const rawFlags = asRecord(nestedRule.flags);
 
 	const baseRule = {
 		...(program !== undefined ? { program } : {}),
@@ -541,7 +745,7 @@ export function parseRexConfigCheck(rawJson: string): RexTrustRuleQueryResult {
 		...(sessionMatcher !== undefined ? { sessionMatcher } : {}),
 	};
 
-	if (!rawFlags || typeof rawFlags !== "object" || Array.isArray(rawFlags)) {
+	if (!rawFlags) {
 		return {
 			ok: true,
 			rule: { ...baseRule, hasFlagsTable: false, flags: {} },
@@ -550,7 +754,7 @@ export function parseRexConfigCheck(rawJson: string): RexTrustRuleQueryResult {
 
 	const overriddenFlags = extractOverriddenFlags(ompEntry.changes);
 	const flags: Record<string, RexTrustFlagRule> = {};
-	for (const [k, v] of Object.entries(rawFlags as Record<string, unknown>)) {
+	for (const [k, v] of Object.entries(rawFlags)) {
 		const parsed = parseFlagRuleEntry(v, overriddenFlags.has(k));
 		if (parsed) flags[k] = parsed;
 	}
@@ -570,10 +774,9 @@ export function parseResumeRecords(rawJson: string, ownerPid: number): ResumeRec
 
 	const out: RexResumeRecord[] = [];
 	for (const r of records) {
-		if (!r || typeof r !== "object") continue;
-		const rec = r as Record<string, unknown>;
-		const owner =
-			rec.owner && typeof rec.owner === "object" ? (rec.owner as Record<string, unknown>) : null;
+		const rec = asRecord(r);
+		if (!rec) continue;
+		const owner = asRecord(rec.owner);
 		const pid = typeof owner?.pid === "number" ? owner.pid : null;
 		if (pid !== ownerPid) continue;
 		out.push({
@@ -750,6 +953,14 @@ export function parseForegroundProcess(raw: unknown): RexForegroundProcess | nul
 	};
 }
 
+export function parseLastExit(raw: unknown): RexLastExit | null {
+	const rec = asRecord(raw);
+	if (!rec || typeof rec.exit_code !== "number") return null;
+	return {
+		exitCode: rec.exit_code,
+		...(typeof rec.error === "string" ? { error: rec.error } : {}),
+	};
+}
 export function parseListeningPorts(raw: unknown): RexListeningPort[] {
 	if (!Array.isArray(raw)) return [];
 	const ports: RexListeningPort[] = [];
@@ -814,6 +1025,62 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
 	}
 }
 
+export function parseSessionEventLine(line: string): RexSessionEvent | null {
+	const outer = parseJsonObject(line);
+	if (!outer || outer.type !== "session_event") return null;
+	const sessionPayload = asRecord(outer.payload);
+	const innerRec = asRecord(sessionPayload?.event);
+	if (!innerRec) return null;
+
+	if (innerRec.type === "block_closed") {
+		const payload = asRecord(innerRec.payload);
+		const blockId = typeof payload?.block_id === "string" ? payload.block_id : null;
+		return blockId ? { kind: "block_closed", blockId } : { kind: "other" };
+	}
+
+	if (innerRec.type !== "block_event") return { kind: "other" };
+	const ev = asRecord(innerRec.payload);
+	if (!ev || ev.creator_name !== REX_TERMINAL_CREATOR) return { kind: "other" };
+	const blockId = typeof ev.block_id === "string" ? ev.block_id : null;
+	const name = typeof ev.name === "string" ? ev.name : null;
+	if (!blockId || !name) return { kind: "other" };
+
+	const payload = asRecord(ev.payload) ?? {};
+	switch (name) {
+		case "child_exited": {
+			const exitCode = typeof payload.exit_code === "number" ? payload.exit_code : -1;
+			const error = typeof payload.error === "string" ? payload.error : undefined;
+			return {
+				kind: "child_exited",
+				blockId,
+				exitCode,
+				...(error !== undefined ? { error } : {}),
+			};
+		}
+		case "process_changed":
+			return {
+				kind: "process_changed",
+				blockId,
+				foreground: parseForegroundProcess(payload.foreground),
+			};
+		case "program_status_changed":
+			return {
+				kind: "program_status_changed",
+				blockId,
+				status: parseProgramStatus(payload.record),
+			};
+		case "program_status_removed":
+			return { kind: "program_status_removed", blockId };
+		case "ports_changed":
+			return {
+				kind: "ports_changed",
+				blockId,
+				ports: parseListeningPorts(payload.ports),
+			};
+		default:
+			return { kind: "other" };
+	}
+}
 function splitDirectionForPlacement(
 	placement: Exclude<PaneSpawnPlacement, "window" | "float">,
 ): string {
@@ -845,13 +1112,13 @@ export interface RexClient {
 	captureBlock(blockId: string, signal?: AbortSignal): Promise<RexCaptureResult>;
 	sendText(blockId: string, text: string, signal?: AbortSignal): Promise<RexSimpleResult>;
 	sendKeys(blockId: string, keys: readonly string[], signal?: AbortSignal): Promise<RexSimpleResult>;
-	closeBlocks(blockIds: readonly string[], signal?: AbortSignal): Promise<RexSimpleResult>;
+	closeBlocks(
+		blockIds: readonly string[],
+		signal?: AbortSignal,
+		timeoutMs?: number,
+	): Promise<RexSimpleResult>;
 	queryBlockProcess(blockId: string, signal?: AbortSignal): Promise<RexBlockProcessResult>;
 	queryBlockPorts(blockId: string, signal?: AbortSignal): Promise<RexBlockPortsResult>;
-	queryBlockProgramStatus(
-		blockId: string,
-		signal?: AbortSignal,
-	): Promise<RexBlockProgramStatusResult>;
 	subscribeSessionEvents(sessionId: string): RexEventStreamHandle;
 }
 
@@ -869,21 +1136,50 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 		args: readonly string[],
 		timeoutMs: number = DEFAULT_REX_TIMEOUT_MS,
 		signal?: AbortSignal,
-	): Promise<{ readonly ok: true; readonly stdout: string } | { readonly ok: false; readonly error: string }> {
-		const first = await processPort.exec(resolvedBin, args, timeoutMs, signal);
+		execOptions?: ProcessExecOptions,
+	): Promise<
+		| { readonly ok: true; readonly stdout: string; readonly truncated?: boolean }
+		| { readonly ok: false; readonly error: string }
+	> {
+		const bin = resolvedBin;
+		const first = await processPort.exec(bin, args, timeoutMs, signal, execOptions);
 		if (first.ok) return first;
 		if (
 			first.enoent &&
-			resolvedBin === "rex" &&
+			bin === "rex" &&
 			processPort.platform === "darwin" &&
 			processPort.hasBinary(MAC_APP_REX_BIN)
 		) {
 			resolvedBin = MAC_APP_REX_BIN;
-			const fallback = await processPort.exec(MAC_APP_REX_BIN, args, timeoutMs, signal);
+			const fallback = await processPort.exec(
+				MAC_APP_REX_BIN,
+				args,
+				timeoutMs,
+				signal,
+				execOptions,
+			);
 			if (fallback.ok) return fallback;
 			return { ok: false, error: fallback.error };
 		}
 		return { ok: false, error: first.error };
+	}
+
+	async function callBlockJson(
+		blockId: string,
+		method: string,
+		signal?: AbortSignal,
+	): Promise<
+		| { readonly ok: true; readonly data: Record<string, unknown> }
+		| { readonly ok: false; readonly error: string }
+	> {
+		if (!isValidRexBlock(blockId)) {
+			return { ok: false, error: "invalid_rex_block" };
+		}
+		const res = await runRex(["block", "call", "-b", blockId, method], DEFAULT_REX_TIMEOUT_MS, signal);
+		if (!res.ok) return res;
+		const data = parseJsonObject(res.stdout);
+		if (!data) return { ok: false, error: "invalid_rex_json" };
+		return { ok: true, data };
 	}
 
 	return {
@@ -1061,9 +1357,12 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				["capture", "-b", blockId, "--trim", "--unwrap"],
 				DEFAULT_REX_TIMEOUT_MS,
 				signal,
+				{ maxTailBytes: CAPTURE_TAIL_BYTES },
 			);
 			if (!res.ok) return res;
-			return { ok: true, text: res.stdout };
+			return res.truncated
+				? { ok: true, text: res.stdout, truncated: true }
+				: { ok: true, text: res.stdout };
 		},
 
 		async sendText(blockId: string, text: string, signal?: AbortSignal): Promise<RexSimpleResult> {
@@ -1099,64 +1398,35 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			return res.ok ? { ok: true } : res;
 		},
 
-		async closeBlocks(blockIds: readonly string[], signal?: AbortSignal): Promise<RexSimpleResult> {
+		async closeBlocks(
+			blockIds: readonly string[],
+			signal?: AbortSignal,
+			timeoutMs: number = DEFAULT_REX_TIMEOUT_MS,
+		): Promise<RexSimpleResult> {
 			if (blockIds.length === 0) return { ok: true };
 			for (const id of blockIds) {
 				if (!isValidRexBlock(id)) {
 					return { ok: false, error: "invalid_rex_block" };
 				}
 			}
-			const res = await runRex(["block", "close", ...blockIds], DEFAULT_REX_TIMEOUT_MS, signal);
+			const res = await runRex(["block", "close", ...blockIds], timeoutMs, signal);
 			return res.ok ? { ok: true } : res;
 		},
 
 		async queryBlockProcess(blockId: string, signal?: AbortSignal): Promise<RexBlockProcessResult> {
-			if (!isValidRexBlock(blockId)) {
-				return { ok: false, error: "invalid_rex_block" };
-			}
-			const res = await runRex(
-				["block", "call", "-b", blockId, "process"],
-				DEFAULT_REX_TIMEOUT_MS,
-				signal,
-			);
+			const res = await callBlockJson(blockId, "process", signal);
 			if (!res.ok) return res;
-			const obj = parseJsonObject(res.stdout);
-			if (!obj) return { ok: false, error: "invalid_rex_json" };
-			return { ok: true, foreground: parseForegroundProcess(obj.foreground) };
+			return {
+				ok: true,
+				foreground: parseForegroundProcess(res.data.foreground),
+				lastExit: parseLastExit(res.data.last_exit),
+			};
 		},
 
 		async queryBlockPorts(blockId: string, signal?: AbortSignal): Promise<RexBlockPortsResult> {
-			if (!isValidRexBlock(blockId)) {
-				return { ok: false, error: "invalid_rex_block" };
-			}
-			const res = await runRex(
-				["block", "call", "-b", blockId, "ports"],
-				DEFAULT_REX_TIMEOUT_MS,
-				signal,
-			);
+			const res = await callBlockJson(blockId, "ports", signal);
 			if (!res.ok) return res;
-			const obj = parseJsonObject(res.stdout);
-			if (!obj) return { ok: false, error: "invalid_rex_json" };
-			return { ok: true, ports: parseListeningPorts(obj.ports) };
-		},
-
-		async queryBlockProgramStatus(
-			blockId: string,
-			signal?: AbortSignal,
-		): Promise<RexBlockProgramStatusResult> {
-			if (!isValidRexBlock(blockId)) {
-				return { ok: false, error: "invalid_rex_block" };
-			}
-			const res = await runRex(
-				["block", "call", "-b", blockId, "program_status"],
-				DEFAULT_REX_TIMEOUT_MS,
-				signal,
-			);
-			if (!res.ok) return res;
-			const obj = parseJsonObject(res.stdout);
-			if (!obj) return { ok: false, error: "invalid_rex_json" };
-			const records = Array.isArray(obj.records) ? obj.records : [];
-			return { ok: true, status: parseProgramStatus(records[0]) };
+			return { ok: true, ports: parseListeningPorts(res.data.ports) };
 		},
 
 		subscribeSessionEvents(sessionId: string): RexEventStreamHandle {

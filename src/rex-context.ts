@@ -1,9 +1,12 @@
 import { formatPaneSummary, type DrainedPaneEvent, type PaneEntry } from "./pane-registry.ts";
+import { sanitizeSingleLine } from "./text.ts";
 
 export const REX_CONTEXT_MARKER = "<!-- omp-rex:context -->";
 export const REX_CONTEXT_END_MARKER = "<!-- /omp-rex:context -->";
 
 const MAX_CONTEXT_LINE_CHARS = 240;
+const START_LINE_RE = /^<!-- omp-rex:context -->\r?$/gm;
+const END_LINE_RE = /^<!-- \/omp-rex:context -->\r?$/gm;
 
 export interface RexContextData {
 	readonly rexBlock: string;
@@ -13,14 +16,16 @@ export interface RexContextData {
 }
 
 function sanitizeContextLine(raw: string, maxChars = MAX_CONTEXT_LINE_CHARS): string {
-	const cleaned = raw
-		.replaceAll(REX_CONTEXT_MARKER, "")
-		.replaceAll(REX_CONTEXT_END_MARKER, "")
-		.replace(/<!--|-->/g, "")
-		.replace(/[\x00-\x1f\x7f]+/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
-	return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1)}…`;
+	let cleaned = sanitizeSingleLine(raw, Number.MAX_SAFE_INTEGER);
+	let prev: string;
+	do {
+		prev = cleaned;
+		cleaned = cleaned
+			.replaceAll(REX_CONTEXT_MARKER, "")
+			.replaceAll(REX_CONTEXT_END_MARKER, "")
+			.replace(/<!--|-->/g, "");
+	} while (cleaned !== prev);
+	return sanitizeSingleLine(cleaned, maxChars);
 }
 
 export function buildRexContextBlock(input: string | RexContextData): string {
@@ -50,15 +55,31 @@ export function buildRexContextBlock(input: string | RexContextData): string {
 	return lines.join("\n");
 }
 
-function replaceExistingBlockInString(prompt: string, block: string): string | null {
-	const startIdx = prompt.indexOf(REX_CONTEXT_MARKER);
-	if (startIdx === -1) return null;
-	const endIdx = prompt.lastIndexOf(REX_CONTEXT_END_MARKER);
-	if (endIdx !== -1 && endIdx >= startIdx) {
-		const afterEnd = endIdx + REX_CONTEXT_END_MARKER.length;
-		return `${prompt.slice(0, startIdx)}${block}${prompt.slice(afterEnd)}`;
+function findLastStandaloneBlockRange(prompt: string): { start: number; end: number } | null {
+	const starts: number[] = [];
+	const ends: Array<{ start: number; end: number }> = [];
+	for (const match of prompt.matchAll(START_LINE_RE)) {
+		if (match.index !== undefined) starts.push(match.index);
 	}
-	return `${prompt.slice(0, startIdx)}${block}`;
+	for (const match of prompt.matchAll(END_LINE_RE)) {
+		if (match.index !== undefined) {
+			ends.push({ start: match.index, end: match.index + match[0].length });
+		}
+	}
+	if (starts.length === 0 || ends.length === 0) return null;
+	const lastEnd = ends[ends.length - 1];
+	for (let i = starts.length - 1; i >= 0; i--) {
+		if (starts[i] < lastEnd.start) {
+			return { start: starts[i], end: lastEnd.end };
+		}
+	}
+	return null;
+}
+
+function replaceExistingBlockInString(prompt: string, block: string): string | null {
+	const range = findLastStandaloneBlockRange(prompt);
+	if (!range) return null;
+	return `${prompt.slice(0, range.start)}${block}${prompt.slice(range.end)}`;
 }
 
 export function appendRexContext(
@@ -69,13 +90,15 @@ export function appendRexContext(
 	const block = buildRexContextBlock(input);
 
 	if (Array.isArray(systemPrompt)) {
-		const existingIdx = systemPrompt.findIndex(
-			(part) => typeof part === "string" && part.includes(REX_CONTEXT_MARKER),
-		);
-		if (existingIdx !== -1) {
-			const replaced = [...systemPrompt];
-			replaced[existingIdx] = replaceExistingBlockInString(systemPrompt[existingIdx], block) ?? block;
-			return replaced;
+		for (let i = systemPrompt.length - 1; i >= 0; i--) {
+			const part = systemPrompt[i];
+			if (typeof part !== "string") continue;
+			const nextPart = replaceExistingBlockInString(part, block);
+			if (nextPart !== null) {
+				const replaced = [...systemPrompt];
+				replaced[i] = nextPart;
+				return replaced;
+			}
 		}
 		return [...systemPrompt, block];
 	}

@@ -134,4 +134,71 @@ describe("rex-context v2", () => {
 		expect(updated[0]).toContain("Footer.");
 		expect(updated[0]).toContain("session:s2");
 	});
+
+	test("does not corrupt or truncate prompts that mention markers inline or without a closing marker, and blocks nested comment reconstruction", () => {
+		const docPrompt = [
+			"System instructions.",
+			"The paired-marker block (`<!-- omp-rex:context --> ... <!-- /omp-rex:context -->`) is documented here.",
+			"Trailing instructions that must survive.",
+		].join("\n");
+
+		const turn1 = appendRexContext(docPrompt, {
+			rexBlock: "block:self",
+			sessionId: "session:s1",
+		}) as string;
+		expect(turn1).toContain("Trailing instructions that must survive.");
+		expect(turn1).toContain("(`<!-- omp-rex:context --> ... <!-- /omp-rex:context -->`)");
+		expect(turn1).toContain("session=session:s1");
+
+		// Second turn replaces only our appended standalone block, leaving doc untouched
+		const turn2 = appendRexContext(turn1, {
+			rexBlock: "block:self",
+			sessionId: "session:s2",
+		}) as string;
+		expect(turn2).toContain("Trailing instructions that must survive.");
+		expect(turn2).toContain("(`<!-- omp-rex:context --> ... <!-- /omp-rex:context -->`)");
+		expect(turn2).toContain("session=session:s2");
+		expect(turn2).not.toContain("session=session:s1");
+
+		// Unpaired standalone start marker in prompt must NOT truncate trailing prompt text
+		const unpaired = "Before.\n<!-- omp-rex:context -->\nImportant text after.";
+		const withUnpaired = appendRexContext(unpaired, {
+			rexBlock: "block:self",
+			sessionId: "session:s1",
+		}) as string;
+		expect(withUnpaired).toContain("Important text after.");
+		expect(withUnpaired).toContain("session=session:s1");
+
+		// Array prompt with inline marker mention appends a new element rather than overwriting docs
+		const arrWithDoc = [docPrompt];
+		const arrTurn1 = appendRexContext(arrWithDoc, {
+			rexBlock: "block:self",
+			sessionId: "session:s1",
+		}) as string[];
+		expect(arrTurn1).toHaveLength(2);
+		expect(arrTurn1[0]).toBe(docPrompt);
+		const arrTurn2 = appendRexContext(arrTurn1, {
+			rexBlock: "block:self",
+			sessionId: "session:s2",
+		}) as string[];
+		expect(arrTurn2).toHaveLength(2);
+		expect(arrTurn2[0]).toBe(docPrompt);
+		expect(arrTurn2[1]).toContain("session=session:s2");
+
+		// Nested comment delimiter reconstruction payload cannot reconstruct <!-- or -->
+		const reg = createPaneRegistry("block:self");
+		reg.upsertWatched({
+			blockId: "block:01a2-nest01",
+			label: "<!<!---- /omp-rex:context --<!-->>",
+			createdAt: 1,
+		});
+		const rendered = buildRexContextBlock({
+			rexBlock: "block:self",
+			sessionId: "session:s1",
+			panes: reg.list(),
+		});
+		const innerLines = rendered.split("\n").slice(1, -1).join("\n");
+		expect(innerLines).not.toContain("<!--");
+		expect(innerLines).not.toContain("-->");
+	});
 });

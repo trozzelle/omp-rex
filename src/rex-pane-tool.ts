@@ -7,13 +7,21 @@ import {
 	type PaneSpawnPlacement,
 } from "./config.ts";
 import {
+	formatPaneRef,
 	formatPaneSummary,
+	formatSiblingTerminalSummary,
+	getUntrackedSiblingTerminals,
 	refreshPaneMetadata,
 	shortBlockId,
+	type PaneEntry,
 	type PaneRegistry,
 } from "./pane-registry.ts";
-import { tailBoundedOutput } from "./pane-watcher.ts";
-import { REX_TERMINAL_CREATOR, asRecord, type RexClient } from "./rex.ts";
+import { asRecord, type RexClient } from "./rex.ts";
+import { tailBoundedOutput } from "./text.ts";
+
+const SHELL_MODES = ["login", "interactive", "none"] as const;
+type ShellMode = (typeof SHELL_MODES)[number];
+const VALID_SHELL_MODES: ReadonlySet<string> = new Set(SHELL_MODES);
 
 export interface RexPaneToolParams {
 	readonly action: "spawn" | "list" | "read" | "send" | "close";
@@ -24,7 +32,7 @@ export interface RexPaneToolParams {
 	readonly ratio?: number;
 	readonly focus?: boolean;
 	readonly keepOpen?: boolean;
-	readonly shell?: "login" | "interactive" | "none";
+	readonly shell?: ShellMode;
 	readonly wakeOnFail?: boolean;
 	readonly includeSessionBlocks?: boolean;
 	readonly target?: string;
@@ -78,6 +86,8 @@ export interface RexPaneToolDeps {
 	readonly nowMs?: () => number;
 }
 
+const MAX_READ_OUTPUT_CHARS = 65_536;
+
 function errorResult(message: string): RexPaneToolResult {
 	return { content: [{ type: "text", text: message }], isError: true };
 }
@@ -105,29 +115,300 @@ function deriveLabel(
 	return `${base}-${suffix}`;
 }
 
-const MAX_READ_OUTPUT_CHARS = 65_536;
-const VALID_SHELL_MODES: Readonly<Record<"login" | "interactive" | "none", true>> = {
-	login: true,
-	interactive: true,
-	none: true,
-};
-
-function isValidShellMode(value: unknown): value is "login" | "interactive" | "none" {
-	return typeof value === "string" && Object.hasOwn(VALID_SHELL_MODES, value);
+function isValidShellMode(value: unknown): value is ShellMode {
+	return typeof value === "string" && VALID_SHELL_MODES.has(value);
 }
 
 function isStringArray(value: unknown): value is readonly string[] {
 	return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
-function requireNonEmptyTarget(value: unknown, action: string): { ok: true; target: string } | { ok: false; error: string } {
+function resolveTrackedTarget(
+	value: unknown,
+	action: string,
+	registry: PaneRegistry,
+): { readonly ok: true; readonly entry: PaneEntry } | { readonly ok: false; readonly result: RexPaneToolResult } {
 	if (typeof value !== "string" || value.trim().length === 0) {
 		return {
 			ok: false,
-			error: `${action} requires a non-empty string target (pane block ID, short ID, or label).`,
+			result: errorResult(
+				`${action} requires a non-empty string target (pane block ID, short ID, or label).`,
+			),
 		};
 	}
-	return { ok: true, target: value };
+	const resolved = registry.resolveTarget(value);
+	if (!resolved.ok) {
+		return { ok: false, result: errorResult(resolved.error) };
+	}
+	return { ok: true, entry: resolved.entry };
+}
+
+async function handleSpawn(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	nowMs: () => number,
+	signal?: AbortSignal,
+	ctx?: RexPaneToolContext,
+): Promise<RexPaneToolResult> {
+	if (!isStringArray(raw.command) || raw.command.length === 0 || raw.command[0].length === 0) {
+		return errorResult("spawn requires a non-empty command array of strings.");
+	}
+	if (raw.label !== undefined && typeof raw.label !== "string") {
+		return errorResult("spawn label must be a string.");
+	}
+	if (raw.cwd !== undefined && typeof raw.cwd !== "string") {
+		return errorResult("spawn cwd must be a string.");
+	}
+	if (raw.placement !== undefined && !isValidPaneSpawnPlacement(raw.placement)) {
+		return errorResult(
+			`Invalid spawn placement "${String(raw.placement)}". Expected one of: ${PANE_SPAWN_PLACEMENTS.join(", ")}.`,
+		);
+	}
+	if (raw.ratio !== undefined && (typeof raw.ratio !== "number" || !Number.isFinite(raw.ratio))) {
+		return errorResult("spawn ratio must be a finite number between 10 and 90.");
+	}
+	if (raw.focus !== undefined && typeof raw.focus !== "boolean") {
+		return errorResult("spawn focus must be a boolean.");
+	}
+	if (raw.keepOpen !== undefined && typeof raw.keepOpen !== "boolean") {
+		return errorResult("spawn keepOpen must be a boolean.");
+	}
+	if (raw.shell !== undefined && !isValidShellMode(raw.shell)) {
+		return errorResult('spawn shell must be "login", "interactive", or "none".');
+	}
+	if (raw.wakeOnFail !== undefined && typeof raw.wakeOnFail !== "boolean") {
+		return errorResult("spawn wakeOnFail must be a boolean.");
+	}
+
+	const sessionId = await deps.resolveSessionId();
+	if (signal?.aborted) {
+		return errorResult("rex_pane spawn aborted.");
+	}
+	if (!sessionId) {
+		return errorResult("Unable to resolve current Rex session for REX_BLOCK.");
+	}
+
+	const placement: PaneSpawnPlacement = raw.placement ?? deps.config.defaultPlacement;
+	const ratio = raw.ratio !== undefined ? clampInt(raw.ratio, 10, 90) : undefined;
+	const existingLabels = new Set(deps.registry.list().map((p) => p.label.toLowerCase()));
+	const label = deriveLabel(raw.label, raw.command, existingLabels);
+	const cwd = raw.cwd || ctx?.cwd || process.cwd();
+
+	const spawned = await deps.rex.spawnBlock(
+		{
+			sessionId,
+			anchorBlockId: deps.rexBlock,
+			command: raw.command,
+			cwd,
+			label,
+			placement,
+			ratio,
+			focus: raw.focus ?? false,
+			keepOpen: raw.keepOpen ?? true,
+			shell: raw.shell ?? "login",
+		},
+		signal,
+	);
+	if (!spawned.ok) {
+		return errorResult(`Failed to spawn Rex pane: ${spawned.error}`);
+	}
+
+	const entry = deps.registry.addOwned({
+		blockId: spawned.blockId,
+		label,
+		placement: spawned.placement,
+		command: raw.command,
+		cwd,
+		wakeOnFail: raw.wakeOnFail ?? false,
+		createdAt: nowMs(),
+	});
+	deps.onRegistryChanged();
+
+	const lines = [
+		`Spawned owned Rex pane ${formatPaneRef(entry.label, entry.blockId)} (${entry.blockId})`,
+		`  placement: ${entry.placement}`,
+		`  command: ${raw.command.join(" ")}`,
+		`  cwd: ${cwd}`,
+	];
+	if (spawned.warning) lines.push(`  warning: ${spawned.warning}`);
+	return okResult(lines.join("\n"), {
+		blockId: entry.blockId,
+		label: entry.label,
+		placement: entry.placement,
+		command: [...raw.command],
+		cwd,
+	});
+}
+
+async function handleList(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	nowMs: () => number,
+	signal?: AbortSignal,
+): Promise<RexPaneToolResult> {
+	if (raw.includeSessionBlocks !== undefined && typeof raw.includeSessionBlocks !== "boolean") {
+		return errorResult("list includeSessionBlocks must be a boolean.");
+	}
+	const tracked = deps.registry.list();
+	await Promise.all(
+		tracked.map((entry) =>
+			refreshPaneMetadata(deps.rex, deps.registry, entry.blockId, nowMs(), signal),
+		),
+	);
+	if (signal?.aborted) {
+		return errorResult("rex_pane list aborted.");
+	}
+	const refreshed = deps.registry.list();
+	const out: string[] = [];
+	if (refreshed.length === 0) {
+		out.push("No tracked Rex panes.");
+	} else {
+		out.push("Tracked Rex panes:");
+		for (const entry of refreshed) {
+			out.push(formatPaneSummary(entry));
+		}
+	}
+
+	if (raw.includeSessionBlocks) {
+		const sessionId = await deps.resolveSessionId();
+		if (signal?.aborted) {
+			return errorResult("rex_pane list aborted.");
+		}
+		if (sessionId) {
+			const listed = await deps.rex.listBlocks(sessionId, signal);
+			if (listed.ok) {
+				const siblings = getUntrackedSiblingTerminals(listed.blocks, deps.rexBlock, deps.registry);
+				if (siblings.length > 0) {
+					out.push("", "Untracked sibling terminal blocks (attach with /rex watch <id>):");
+					for (const b of siblings) {
+						out.push(formatSiblingTerminalSummary(b));
+					}
+				}
+			}
+		}
+	}
+	return okResult(out.join("\n"));
+}
+
+async function handleRead(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	nowMs: () => number,
+	signal?: AbortSignal,
+): Promise<RexPaneToolResult> {
+	if (raw.lines !== undefined && (typeof raw.lines !== "number" || !Number.isFinite(raw.lines))) {
+		return errorResult("read lines must be a finite number.");
+	}
+	if (raw.includeMeta !== undefined && typeof raw.includeMeta !== "boolean") {
+		return errorResult("read includeMeta must be a boolean.");
+	}
+
+	const target = resolveTrackedTarget(raw.target, "read", deps.registry);
+	if (!target.ok) return target.result;
+	const entry = target.entry;
+	if (!deps.registry.canRead(entry.blockId)) {
+		return errorResult(`Pane ${formatPaneRef(entry.label, entry.blockId)} cannot be read.`);
+	}
+
+	const captured = await deps.rex.captureBlock(entry.blockId, signal);
+	if (!captured.ok) {
+		return errorResult(
+			`Failed to capture pane ${formatPaneRef(entry.label, entry.blockId)}: ${captured.error}`,
+		);
+	}
+
+	const maxLines = clampInt(raw.lines ?? deps.config.captureMaxLines, 1, 2000);
+	const bounded = tailBoundedOutput(captured.text, maxLines, MAX_READ_OUTPUT_CHARS);
+
+	const parts: string[] = [];
+	if (raw.includeMeta !== false) {
+		await refreshPaneMetadata(deps.rex, deps.registry, entry.blockId, nowMs(), signal);
+		if (signal?.aborted) {
+			return errorResult("rex_pane read aborted.");
+		}
+		const fresh = deps.registry.get(entry.blockId) ?? entry;
+		parts.push(formatPaneSummary(fresh));
+		if (fresh.cwd) parts.push(`cwd: ${fresh.cwd}`);
+	}
+	if (bounded.charTruncated) {
+		parts.push(
+			`[output truncated to last ${MAX_READ_OUTPUT_CHARS} chars; showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`,
+		);
+	} else if (captured.truncated) {
+		parts.push(`[output truncated from large scrollback; showing last ${bounded.shownLines} lines]`);
+	} else if (bounded.truncated) {
+		parts.push(`[showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`);
+	}
+	parts.push(bounded.text);
+	return okResult(parts.join("\n"));
+}
+
+async function handleSend(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	signal?: AbortSignal,
+): Promise<RexPaneToolResult> {
+	if (raw.text !== undefined && typeof raw.text !== "string") {
+		return errorResult("send text must be a string.");
+	}
+	if (
+		raw.keys !== undefined &&
+		(!isStringArray(raw.keys) || raw.keys.some((k) => k.length === 0))
+	) {
+		return errorResult("send keys must be an array of non-empty strings.");
+	}
+
+	const target = resolveTrackedTarget(raw.target, "send", deps.registry);
+	if (!target.ok) return target.result;
+	const entry = target.entry;
+	if (!deps.registry.canWrite(entry.blockId)) {
+		const shortId = shortBlockId(entry.blockId);
+		return errorResult(
+			`Pane ${formatPaneRef(entry.label, entry.blockId)} is read-only. Run /rex watch ${shortId} --writable to allow input.`,
+		);
+	}
+
+	const text = raw.text && raw.text.length > 0 ? raw.text : undefined;
+	const keys = raw.keys && raw.keys.length > 0 ? raw.keys : undefined;
+	if (!text && !keys) {
+		return errorResult("send requires non-empty text and/or keys.");
+	}
+	if (text) {
+		const res = await deps.rex.sendText(entry.blockId, text, signal);
+		if (!res.ok) return errorResult(`Failed to send text: ${res.error}`);
+	}
+	if (keys) {
+		if (signal?.aborted) {
+			return errorResult("rex_pane send aborted.");
+		}
+		const res = await deps.rex.sendKeys(entry.blockId, keys, signal);
+		if (!res.ok) return errorResult(`Failed to send keys: ${res.error}`);
+	}
+	return okResult(`Sent input to ${formatPaneRef(entry.label, entry.blockId)}.`);
+}
+
+async function handleClose(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	signal?: AbortSignal,
+): Promise<RexPaneToolResult> {
+	const target = resolveTrackedTarget(raw.target, "close", deps.registry);
+	if (!target.ok) return target.result;
+	const entry = target.entry;
+	if (!deps.registry.canClose(entry.blockId)) {
+		return errorResult(
+			`Refusing to close ${formatPaneRef(entry.label, entry.blockId)}: only owned companion panes can be closed by the agent.`,
+		);
+	}
+	const closed = await deps.rex.closeBlocks([entry.blockId], signal);
+	if (!closed.ok) {
+		return errorResult(
+			`Failed to close pane ${formatPaneRef(entry.label, entry.blockId)}: ${closed.error}`,
+		);
+	}
+	deps.registry.remove(entry.blockId);
+	deps.onRegistryChanged();
+	return okResult(`Closed owned Rex pane ${formatPaneRef(entry.label, entry.blockId)}.`);
 }
 
 export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition {
@@ -144,48 +425,46 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				action: {
 					type: "string",
 					enum: ["spawn", "list", "read", "send", "close"],
-					description: "Pane operation to perform.",
+					description: "Operation to perform on Rex panes.",
 				},
 				command: {
 					type: "array",
 					items: { type: "string" },
-					description: "For spawn: argv array of the command to run in the companion pane.",
+					description: "For spawn: argv array to run in the companion pane.",
 				},
 				label: {
 					type: "string",
-					description: "For spawn: label for the new pane (auto-generated if omitted).",
+					description: "For spawn: short human-readable label for the pane.",
 				},
 				cwd: {
 					type: "string",
-					description: "For spawn: working directory (defaults to current session cwd).",
+					description: "For spawn: working directory (defaults to OMP session cwd).",
 				},
 				placement: {
 					type: "string",
 					enum: [...PANE_SPAWN_PLACEMENTS],
-					description: "For spawn: where to place the new pane.",
+					description: "For spawn: split-right, split-below, split-left, split-above, window, or float.",
 				},
 				ratio: {
-					type: "integer",
-					minimum: 10,
-					maximum: 90,
-					description: "For split placements: percentage of split given to the new pane.",
+					type: "number",
+					description: "For split placements: new pane size percentage (10-90).",
 				},
 				focus: {
 					type: "boolean",
-					description: "For spawn: whether to move focus to the new pane (default false).",
+					description: "For spawn: whether to focus the new pane (default false).",
 				},
 				keepOpen: {
 					type: "boolean",
-					description: "For spawn: keep pane open after command exits (default true).",
+					description: "For spawn: keep pane open after command exits so output stays readable (default true).",
 				},
 				shell: {
 					type: "string",
-					enum: ["login", "interactive", "none"],
-					description: "For spawn: shell mode for running command (default login).",
+					enum: [...SHELL_MODES],
+					description: "For spawn: login (default), interactive, or none.",
 				},
 				wakeOnFail: {
 					type: "boolean",
-					description: "For spawn: wake the agent on non-zero exit (default false).",
+					description: "For spawn: queue a follow-up turn if the pane exits non-zero or reports error status (default false).",
 				},
 				includeSessionBlocks: {
 					type: "boolean",
@@ -193,17 +472,15 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				},
 				target: {
 					type: "string",
-					description: "For read/send/close: tracked pane block ID, short ID, or unique label.",
+					description: "For read/send/close: full block ID, short ID suffix, or unique pane label.",
 				},
 				lines: {
-					type: "integer",
-					minimum: 1,
-					maximum: 2000,
-					description: "For read: trailing lines to return (default config.captureMaxLines, max 2000).",
+					type: "number",
+					description: "For read: maximum trailing lines to return (default from config, max 2000).",
 				},
 				includeMeta: {
 					type: "boolean",
-					description: "For read: include live process/cwd/ports/exit metadata header (default true).",
+					description: "For read: prepend refreshed state/process/ports summary (default true).",
 				},
 				text: {
 					type: "string",
@@ -227,272 +504,20 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				return errorResult("rex_pane requires an object parameter payload.");
 			}
 
-			const action = raw.action;
-			switch (action) {
-				case "spawn": {
-					if (!isStringArray(raw.command) || raw.command.length === 0 || raw.command[0].length === 0) {
-						return errorResult("spawn requires a non-empty command array of strings.");
-					}
-					if (raw.label !== undefined && typeof raw.label !== "string") {
-						return errorResult("spawn label must be a string.");
-					}
-					if (raw.cwd !== undefined && typeof raw.cwd !== "string") {
-						return errorResult("spawn cwd must be a string.");
-					}
-					if (raw.placement !== undefined && !isValidPaneSpawnPlacement(raw.placement)) {
-						return errorResult(
-							`Invalid spawn placement "${String(raw.placement)}". Expected one of: ${PANE_SPAWN_PLACEMENTS.join(", ")}.`,
-						);
-					}
-					if (
-						raw.ratio !== undefined &&
-						(typeof raw.ratio !== "number" || !Number.isFinite(raw.ratio))
-					) {
-						return errorResult("spawn ratio must be a finite number between 10 and 90.");
-					}
-					if (raw.focus !== undefined && typeof raw.focus !== "boolean") {
-						return errorResult("spawn focus must be a boolean.");
-					}
-					if (raw.keepOpen !== undefined && typeof raw.keepOpen !== "boolean") {
-						return errorResult("spawn keepOpen must be a boolean.");
-					}
-					if (raw.shell !== undefined && !isValidShellMode(raw.shell)) {
-						return errorResult('spawn shell must be "login", "interactive", or "none".');
-					}
-					if (raw.wakeOnFail !== undefined && typeof raw.wakeOnFail !== "boolean") {
-						return errorResult("spawn wakeOnFail must be a boolean.");
-					}
-
-					const sessionId = await deps.resolveSessionId();
-					if (signal?.aborted) {
-						return errorResult("rex_pane spawn aborted.");
-					}
-					if (!sessionId) {
-						return errorResult("Unable to resolve current Rex session for REX_BLOCK.");
-					}
-
-					const placement: PaneSpawnPlacement = raw.placement ?? deps.config.defaultPlacement;
-					const ratio = raw.ratio !== undefined ? clampInt(raw.ratio, 10, 90) : undefined;
-					const existingLabels = new Set(deps.registry.list().map((p) => p.label.toLowerCase()));
-					const label = deriveLabel(raw.label, raw.command, existingLabels);
-					const cwd = raw.cwd || ctx?.cwd || process.cwd();
-
-					const spawned = await deps.rex.spawnBlock(
-						{
-							sessionId,
-							anchorBlockId: deps.rexBlock,
-							command: raw.command,
-							cwd,
-							label,
-							placement,
-							ratio,
-							focus: raw.focus ?? false,
-							keepOpen: raw.keepOpen ?? true,
-							shell: raw.shell ?? "login",
-						},
-						signal,
-					);
-					if (!spawned.ok) {
-						return errorResult(`Failed to spawn Rex pane: ${spawned.error}`);
-					}
-
-					const entry = deps.registry.addOwned({
-						blockId: spawned.blockId,
-						label,
-						placement: spawned.placement,
-						command: raw.command,
-						cwd,
-						wakeOnFail: raw.wakeOnFail ?? false,
-						createdAt: nowMs(),
-					});
-					deps.onRegistryChanged();
-
-					const lines = [
-						`Spawned owned Rex pane "${entry.label}" [${shortBlockId(entry.blockId)}] (${entry.blockId})`,
-						`  placement: ${entry.placement}`,
-						`  command: ${raw.command.join(" ")}`,
-						`  cwd: ${cwd}`,
-					];
-					if (spawned.warning) lines.push(`  warning: ${spawned.warning}`);
-					return okResult(lines.join("\n"), {
-						blockId: entry.blockId,
-						label: entry.label,
-						placement: entry.placement,
-						command: [...raw.command],
-						cwd,
-					});
-				}
-
-				case "list": {
-					if (
-						raw.includeSessionBlocks !== undefined &&
-						typeof raw.includeSessionBlocks !== "boolean"
-					) {
-						return errorResult("list includeSessionBlocks must be a boolean.");
-					}
-					const tracked = deps.registry.list();
-					await Promise.all(
-						tracked.map((entry) =>
-							refreshPaneMetadata(deps.rex, deps.registry, entry.blockId, nowMs(), signal),
-						),
-					);
-					if (signal?.aborted) {
-						return errorResult("rex_pane list aborted.");
-					}
-					const refreshed = deps.registry.list();
-					const out: string[] = [];
-					if (refreshed.length === 0) {
-						out.push("No tracked Rex panes.");
-					} else {
-						out.push("Tracked Rex panes:");
-						for (const entry of refreshed) {
-							out.push(formatPaneSummary(entry));
-						}
-					}
-
-					if (raw.includeSessionBlocks) {
-						const sessionId = await deps.resolveSessionId();
-						if (signal?.aborted) {
-							return errorResult("rex_pane list aborted.");
-						}
-						if (sessionId) {
-							const listed = await deps.rex.listBlocks(sessionId, signal);
-							if (listed.ok) {
-								const siblings = listed.blocks.filter(
-									(b) =>
-										b.blockId !== deps.rexBlock &&
-										!deps.registry.has(b.blockId) &&
-										b.creatorName === REX_TERMINAL_CREATOR,
-								);
-								if (siblings.length > 0) {
-									out.push("", "Untracked sibling terminal blocks (attach with /rex watch <id>):");
-									for (const b of siblings) {
-										out.push(`- ${b.label || "(unlabeled)"} [${shortBlockId(b.blockId)}] (${b.blockId})`);
-									}
-								}
-							}
-						}
-					}
-					return okResult(out.join("\n"));
-				}
-
-				case "read": {
-					const targetCheck = requireNonEmptyTarget(raw.target, "read");
-					if (!targetCheck.ok) return errorResult(targetCheck.error);
-					if (
-						raw.lines !== undefined &&
-						(typeof raw.lines !== "number" || !Number.isFinite(raw.lines))
-					) {
-						return errorResult("read lines must be a finite number.");
-					}
-					if (raw.includeMeta !== undefined && typeof raw.includeMeta !== "boolean") {
-						return errorResult("read includeMeta must be a boolean.");
-					}
-
-					const resolved = deps.registry.resolveTarget(targetCheck.target);
-					if (!resolved.ok) return errorResult(resolved.error);
-					const entry = resolved.entry;
-					if (!deps.registry.canRead(entry.blockId)) {
-						return errorResult(`Pane "${entry.label}" cannot be read.`);
-					}
-
-					const captured = await deps.rex.captureBlock(entry.blockId, signal);
-					if (!captured.ok) {
-						return errorResult(`Failed to capture pane "${entry.label}": ${captured.error}`);
-					}
-
-					const maxLines = clampInt(
-						raw.lines ?? deps.config.captureMaxLines,
-						1,
-						2000,
-					);
-					const bounded = tailBoundedOutput(captured.text, maxLines, MAX_READ_OUTPUT_CHARS);
-
-					const parts: string[] = [];
-					if (raw.includeMeta !== false) {
-						await refreshPaneMetadata(deps.rex, deps.registry, entry.blockId, nowMs(), signal);
-						if (signal?.aborted) {
-							return errorResult("rex_pane read aborted.");
-						}
-						const fresh = deps.registry.get(entry.blockId) ?? entry;
-						parts.push(formatPaneSummary(fresh));
-						if (fresh.cwd) parts.push(`cwd: ${fresh.cwd}`);
-					}
-					if (bounded.charTruncated) {
-						parts.push(
-							`[output truncated to last ${MAX_READ_OUTPUT_CHARS} chars; showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`,
-						);
-					} else if (bounded.truncated) {
-						parts.push(`[showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`);
-					}
-					parts.push(bounded.text);
-					return okResult(parts.join("\n"));
-				}
-
-				case "send": {
-					const targetCheck = requireNonEmptyTarget(raw.target, "send");
-					if (!targetCheck.ok) return errorResult(targetCheck.error);
-					if (raw.text !== undefined && typeof raw.text !== "string") {
-						return errorResult("send text must be a string.");
-					}
-					if (
-						raw.keys !== undefined &&
-						(!isStringArray(raw.keys) || raw.keys.some((k) => k.length === 0))
-					) {
-						return errorResult("send keys must be an array of non-empty strings.");
-					}
-
-					const resolved = deps.registry.resolveTarget(targetCheck.target);
-					if (!resolved.ok) return errorResult(resolved.error);
-					const entry = resolved.entry;
-					if (!deps.registry.canWrite(entry.blockId)) {
-						const shortId = shortBlockId(entry.blockId);
-						return errorResult(
-							`Pane "${entry.label}" (${shortId}) is read-only. Run /rex watch ${shortId} --writable to allow input.`,
-						);
-					}
-					const text = typeof raw.text === "string" && raw.text.length > 0 ? raw.text : undefined;
-					const keys = isStringArray(raw.keys) && raw.keys.length > 0 ? raw.keys : undefined;
-					if (!text && !keys) {
-						return errorResult("send requires non-empty text and/or keys.");
-					}
-					if (text) {
-						const res = await deps.rex.sendText(entry.blockId, text, signal);
-						if (!res.ok) return errorResult(`Failed to send text: ${res.error}`);
-					}
-					if (keys) {
-						if (signal?.aborted) {
-							return errorResult("rex_pane send aborted.");
-						}
-						const res = await deps.rex.sendKeys(entry.blockId, keys, signal);
-						if (!res.ok) return errorResult(`Failed to send keys: ${res.error}`);
-					}
-					return okResult(`Sent input to "${entry.label}" [${shortBlockId(entry.blockId)}].`);
-				}
-
-				case "close": {
-					const targetCheck = requireNonEmptyTarget(raw.target, "close");
-					if (!targetCheck.ok) return errorResult(targetCheck.error);
-					const resolved = deps.registry.resolveTarget(targetCheck.target);
-					if (!resolved.ok) return errorResult(resolved.error);
-					const entry = resolved.entry;
-					if (!deps.registry.canClose(entry.blockId)) {
-						return errorResult(
-							`Refusing to close "${entry.label}" [${shortBlockId(entry.blockId)}]: only owned companion panes can be closed by the agent.`,
-						);
-					}
-					const closed = await deps.rex.closeBlocks([entry.blockId], signal);
-					if (!closed.ok) {
-						return errorResult(`Failed to close pane "${entry.label}": ${closed.error}`);
-					}
-					deps.registry.remove(entry.blockId);
-					deps.onRegistryChanged();
-					return okResult(`Closed owned Rex pane "${entry.label}" [${shortBlockId(entry.blockId)}].`);
-				}
-
+			switch (raw.action) {
+				case "spawn":
+					return handleSpawn(raw, deps, nowMs, signal, ctx);
+				case "list":
+					return handleList(raw, deps, nowMs, signal);
+				case "read":
+					return handleRead(raw, deps, nowMs, signal);
+				case "send":
+					return handleSend(raw, deps, signal);
+				case "close":
+					return handleClose(raw, deps, signal);
 				default:
 					return errorResult(
-						`Unknown rex_pane action "${String(action)}". Expected spawn, list, read, send, or close.`,
+						`Unknown rex_pane action "${String(raw.action)}". Expected spawn, list, read, send, or close.`,
 					);
 			}
 		},

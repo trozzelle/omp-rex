@@ -184,14 +184,17 @@ describe("RexClient pane and event operations", () => {
 		}
 	});
 
-	test("captures output, sends text/keys, closes blocks, and queries process/ports/status", async () => {
+	test("captures output, sends text/keys, closes blocks, and queries process/last_exit/ports", async () => {
 		const proc = createMemoryRexProcessAdapter({
 			exec: (_bin, args) => {
 				if (args[0] === "capture") return { ok: true, stdout: "line1\nline2\n" };
 				if (args[0] === "block" && args[1] === "call" && args[4] === "process") {
 					return {
 						ok: true,
-						stdout: JSON.stringify({ foreground: { pid: 12, name: "node", cwd: "/repo" } }),
+						stdout: JSON.stringify({
+							foreground: { pid: 12, name: "node", cwd: "/repo" },
+							last_exit: { exit_code: 1, error: "exit status 1" },
+						}),
 					};
 				}
 				if (args[0] === "block" && args[1] === "call" && args[4] === "ports") {
@@ -203,33 +206,26 @@ describe("RexClient pane and event operations", () => {
 						}),
 					};
 				}
-				if (args[0] === "block" && args[1] === "call" && args[4] === "program_status") {
-					return {
-						ok: true,
-						stdout: JSON.stringify({
-							records: [{ state: "error", app: "omp", msg: "build failed" }],
-						}),
-					};
-				}
 				return { ok: true, stdout: "" };
 			},
 		});
 		const rex = createRexClient({ processPort: proc });
 		expect(await rex.captureBlock("block:b2")).toEqual({ ok: true, text: "line1\nline2\n" });
+		expect(proc.calls[0].options?.maxTailBytes).toBeGreaterThan(0);
 		expect(await rex.sendText("block:b2", "hello\n")).toEqual({ ok: true });
 		expect(await rex.sendKeys("block:b2", ["ctrl+c"])).toEqual({ ok: true });
-		expect(await rex.closeBlocks(["block:b2"])).toEqual({ ok: true });
+		expect(await rex.closeBlocks(["block:b2"], undefined, 1500)).toEqual({ ok: true });
+		expect(proc.calls.find((c) => c.args[0] === "block" && c.args[1] === "close")?.timeoutMs).toBe(
+			1500,
+		);
 		expect(await rex.queryBlockProcess("block:b2")).toEqual({
 			ok: true,
 			foreground: { pid: 12, name: "node", cwd: "/repo" },
+			lastExit: { exitCode: 1, error: "exit status 1" },
 		});
 		expect(await rex.queryBlockPorts("block:b2")).toEqual({
 			ok: true,
 			ports: [{ address: "127.0.0.1", port: 3000, protocol: "tcp", pid: 12 }],
-		});
-		expect(await rex.queryBlockProgramStatus("block:b2")).toEqual({
-			ok: true,
-			status: { state: "error", app: "omp", message: "build failed" },
 		});
 		expect(proc.calls.find((c) => c.args[0] === "send")?.args).toEqual([
 			"send",
@@ -298,7 +294,42 @@ describe("RexClient pane and event operations", () => {
 		expect(closedErrors).toEqual(["invalid_rex_session"]);
 	});
 
-	test("subscribeSessionEvents switches to MAC_APP_REX_BIN after ENOENT on macOS", () => {
+	test("concurrent runRex calls both fall back to MAC_APP_REX_BIN on macOS ENOENT", async () => {
+		let releaseFirst!: () => void;
+		let releaseSecond!: () => void;
+		const firstGate = new Promise<void>((r) => {
+			releaseFirst = r;
+		});
+		const secondGate = new Promise<void>((r) => {
+			releaseSecond = r;
+		});
+		let rexCalls = 0;
+		const proc = createMemoryRexProcessAdapter({
+			platform: "darwin",
+			binaries: [MAC_APP_REX_BIN],
+			exec: async (bin, args) => {
+				if (bin === "rex") {
+					rexCalls++;
+					if (rexCalls === 1) await firstGate;
+					else await secondGate;
+					return { ok: false, error: "rex_not_found", enoent: true };
+				}
+				if (args[0] === "config") return { ok: true, stdout: JSON.stringify({ resume_rules: [] }) };
+				return { ok: true, stdout: JSON.stringify({ records: [] }) };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const p1 = rex.queryTrustRule();
+		const p2 = rex.queryResumeRecords("block:b1", 42);
+		releaseFirst();
+		await Promise.resolve();
+		releaseSecond();
+		const [r1, r2] = await Promise.all([p1, p2]);
+		expect(r1).toEqual({ ok: true, rule: null });
+		expect(r2).toEqual({ ok: true, records: [] });
+	});
+
+	test("subscribeSessionEvents switches to MAC_APP_REX_BIN after ENOENT on macOS (including real Bun ENOENT)", async () => {
 		const proc = createMemoryRexProcessAdapter({
 			platform: "darwin",
 			binaries: [MAC_APP_REX_BIN],
@@ -307,27 +338,142 @@ describe("RexClient pane and event operations", () => {
 		const rex = createRexClient({ processPort: proc });
 		const s1 = rex.subscribeSessionEvents("session:s1");
 		expect(proc.eventStreams[0].bin).toBe("rex");
-		proc.eventStreams[0].emitClose(null, "spawn rex ENOENT");
+		proc.eventStreams[0].emitClose(null, 'ENOENT: Executable not found in $PATH: "rex"');
 		s1.kill();
 		const s2 = rex.subscribeSessionEvents("session:s1");
 		expect(proc.eventStreams[1].bin).toBe(MAC_APP_REX_BIN);
 		s2.kill();
+
+		// Real nodeRexProcessAdapter.spawnEvents propagates ENOENT even on Bun where err.message omits "ENOENT"
+		const realError = await new Promise<string | undefined>((resolve) => {
+			const missing = nodeRexProcessAdapter.spawnEvents("__omp_rex_missing_bin_xyz__", []);
+			missing.onClose((_code, err) => resolve(err));
+		});
+		expect(realError).toContain("ENOENT");
 	});
 
-	test("nodeRexProcessAdapter catches synchronous NUL throws and suppresses lines after kill()", async () => {
+	test("nodeRexProcessAdapter exec handles happy path, ENOENT, AbortSignal, timeout, maxBuffer, and streaming tail >4 MiB", async () => {
 		const nulRes = await nodeRexProcessAdapter.exec(process.execPath, ["\0bad"], 1000);
 		expect(nulRes.ok).toBe(false);
 
-		const lines: string[] = [];
-		const stream = nodeRexProcessAdapter.spawnEvents(process.execPath, [
-			"-e",
-			'process.stdout.write("partial-without-newline"); setTimeout(() => {}, 5000);',
-		]);
-		stream.onLine((l) => lines.push(l));
-		await new Promise((r) => setTimeout(r, 80));
-		stream.kill();
-		await new Promise((r) => setTimeout(r, 80));
-		expect(lines).toEqual([]);
+		const okRes = await nodeRexProcessAdapter.exec(
+			process.execPath,
+			["-e", 'process.stdout.write("hello")'],
+			2000,
+		);
+		expect(okRes).toEqual({ ok: true, stdout: "hello" });
+
+		const missingRes = await nodeRexProcessAdapter.exec("__omp_rex_missing_bin_xyz__", [], 1000);
+		expect(missingRes).toEqual({ ok: false, error: "rex_not_found", enoent: true });
+
+		const ac = new AbortController();
+		const abortPromise = nodeRexProcessAdapter.exec(
+			process.execPath,
+			["-e", "setTimeout(() => {}, 5000)"],
+			5000,
+			ac.signal,
+		);
+		ac.abort();
+		expect(await abortPromise).toEqual({ ok: false, error: "aborted" });
+
+		const timeoutRes = await nodeRexProcessAdapter.exec(
+			process.execPath,
+			["-e", "setTimeout(() => {}, 5000)"],
+			50,
+		);
+		expect(timeoutRes).toEqual({ ok: false, error: "rex_timeout" });
+
+		// Standard exec rejects >4 MiB output with rex_output_too_large
+		const maxBufRes = await nodeRexProcessAdapter.exec(
+			process.execPath,
+			["-e", 'process.stdout.write("A".repeat(4.5 * 1024 * 1024))'],
+			5000,
+		);
+		expect(maxBufRes).toEqual({ ok: false, error: "rex_output_too_large" });
+
+		// Streaming tail exec handles >4 MiB output cleanly and returns exact tail
+		const tailRes = await nodeRexProcessAdapter.exec(
+			process.execPath,
+			["-e", 'process.stdout.write("A".repeat(4.5 * 1024 * 1024) + "TAIL_SENTINEL\\n")'],
+			5000,
+			undefined,
+			{ maxTailBytes: 1024 },
+		);
+		expect(tailRes.ok).toBe(true);
+		if (tailRes.ok) {
+			expect(tailRes.truncated).toBe(true);
+			expect(tailRes.stdout.endsWith("TAIL_SENTINEL\n")).toBe(true);
+			expect(Buffer.byteLength(tailRes.stdout, "utf8")).toBeLessThanOrEqual(1024);
+		}
+
+		// Streaming tail exec also handles ENOENT, AbortSignal, and timeout
+		expect(
+			await nodeRexProcessAdapter.exec("__omp_rex_missing_bin_xyz__", [], 1000, undefined, {
+				maxTailBytes: 1024,
+			}),
+		).toEqual({ ok: false, error: "rex_not_found", enoent: true });
+
+		const acTail = new AbortController();
+		const abortTail = nodeRexProcessAdapter.exec(
+			process.execPath,
+			["-e", "setTimeout(() => {}, 5000)"],
+			5000,
+			acTail.signal,
+			{ maxTailBytes: 1024 },
+		);
+		acTail.abort();
+		expect(await abortTail).toEqual({ ok: false, error: "aborted" });
+
+		expect(
+			await nodeRexProcessAdapter.exec(
+				process.execPath,
+				["-e", "setTimeout(() => {}, 5000)"],
+				50,
+				undefined,
+				{ maxTailBytes: 1024 },
+			),
+		).toEqual({ ok: false, error: "rex_timeout" });
+	});
+
+	test("nodeRexProcessAdapter spawnEvents handles chunked NDJSON, deterministic kill(), and MAX_EVENT_LINE_BYTES overflow", async () => {
+		// Chunked framing across writes
+		const framedLines: string[] = [];
+		await new Promise<void>((resolve) => {
+			const s = nodeRexProcessAdapter.spawnEvents(process.execPath, [
+				"-e",
+				'process.stdout.write("{\\"a\\":"); setTimeout(() => { process.stdout.write("1}\\n{\\"b\\":2}"); process.exit(0); }, 10);',
+			]);
+			s.onLine((l) => framedLines.push(l));
+			s.onClose(() => resolve());
+		});
+		expect(framedLines).toEqual(['{"a":1}', '{"b":2}']);
+
+		// Deterministic sentinel-synchronized kill(): no lines after kill()
+		const linesAfterKill: string[] = [];
+		await new Promise<void>((resolve) => {
+			const s = nodeRexProcessAdapter.spawnEvents(process.execPath, [
+				"-e",
+				'process.stdout.write("READY\\npartial-without-newline"); setTimeout(() => {}, 5000);',
+			]);
+			s.onLine((line) => {
+				linesAfterKill.push(line);
+				if (line === "READY") {
+					s.kill();
+					queueMicrotask(resolve);
+				}
+			});
+		});
+		expect(linesAfterKill).toEqual(["READY"]);
+
+		// MAX_EVENT_LINE_BYTES overflow closes with event_line_too_large and terminates child
+		const overflowErr = await new Promise<string | undefined>((resolve) => {
+			const s = nodeRexProcessAdapter.spawnEvents(process.execPath, [
+				"-e",
+				'process.stdout.write("x".repeat(1024 * 1024 + 64)); setTimeout(() => {}, 5000);',
+			]);
+			s.onClose((_code, err) => resolve(err));
+		});
+		expect(overflowErr).toBe("event_line_too_large");
 	});
 
 	test("subscribes to session events via spawnEvents", () => {

@@ -13,14 +13,7 @@ export const PANE_SPAWN_PLACEMENTS = [
 
 export type PaneSpawnPlacement = (typeof PANE_SPAWN_PLACEMENTS)[number];
 
-const VALID_PLACEMENTS: Readonly<Record<PaneSpawnPlacement, true>> = {
-	"split-right": true,
-	"split-below": true,
-	"split-left": true,
-	"split-above": true,
-	window: true,
-	float: true,
-};
+const VALID_PLACEMENTS: ReadonlySet<string> = new Set(PANE_SPAWN_PLACEMENTS);
 
 export interface OmpRexConfig {
 	readonly sessionContext: boolean;
@@ -39,14 +32,16 @@ export const DEFAULT_CONFIG: OmpRexConfig = {
 };
 
 export function isValidPaneSpawnPlacement(value: unknown): value is PaneSpawnPlacement {
-	return typeof value === "string" && Object.hasOwn(VALID_PLACEMENTS, value);
+	return typeof value === "string" && VALID_PLACEMENTS.has(value);
 }
 
 export function resolveConfigPath(
 	env: Readonly<NodeJS.ProcessEnv> = process.env,
 	homeDir: string = os.homedir(),
 ): string {
-	const agentDir = env.PI_CODING_AGENT_DIR || path.join(homeDir, ".omp", "agent");
+	const rawAgentDir = env.PI_CODING_AGENT_DIR?.trim();
+	const agentDir =
+		rawAgentDir && rawAgentDir.length > 0 ? rawAgentDir : path.join(homeDir, ".omp", "agent");
 	return path.join(agentDir, "omp-rex", "config.json");
 }
 

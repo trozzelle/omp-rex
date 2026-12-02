@@ -11,6 +11,12 @@ function makeSessionEvent(inner: unknown): string {
 	});
 }
 
+async function flushAsync(turns = 6): Promise<void> {
+	for (let i = 0; i < turns; i++) {
+		await Promise.resolve();
+	}
+}
+
 describe("PaneWatcher", () => {
 	test("starts lazily on first tracked pane and stops when empty", () => {
 		const proc = createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout: "" }) });
@@ -141,7 +147,7 @@ describe("PaneWatcher", () => {
 				},
 			}),
 		);
-		await new Promise((r) => setTimeout(r, 10));
+		await flushAsync();
 		expect(notifications.some((n) => n.level === "warning" && n.msg.includes("tests"))).toBe(true);
 		expect(wakes).toHaveLength(1);
 		expect(wakes[0].content).toContain("AssertionError");
@@ -161,7 +167,7 @@ describe("PaneWatcher", () => {
 		expect(drained.some((d) => d.event.kind === "closed")).toBe(true);
 	});
 
-	test("respects per-pane wakeCooldownMs and reconnects with backoff on unexpected EOF", async () => {
+	test("respects per-pane wakeCooldownMs, doubles reconnect backoff, and resets backoff on healthy events", async () => {
 		const timers: Array<{ delay: number; fn: () => void }> = [];
 		const wakes: string[] = [];
 		let now = 10_000;
@@ -225,7 +231,7 @@ describe("PaneWatcher", () => {
 			},
 		});
 		proc.eventStreams[0].emitLine(errorLine);
-		await new Promise((r) => setTimeout(r, 10));
+		await flushAsync();
 		expect(wakes).toHaveLength(1);
 		expect(wakes[0]).toContain("boom");
 
@@ -243,7 +249,7 @@ describe("PaneWatcher", () => {
 			}),
 		);
 		proc.eventStreams[0].emitLine(errorLine);
-		await new Promise((r) => setTimeout(r, 10));
+		await flushAsync();
 		expect(wakes).toHaveLength(1);
 
 		// Clear again and fail after cooldown expires -> wakes again
@@ -260,26 +266,42 @@ describe("PaneWatcher", () => {
 			}),
 		);
 		proc.eventStreams[0].emitLine(errorLine);
-		await new Promise((r) => setTimeout(r, 10));
+		await flushAsync();
 		expect(wakes).toHaveLength(2);
-		// Unexpected EOF triggers reconnect timer
+
+		// Consecutive EOFs double backoff: 500 -> 1000
 		proc.eventStreams[0].emitClose(1);
 		expect(watcher.status()).toBe("reconnecting");
 		expect(timers[0].delay).toBe(500);
 		timers[0].fn();
-		await new Promise((r) => setTimeout(r, 10));
+		await flushAsync();
 		expect(proc.eventStreams).toHaveLength(2);
 		expect(watcher.status()).toBe("running");
+
+		proc.eventStreams[1].emitClose(1);
+		expect(timers[1].delay).toBe(1000);
+		timers[1].fn();
+		await flushAsync();
+		expect(proc.eventStreams).toHaveLength(3);
+
+		// Receiving a healthy event resets backoff back to 500ms
+		proc.eventStreams[2].emitLine(makeSessionEvent({ type: "session_heartbeat" }));
+		proc.eventStreams[2].emitClose(1);
+		expect(timers[2].delay).toBe(500);
 		watcher.stop();
 	});
 
-	test("cancels in-flight wake on stop(), guards stale stream lines, caps huge wake tails, and uses safe fences", async () => {
-		let resolveCapture!: (val: { ok: true; stdout: string }) => void;
+	test("cancels in-flight wakes on stop(), resetSession(), unwatch, or wakeOnFail=false, ignores stale streams, sanitizes headers, and falls back when capture fails", async () => {
+		let resolveCapture!: (val: { ok: true; stdout: string } | { ok: false; error: string }) => void;
 		const wakes: string[] = [];
 		const notifications: string[] = [];
+		let captureFailNext = false;
 		const proc = createMemoryRexProcessAdapter({
 			exec: (_bin, args) => {
 				if (args[0] === "capture") {
+					if (captureFailNext) {
+						return { ok: false, error: "capture_failed" };
+					}
 					return new Promise((resolve) => {
 						resolveCapture = resolve;
 					});
@@ -308,8 +330,53 @@ describe("PaneWatcher", () => {
 		watcher.setSessionId("session:s1");
 		watcher.sync();
 
-		// Trigger wake, then stop watcher before captureBlock resolves -> wake must not fire
+		// 1. In-flight program_status_changed wake cancelled when wakeOnFail toggled off (--no-wake)
 		proc.eventStreams[0].emitLine(
+			makeSessionEvent({
+				type: "block_event",
+				payload: {
+					block_id: "block:o1",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_changed",
+					payload: { record: { state: "error", msg: "first" } },
+				},
+			}),
+		);
+		registry.upsertWatched({ blockId: "block:o1", label: "build", wakeOnFail: false, createdAt: 2 });
+		resolveCapture({ ok: true, stdout: "late output\n" });
+		await flushAsync();
+		expect(wakes).toHaveLength(0);
+
+		// 2. Re-enable wakeOnFail, trigger program_status_changed, unwatch before capture resolves -> cancelled
+		registry.recordProgramStatus("block:o1", null, 3);
+		registry.upsertWatched({ blockId: "block:o1", label: "build", wakeOnFail: true, createdAt: 4 });
+		proc.eventStreams[0].emitLine(
+			makeSessionEvent({
+				type: "block_event",
+				payload: {
+					block_id: "block:o1",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_changed",
+					payload: { record: { state: "error", msg: "second" } },
+				},
+			}),
+		);
+		registry.remove("block:o1");
+		resolveCapture({ ok: true, stdout: "unwatched output\n" });
+		await flushAsync();
+		expect(wakes).toHaveLength(0);
+
+		// 3. Re-add pane, trigger child_exited wake, call resetSession() before capture resolves -> cancelled
+		registry.addOwned({
+			blockId: "block:o1",
+			label: "build",
+			placement: "split-right",
+			wakeOnFail: true,
+			createdAt: 5,
+		});
+		watcher.sync();
+		const streamBeforeSwitch = proc.eventStreams[proc.eventStreams.length - 1];
+		streamBeforeSwitch.emitLine(
 			makeSessionEvent({
 				type: "block_event",
 				payload: {
@@ -320,17 +387,88 @@ describe("PaneWatcher", () => {
 				},
 			}),
 		);
-		watcher.stop();
-		resolveCapture({ ok: true, stdout: "late output\n" });
-		await Promise.resolve();
-		await Promise.resolve();
+		watcher.resetSession();
+		resolveCapture({ ok: true, stdout: "session A output\n" });
+		await flushAsync();
 		expect(wakes).toHaveLength(0);
 
-		// Verify wake output capping, backtick fence safety, and companion-pane wording
+		// 4. setSessionId while running replaces stream; stale old stream lines are ignored
+		watcher.sync();
+		const oldStream = proc.eventStreams[proc.eventStreams.length - 1];
+		watcher.setSessionId("session:s2");
+		expect(oldStream.killed).toBe(true);
+		expect(proc.eventStreams[proc.eventStreams.length - 1].args).toContain("session:s2");
+		const notifCountBeforeStale = notifications.length;
+		// Force-invoke stale listener even if stream wasn't marked closed by bypassing emitLine check?
+		// Test stale-stream guard directly using a custom port stream that emits after kill().
+		oldStream.emitLine(
+			makeSessionEvent({
+				type: "block_event",
+				payload: {
+					block_id: "block:o1",
+					creator_name: "com.superlogical.terminal",
+					name: "child_exited",
+					payload: { exit_code: 9 },
+				},
+			}),
+		);
+		expect(notifications).toHaveLength(notifCountBeforeStale);
+
+		// 5. captureBlock failure still wakes with sanitized header (no newlines/control chars)
+		captureFailNext = true;
+		registry.addOwned({
+			blockId: "block:o2",
+			label: "bad\nlabel\x1b[31m",
+			placement: "split-right",
+			wakeOnFail: true,
+			createdAt: 6,
+		});
+		proc.eventStreams[proc.eventStreams.length - 1].emitLine(
+			makeSessionEvent({
+				type: "block_event",
+				payload: {
+					block_id: "block:o2",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_changed",
+					payload: {
+						record: {
+							state: "error",
+							msg: `boom\nINJECTED\x1b[2J ${"x".repeat(300)}`,
+						},
+					},
+				},
+			}),
+		);
+		await flushAsync();
+		expect(wakes).toHaveLength(1);
+		expect(wakes[0]).not.toContain("\n");
+		expect(wakes[0]).not.toContain("\x1b");
+		expect(wakes[0].length).toBeLessThan(320);
+
+		// 6. stop() cancels in-flight wake
+		captureFailNext = false;
+		proc.eventStreams[proc.eventStreams.length - 1].emitLine(
+			makeSessionEvent({
+				type: "block_event",
+				payload: {
+					block_id: "block:o1",
+					creator_name: "com.superlogical.terminal",
+					name: "child_exited",
+					payload: { exit_code: 2 },
+				},
+			}),
+		);
+		watcher.stop();
+		resolveCapture({ ok: true, stdout: "late after stop\n" });
+		await flushAsync();
+		expect(wakes).toHaveLength(1);
+
+		// 7. Wake output capping, backtick fence safety, and companion-pane wording
 		const wakes2: string[] = [];
 		const hugeLine = `${"x".repeat(20_000)}\n\`\`\`\ninjected\n\`\`\`\n`;
 		const proc2 = createMemoryRexProcessAdapter({
-			exec: (_bin, args) => (args[0] === "capture" ? { ok: true, stdout: hugeLine } : { ok: true, stdout: "" }),
+			exec: (_bin, args) =>
+				args[0] === "capture" ? { ok: true, stdout: hugeLine } : { ok: true, stdout: "" },
 		});
 		const reg2 = createPaneRegistry("block:self");
 		reg2.addOwned({
@@ -361,7 +499,7 @@ describe("PaneWatcher", () => {
 				},
 			}),
 		);
-		await new Promise((r) => setTimeout(r, 10));
+		await flushAsync();
 		expect(wakes2).toHaveLength(1);
 		expect(wakes2[0]).toContain('Rex companion pane "dev"');
 		expect(wakes2[0]).toContain("````");
@@ -369,7 +507,52 @@ describe("PaneWatcher", () => {
 		w2.stop();
 	});
 
-	test("reconcileAfterReconnect prunes dead panes without pruning concurrently spawned panes", async () => {
+	test("ignores lines emitted from a replaced stream even if the underlying handle still fires", () => {
+		const lineHandlers: Array<(line: string) => void> = [];
+		const notifications: string[] = [];
+		const rex = {
+			subscribeSessionEvents: () => ({
+				onLine(cb: (line: string) => void) {
+					lineHandlers.push(cb);
+				},
+				onClose() {},
+				kill() {},
+			}),
+			captureBlock: async () => ({ ok: true as const, text: "" }),
+			listBlocks: async () => ({ ok: true as const, blocks: [] }),
+		};
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({ blockId: "block:o1", label: "dev", placement: "split-right", createdAt: 1 });
+		const watcher = createPaneWatcher({
+			rex,
+			registry,
+			wakeCooldownMs: 0,
+			notify: (m) => notifications.push(m),
+			wake: () => {},
+			persist: () => {},
+		});
+		watcher.setSessionId("session:s1");
+		watcher.sync();
+		watcher.setSessionId("session:s2");
+		expect(lineHandlers).toHaveLength(2);
+
+		// Stale stream 0 emits an event after stream 1 became active -> must be ignored
+		lineHandlers[0](
+			makeSessionEvent({
+				type: "block_event",
+				payload: {
+					block_id: "block:o1",
+					creator_name: "com.superlogical.terminal",
+					name: "child_exited",
+					payload: { exit_code: 1 },
+				},
+			}),
+		);
+		expect(notifications).toHaveLength(0);
+		watcher.stop();
+	});
+
+	test("reconcileAfterReconnect prunes dead panes without pruning concurrently spawned panes and aborts on resetSession()", async () => {
 		const timers: Array<{ delay: number; fn: () => void }> = [];
 		let resolveList!: (val: { ok: true; stdout: string }) => void;
 		const proc = createMemoryRexProcessAdapter({
@@ -409,9 +592,17 @@ describe("PaneWatcher", () => {
 
 		// Stale listBlocks response returns neither block:dead1 nor block:fresh2
 		resolveList({ ok: true, stdout: JSON.stringify({ blocks: [] }) });
-		await new Promise((r) => setTimeout(r, 10));
+		await flushAsync();
 
 		expect(registry.has("block:dead1")).toBe(false);
+		expect(registry.has("block:fresh2")).toBe(true);
+
+		// Another reconnect followed by resetSession() cancels stale reconcileAfterReconnect
+		proc.eventStreams[1].emitClose(1);
+		timers[1].fn();
+		watcher.resetSession();
+		resolveList({ ok: true, stdout: JSON.stringify({ blocks: [] }) });
+		await flushAsync();
 		expect(registry.has("block:fresh2")).toBe(true);
 		watcher.stop();
 	});

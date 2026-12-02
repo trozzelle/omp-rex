@@ -133,22 +133,34 @@ describe("/rex commands", () => {
 		expect(res.message).toContain("UNTRUSTED (no_rule)");
 	});
 
-	test("provides subcommand and multi-token completions preserving leading prefix", () => {
+	test("provides subcommand and multi-token completions preserving leading prefix and excluding conflicts", () => {
 		const reg = createPaneRegistry("block:self");
 		reg.upsertWatched({ blockId: "block:01a2-sib111", label: "tests", createdAt: 1 });
 
 		const subs = getRexArgumentCompletions("wa");
 		expect(subs?.map((s) => s.value)).toContain("watch");
 
+		// Must NOT suggest flags in the <target> slot
+		expect(getRexArgumentCompletions("watch -")).toBeNull();
+		expect(getRexArgumentCompletions("watch ")).toBeNull();
+
 		const flags = getRexArgumentCompletions("watch abc --w");
 		expect(flags?.map((f) => f.value)).toEqual(["watch abc --writable", "watch abc --wake"]);
 		expect(flags?.map((f) => f.label)).toEqual(["--writable", "--wake"]);
+
+		// Mutually exclusive flags are suppressed
+		const afterWritable = getRexArgumentCompletions("watch abc --writable ");
+		expect(afterWritable?.map((f) => f.label)).toEqual(["--wake", "--no-wake"]);
+		const afterWake = getRexArgumentCompletions("watch abc --wake ");
+		expect(afterWake?.map((f) => f.label)).toEqual(["--writable", "--readonly"]);
 
 		const unwatch = getRexArgumentCompletions("unwatch te", reg);
 		expect(unwatch?.map((u) => u.value)).toEqual(["unwatch sib111"]);
 
 		const rule = getRexArgumentCompletions("rule full --w");
 		expect(rule?.map((r) => r.value)).toEqual(["rule full --write"]);
+		const ruleAfterFull = getRexArgumentCompletions("rule full ");
+		expect(ruleAfterFull?.map((r) => r.label)).toEqual(["--write"]);
 	});
 
 	test("fails closed on unknown/conflicting watch flags and preserves concurrently spawned panes during /rex clean", async () => {
@@ -222,5 +234,122 @@ describe("/rex commands", () => {
 		expect(cleanRes.level).toBe("info");
 		expect(registry.has("block:01a2-own111")).toBe(false);
 		expect(registry.has("block:01a2-new222")).toBe(true);
+	});
+
+	test("covers /rex rule, watch refusals/owned wake toggles, unwatch owned refusal, clean failure, and panes untracked siblings", async () => {
+		let closeShouldFail = false;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:self",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-own111",
+									label: "dev",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-sib222",
+									label: "logs",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-web333",
+									label: "docs",
+									creator_name: "com.superlogical.browser",
+									flavor: "browser",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "call" && args[4] === "process") {
+					return { ok: true, stdout: JSON.stringify({ foreground: null, last_exit: null }) };
+				}
+				if (args[0] === "block" && args[1] === "call" && args[4] === "ports") {
+					return { ok: true, stdout: JSON.stringify({ status: "ok", ports: [] }) };
+				}
+				if (args[0] === "block" && args[1] === "close" && closeShouldFail) {
+					return { ok: false, error: "server_down" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-own111",
+			label: "dev",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		const rex = createRexClient({
+			processPort: proc,
+			execPath: "/Users/u/.local/bin/omp",
+			homeDir: "/tmp/omp-rex-nonexistent-home-dir",
+		});
+		const deps = {
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		};
+
+		// /rex rule variants and validation
+		const ruleFull = await runRexCommand("rule", deps);
+		expect(ruleFull.level).toBe("info");
+		expect(ruleFull.message).toContain("flags = {");
+		const ruleMin = await runRexCommand("rule minimal", deps);
+		expect(ruleMin.level).toBe("info");
+		expect(ruleMin.message).not.toContain("flags = {");
+		const ruleBoth = await runRexCommand("rule full minimal", deps);
+		expect(ruleBoth.level).toBe("warning");
+		const ruleUnknown = await runRexCommand("rule bogus", deps);
+		expect(ruleUnknown.level).toBe("warning");
+
+		// /rex panes lists untracked sibling terminal (excluding non-terminal browser block)
+		const panesRes = await runRexCommand("panes", deps);
+		expect(panesRes.message).toContain("sib222");
+		expect(panesRes.message).not.toContain("web333");
+
+		// /rex watch toggles wake on owned pane and refuses self / non-terminal / conflicting wake flags
+		const wakeOn = await runRexCommand("watch own111 --wake", deps);
+		expect(wakeOn.level).toBe("info");
+		expect(registry.get("block:01a2-own111")?.wakeOnFail).toBe(true);
+		const wakeOff = await runRexCommand("watch own111 --no-wake", deps);
+		expect(wakeOff.level).toBe("info");
+		expect(registry.get("block:01a2-own111")?.wakeOnFail).toBe(false);
+
+		expect((await runRexCommand("watch block:self", deps)).level).toBe("warning");
+		expect((await runRexCommand("watch web333", deps)).level).toBe("warning");
+		expect((await runRexCommand("watch sib222 --wake --no-wake", deps)).level).toBe("warning");
+
+		// /rex unwatch refuses owned panes with standardized pane ref
+		const unwatchOwned = await runRexCommand("unwatch own111", deps);
+		expect(unwatchOwned.level).toBe("warning");
+		expect(unwatchOwned.message).toContain('"dev" [own111]');
+
+		// /rex clean failure preserves owned panes in registry
+		closeShouldFail = true;
+		const cleanFail = await runRexCommand("clean", deps);
+		expect(cleanFail.level).toBe("error");
+		expect(registry.has("block:01a2-own111")).toBe(true);
 	});
 });

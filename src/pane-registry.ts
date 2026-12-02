@@ -1,5 +1,6 @@
 import { isValidPaneSpawnPlacement, type PaneSpawnPlacement } from "./config.ts";
 import {
+	REX_TERMINAL_CREATOR,
 	asRecord,
 	type RexBlockInfo,
 	type RexClient,
@@ -9,7 +10,7 @@ import {
 } from "./rex.ts";
 
 export const PANES_ENTRY_TYPE = "omp-rex:panes";
-export const MAX_UNREAD_EVENTS_PER_PANE = 10;
+const MAX_UNREAD_EVENTS_PER_PANE = 10;
 const MAX_ORPHANED_EVENTS = 30;
 const MIN_SUFFIX_TARGET_LEN = 4;
 const INTERACTIVE_SHELLS: Readonly<Record<string, true>> = {
@@ -30,11 +31,6 @@ const INTERACTIVE_SHELLS: Readonly<Record<string, true>> = {
 
 export type PaneRole = "owned" | "watched";
 export type PanePlacement = PaneSpawnPlacement | "existing";
-
-export type PanePortInfo = RexListeningPort;
-export type PaneForegroundInfo = RexForegroundProcess;
-export type PaneProgramStatusInfo = RexProgramStatus;
-
 export interface PaneExitInfo {
 	readonly exitCode: number;
 	readonly error?: string;
@@ -64,9 +60,9 @@ export interface PaneEntry {
 	readonly createdAt: number;
 	readonly state: "running" | "exited";
 	readonly lastExit?: PaneExitInfo;
-	readonly foreground?: PaneForegroundInfo | null;
-	readonly programStatus?: PaneProgramStatusInfo | null;
-	readonly ports: readonly PanePortInfo[];
+	readonly foreground?: RexForegroundProcess | null;
+	readonly programStatus?: RexProgramStatus | null;
+	readonly ports: readonly RexListeningPort[];
 	readonly unreadEvents: readonly PaneEventRecord[];
 }
 
@@ -126,34 +122,40 @@ export interface PaneRegistry {
 	remove(blockId: string): PaneEntry | undefined;
 	recordClosed(blockId: string, at: number): PaneEntry | undefined;
 	clear(): void;
-	clearOwned(): readonly PaneEntry[];
 	resolveTarget(target: string): TargetResolution;
 	canRead(blockId: string): boolean;
 	canWrite(blockId: string): boolean;
 	canClose(blockId: string): boolean;
 	recordExit(blockId: string, exit: PaneExitInfo): PaneEventRecord | null;
+	hydrateExit(blockId: string, exit: PaneExitInfo): void;
 	recordForeground(
 		blockId: string,
-		foreground: PaneForegroundInfo | null,
+		foreground: RexForegroundProcess | null,
 		at: number,
 	): PaneEventRecord | null;
 	recordProgramStatus(
 		blockId: string,
-		status: PaneProgramStatusInfo | null,
+		status: RexProgramStatus | null,
 		at: number,
 	): PaneEventRecord | null;
-	recordPorts(blockId: string, ports: readonly PanePortInfo[]): void;
+	recordPorts(blockId: string, ports: readonly RexListeningPort[]): void;
 	drainUnreadEvents(): readonly DrainedPaneEvent[];
 	toPersistedEntry(sessionId: string): PersistedPanesEntryV1;
 	reconcileFromPersisted(
 		persisted: PersistedPanesEntryV1,
 		liveBlocks: readonly RexBlockInfo[],
+		options?: { readonly preserveExisting?: boolean },
 	): ReconcileResult;
 }
 export function shortBlockId(blockId: string): string {
 	const cleaned = blockId.replace(/^block:/, "");
 	return cleaned.length <= 6 ? cleaned : cleaned.slice(-6);
 }
+
+export function formatPaneRef(label: string, blockId: string): string {
+	return `"${label}" [${shortBlockId(blockId)}]`;
+}
+
 export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
 	const mode = entry.writable ? "rw" : "ro";
 	const wake = entry.wakeOnFail ? ", wake" : "";
@@ -170,6 +172,22 @@ export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
 	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${entry.role}, ${mode}${wake}, ${state}${ports})`;
 }
 
+export function getUntrackedSiblingTerminals(
+	blocks: readonly RexBlockInfo[],
+	selfBlockId: string | null,
+	registry: PaneRegistry,
+): RexBlockInfo[] {
+	return blocks.filter(
+		(b) =>
+			b.blockId !== selfBlockId &&
+			!registry.has(b.blockId) &&
+			b.creatorName === REX_TERMINAL_CREATOR,
+	);
+}
+
+export function formatSiblingTerminalSummary(block: RexBlockInfo, indent = ""): string {
+	return `${indent}- ${block.label || "(unlabeled)"} [${shortBlockId(block.blockId)}] (${block.blockId})`;
+}
 export function resolveBlockTarget<T extends { readonly blockId: string; readonly label: string }>(
 	target: string,
 	items: readonly T[],
@@ -221,7 +239,12 @@ export async function refreshPaneMetadata(
 		rex.queryBlockProcess(blockId, signal),
 		rex.queryBlockPorts(blockId, signal),
 	]);
-	if (procRes.ok) registry.recordForeground(blockId, procRes.foreground, at);
+	if (procRes.ok) {
+		registry.recordForeground(blockId, procRes.foreground, at);
+		if (procRes.lastExit && procRes.foreground === null) {
+			registry.hydrateExit(blockId, { ...procRes.lastExit, at });
+		}
+	}
 	if (portsRes.ok) registry.recordPorts(blockId, portsRes.ports);
 }
 
@@ -357,16 +380,6 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			entries.clear();
 			orphanedEvents = [];
 		},
-		clearOwned(): readonly PaneEntry[] {
-			const removed: PaneEntry[] = [];
-			for (const [id, entry] of entries.entries()) {
-				if (entry.role === "owned") {
-					removed.push(entry);
-					entries.delete(id);
-				}
-			}
-			return removed;
-		},
 
 		resolveTarget(target: string): TargetResolution {
 			const res = resolveBlockTarget(
@@ -414,9 +427,20 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			return event;
 		},
 
+		hydrateExit(blockId: string, exit: PaneExitInfo): void {
+			const prev = entries.get(blockId);
+			if (!prev || prev.state === "exited") return;
+			entries.set(blockId, {
+				...prev,
+				state: "exited",
+				lastExit: exit,
+				programStatus: null,
+			});
+		},
+
 		recordForeground(
 			blockId: string,
-			foreground: PaneForegroundInfo | null,
+			foreground: RexForegroundProcess | null,
 			at: number,
 		): PaneEventRecord | null {
 			const prev = entries.get(blockId);
@@ -443,7 +467,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 
 		recordProgramStatus(
 			blockId: string,
-			status: PaneProgramStatusInfo | null,
+			status: RexProgramStatus | null,
 			at: number,
 		): PaneEventRecord | null {
 			const prev = entries.get(blockId);
@@ -470,7 +494,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			return event;
 		},
 
-		recordPorts(blockId: string, ports: readonly PanePortInfo[]): void {
+		recordPorts(blockId: string, ports: readonly RexListeningPort[]): void {
 			const prev = entries.get(blockId);
 			if (!prev) return;
 			entries.set(blockId, { ...prev, ports: [...ports] });
@@ -511,10 +535,13 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		reconcileFromPersisted(
 			persisted: PersistedPanesEntryV1,
 			liveBlocks: readonly RexBlockInfo[],
+			options?: { readonly preserveExisting?: boolean },
 		): ReconcileResult {
 			const liveMap = new Map<string, RexBlockInfo>(liveBlocks.map((b) => [b.blockId, b]));
-			entries.clear();
-			orphanedEvents = [];
+			if (!options?.preserveExisting) {
+				entries.clear();
+				orphanedEvents = [];
+			}
 			const restored: string[] = [];
 			const pruned: string[] = [];
 
@@ -526,6 +553,9 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				const live = liveMap.get(item.blockId);
 				if (!live) {
 					pruned.push(item.blockId);
+					continue;
+				}
+				if (options?.preserveExisting && entries.has(item.blockId)) {
 					continue;
 				}
 				entries.set(item.blockId, {
