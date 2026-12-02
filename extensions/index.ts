@@ -410,6 +410,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 						watcher.suppressBlockEvents(blockId, suppressOpts),
 					subscribeBlockEvents: (blockId, listener) =>
 						watcher.subscribeBlockEvents(blockId, listener),
+					recordProbedStatus: (blockId, status) => watcher.recordProbedStatus(blockId, status),
 					ompBinPath: resolveOmpBinPath(options.execPath ?? process.execPath),
 					env,
 					nowMs,

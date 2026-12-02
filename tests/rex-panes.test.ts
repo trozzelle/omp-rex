@@ -953,7 +953,7 @@ describe("RexClient pane and event operations", () => {
 		expect(await rex.listSessions()).toEqual({ ok: false, error: "rex_timeout" });
 	});
 
-	test("queryBlockProgramStatus parses root and child records, validates IDs, and rejects malformed responses", async () => {
+	test("queryBlockProgramStatus picks the root record over child records, validates IDs, and rejects malformed responses", async () => {
 		let mode: "rootAndChild" | "empty" | "childOnly" | "malformed" | "badJson" | "error" =
 			"rootAndChild";
 		const proc = createMemoryRexProcessAdapter({
@@ -1019,23 +1019,6 @@ describe("RexClient pane and event operations", () => {
 		const res = await rex.queryBlockProgramStatus("session:s1", "block:b1");
 		expect(res).toEqual({
 			ok: true,
-			records: [
-				{
-					state: "working",
-					id: "worker-1",
-					app: "omp",
-					kind: "subagent",
-					title: "Worker 1",
-					progress: 40,
-				},
-				{
-					state: "waiting",
-					app: "omp",
-					message: "Waiting for worker",
-					updatedAt: "2026-12-02T15:05:00Z",
-					owner: { pid: 99, name: "omp" },
-				},
-			],
 			root: {
 				state: "waiting",
 				app: "omp",
@@ -1054,14 +1037,12 @@ describe("RexClient pane and event operations", () => {
 		mode = "empty";
 		expect(await rex.queryBlockProgramStatus("session:s1", "block:b1")).toEqual({
 			ok: true,
-			records: [],
 			root: null,
 		});
 
 		mode = "childOnly";
 		expect(await rex.queryBlockProgramStatus("session:s1", "block:b1")).toEqual({
 			ok: true,
-			records: [{ state: "working", id: "worker-1" }],
 			root: null,
 		});
 

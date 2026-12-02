@@ -93,7 +93,10 @@ export interface RexSpawnOptions {
 	readonly focus?: boolean;
 	readonly keepOpen?: boolean;
 	readonly shell?: "login" | "interactive" | "none";
-	/** Extra terminal environment, passed as `--env NAME=VALUE`. Saved with the terminal: never secrets. */
+	/**
+	 * Extra terminal environment, passed as `--env NAME=VALUE` (check `supportsSpawnEnv` first:
+	 * older CLIs reject the flag). Saved with the terminal: never secrets.
+	 */
 	readonly env?: Readonly<Record<string, string>>;
 }
 
@@ -204,12 +207,9 @@ export interface RexProgramStatus {
 	readonly owner?: RexProgramStatusOwner;
 }
 
+/** Only the root record (absent or empty `id`) is returned; child records are not consumed. */
 export type RexBlockProgramStatusResult =
-	| {
-			readonly ok: true;
-			readonly records: readonly RexProgramStatus[];
-			readonly root: RexProgramStatus | null;
-	  }
+	| { readonly ok: true; readonly root: RexProgramStatus | null }
 	| { readonly ok: false; readonly error: string };
 
 export type RexSessionEvent =
@@ -647,10 +647,16 @@ export function sanitizeRexLabel(raw: string): string | null {
 const REX_VERSION_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?(?:\+.*)?$/;
 const REX_PREVIEW_RE = /^preview\.(\d+)$/;
 
-export function supportsResumeEnvRules(
+/**
+ * True when the server is at least `0.1.0-preview.<minPreview>`, or reports `minApiRevision`
+ * (a revision known to postdate that preview) or newer.
+ */
+function isRexServerAtLeast(
 	status: Pick<RexServerStatus, "rexVersion" | "apiRevision">,
+	minPreview: number,
+	minApiRevision: number,
 ): boolean {
-	if (typeof status.apiRevision === "number" && status.apiRevision >= 30) {
+	if (typeof status.apiRevision === "number" && status.apiRevision >= minApiRevision) {
 		return true;
 	}
 	const match = REX_VERSION_RE.exec(status.rexVersion.trim());
@@ -666,7 +672,22 @@ export function supportsResumeEnvRules(
 	if (prerelease === undefined) return true;
 	const previewMatch = REX_PREVIEW_RE.exec(prerelease);
 	if (!previewMatch) return false;
-	return Number(previewMatch[1]) >= 27;
+	return Number(previewMatch[1]) >= minPreview;
+}
+
+/** Resume trust rules accept `env` keep rules from Rex Server 0.1.0-preview.27 (API revision 30). */
+export function supportsResumeEnvRules(
+	status: Pick<RexServerStatus, "rexVersion" | "apiRevision">,
+): boolean {
+	return isRexServerAtLeast(status, 27, 30);
+}
+
+/**
+ * `rex run`/`rex split` accept `--env NAME=VALUE` from 0.1.0-preview.26. That release's API
+ * revision is not pinned here, so only preview.27's revision 30 counts on its own.
+ */
+export function supportsSpawnEnv(status: Pick<RexServerStatus, "rexVersion" | "apiRevision">): boolean {
+	return isRexServerAtLeast(status, 26, 30);
 }
 
 // omp may run from source under a JS runtime; its execPath is then the runtime, not omp.
@@ -1857,13 +1878,15 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			if (!obj || !Array.isArray(obj.records)) {
 				return { ok: false, error: "invalid_program_status_response" };
 			}
-			const records: RexProgramStatus[] = [];
+			let root: RexProgramStatus | null = null;
 			for (const entry of obj.records) {
 				const parsed = parseProgramStatus(entry);
-				if (parsed) records.push(parsed);
+				if (parsed && !parsed.id) {
+					root = parsed;
+					break;
+				}
 			}
-			const root = records.find((r) => !r.id) ?? null;
-			return { ok: true, records, root };
+			return { ok: true, root };
 		},
 
 		subscribeSessionEvents(sessionId: string): RexEventStreamHandle {

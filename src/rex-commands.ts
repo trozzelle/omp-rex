@@ -10,7 +10,7 @@ import {
 	type PaneRegistry,
 } from "./pane-registry.ts";
 import type { ReleaseBlockSuppression, WatcherStatus } from "./pane-watcher.ts";
-import { formatAgentRadar, scanAgents } from "./rex-agents.ts";
+import { formatAgentRadar, listBlocksForSessions, scanAgents } from "./rex-agents.ts";
 import {
 	REX_TERMINAL_CREATOR,
 	isValidRexBlock,
@@ -60,7 +60,6 @@ export interface RexCommandDeps {
 const SUBCOMMANDS = ["status", "panes", "agents", "focus", "watch", "unwatch", "clean", "rule"] as const;
 const AGENTS_FLAGS = ["--all", "--blocked", "--self"] as const;
 const AGENTS_FLAG_SET: ReadonlySet<string> = new Set(AGENTS_FLAGS);
-const AGENTS_CONFLICTS: Readonly<Record<string, string>> = {};
 const WATCH_FLAGS = ["--writable", "--readonly", "--wake", "--no-wake"] as const;
 const WATCH_FLAG_SET: ReadonlySet<string> = new Set(WATCH_FLAGS);
 const WATCH_CONFLICTS: Readonly<Record<string, string>> = {
@@ -122,13 +121,7 @@ export function getRexArgumentCompletions(
 	const withPrefix = (candidate: string): string => `${leadingPrefix} ${candidate}`;
 
 	if (sub === "agents") {
-		return completeExclusiveOptions(
-			AGENTS_FLAGS,
-			AGENTS_CONFLICTS,
-			leadingTokens.slice(1),
-			current,
-			withPrefix,
-		);
+		return completeExclusiveOptions(AGENTS_FLAGS, {}, leadingTokens.slice(1), current, withPrefix);
 	}
 
 	if (sub === "watch") {
@@ -368,11 +361,11 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 	const sessions = await deps.rex.listSessions();
 	if (sessions.ok) {
 		const others = sessions.sessions.filter((s) => s.sessionId !== currentSessionId);
-		const listedOthers = await Promise.all(others.map((s) => deps.rex.listBlocks(s.sessionId)));
+		const listed = await listBlocksForSessions(deps.rex, others);
 		const blocks: RexBlockInfo[] = [];
-		for (const listed of listedOthers) {
-			if (listed.ok) blocks.push(...listed.blocks);
-			else listErrors.push(listed.error);
+		for (const { res } of listed.listings) {
+			if (res.ok) blocks.push(...res.blocks);
+			else listErrors.push(res.error);
 		}
 		const matched = resolveBlockTarget(target, blocks, notFound);
 		if (matched.ok) return { ok: true, blockId: matched.item.blockId, label: matched.item.label || null };

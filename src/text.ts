@@ -7,11 +7,15 @@ export interface TailBoundedOutput {
 }
 
 const ANSI_ESCAPE_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+// Format characters (bidi overrides, zero-width spaces/joiners) render invisibly or reorder text.
+const FORMAT_CHAR_RE = /\p{Cf}+/gu;
 
+/** One display line from untrusted text: escapes, C0/C1 controls, and format characters removed. */
 export function sanitizeSingleLine(raw: string, maxChars = 160): string {
 	const cleaned = raw
 		.replace(ANSI_ESCAPE_RE, " ")
-		.replace(/[\x00-\x1f\x7f]+/g, " ")
+		.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")
+		.replace(FORMAT_CHAR_RE, "")
 		.replace(/\s+/g, " ")
 		.trim();
 	if (cleaned.length <= maxChars) return cleaned;

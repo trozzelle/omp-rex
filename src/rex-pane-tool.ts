@@ -21,13 +21,9 @@ import {
 } from "./pane-registry.ts";
 import {
 	WAIT_FOR_MODES,
-	applyWaitResult,
-	autoClosePane,
-	captureBoundedTail,
 	removeClosedBlock,
 	resolveWaitFor,
 	runPaneWait,
-	waitForPaneExit,
 	type PaneWaitReport,
 	type PaneWaitTimers,
 	type WaitForMode,
@@ -38,34 +34,39 @@ import type {
 	SuppressBlockEventsOptions,
 } from "./pane-watcher.ts";
 import {
-	AGENT_RADAR_SCOPES,
-	AGENT_RADAR_STATES,
 	WORKER_APPROVAL_MODES,
 	WORKER_THINKING_LEVELS,
 	buildOmpWorkerCommand,
+	parseOmpWorkerOptions,
+	pickWorkerEnv,
+	type WorkerApprovalMode,
+	type WorkerThinkingLevel,
+} from "./omp-worker.ts";
+import {
+	AGENT_RADAR_SCOPES,
+	AGENT_RADAR_STATES,
 	formatAgentRadar,
 	isValidAgentRadarScope,
 	isValidAgentRadarStateFilter,
-	parseOmpWorkerOptions,
 	scanAgents,
 	type AgentRadarScope,
 	type AgentRadarStateFilter,
-	type WorkerApprovalMode,
-	type WorkerThinkingLevel,
 } from "./rex-agents.ts";
-import { asRecord, resolveOmpBinPath, type RexBlockInfo, type RexClient } from "./rex.ts";
+import {
+	asRecord,
+	resolveOmpBinPath,
+	supportsSpawnEnv,
+	type RexBlockInfo,
+	type RexClient,
+	type RexProgramStatus,
+} from "./rex.ts";
 import { formatBoundedCapture, sanitizeSingleLine } from "./text.ts";
-
-export type { WaitForMode } from "./pane-wait.ts";
+import { clearUnrefTimer, setUnrefTimer } from "./timers.ts";
 
 const SHELL_MODES = ["login", "interactive", "none"] as const;
 type ShellMode = (typeof SHELL_MODES)[number];
 const VALID_SHELL_MODES: ReadonlySet<string> = new Set(SHELL_MODES);
 const VALID_WAIT_FOR_MODES: ReadonlySet<string> = new Set(WAIT_FOR_MODES);
-
-// Non-secret variables that select which omp profile and data dir a worker uses. Rex saves
-// `--env` values with the terminal, so credentials must come from the login shell instead.
-const WORKER_ENV_NAMES = ["OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR"] as const;
 
 export interface RexPaneToolParams {
 	readonly action:
@@ -152,6 +153,7 @@ export interface RexPaneToolDeps {
 		| "queryBlockProcess"
 		| "queryBlockPorts"
 		| "queryBlockProgramStatus"
+		| "queryServerStatus"
 	>;
 	readonly registry: PaneRegistry;
 	readonly config: OmpRexConfig;
@@ -167,6 +169,8 @@ export interface RexPaneToolDeps {
 	) => ReleaseBlockSuppression;
 	/** The pane watcher's event tap; status waits depend on it. */
 	readonly subscribeBlockEvents: (blockId: string, listener: BlockEventListener) => () => void;
+	/** The pane watcher's status sink for statuses a status wait probes. */
+	readonly recordProbedStatus: (blockId: string, status: RexProgramStatus | null) => void;
 	readonly ompBinPath?: string;
 	/** Source for the omp profile variables forwarded to workers (defaults to process.env). */
 	readonly env?: Readonly<Record<string, string | undefined>>;
@@ -331,19 +335,22 @@ function validatePlacementArgs(
 	};
 }
 
-interface WaitArgs {
-	readonly waitFor: WaitForMode;
+interface WaitOutputArgs {
 	readonly timeoutSeconds?: number;
 	readonly lines?: number;
 	readonly includeOutput: boolean;
-	readonly stopOnBlocked: boolean;
 	readonly closeOnExit?: boolean;
 }
 
-function validateWaitArgs(
+interface WaitArgs extends WaitOutputArgs {
+	readonly waitFor: WaitForMode;
+	readonly stopOnBlocked: boolean;
+}
+
+function validateWaitOutputArgs(
 	raw: Record<string, unknown>,
 	action: "wait" | "worker" | "handoff",
-): Validated<WaitArgs> {
+): Validated<WaitOutputArgs> {
 	if (!isOptionalFiniteNumber(raw.timeoutSeconds)) {
 		return invalid(`${action} timeoutSeconds must be a finite number.`);
 	}
@@ -351,6 +358,21 @@ function validateWaitArgs(
 	if (!isOptionalBoolean(raw.includeOutput)) {
 		return invalid(`${action} includeOutput must be a boolean.`);
 	}
+	if (!isOptionalBoolean(raw.closeOnExit)) return invalid(`${action} closeOnExit must be a boolean.`);
+	return {
+		ok: true,
+		value: {
+			timeoutSeconds: raw.timeoutSeconds,
+			lines: raw.lines,
+			includeOutput: raw.includeOutput !== false,
+			closeOnExit: raw.closeOnExit,
+		},
+	};
+}
+
+function validateWaitArgs(raw: Record<string, unknown>, action: "wait" | "worker"): Validated<WaitArgs> {
+	const output = validateWaitOutputArgs(raw, action);
+	if (!output.ok) return output;
 	if (raw.waitFor !== undefined && !isValidWaitForMode(raw.waitFor)) {
 		return invalid(
 			`Invalid ${action} waitFor "${String(raw.waitFor)}". Expected one of: ${WAIT_FOR_MODES.join(", ")}.`,
@@ -359,16 +381,12 @@ function validateWaitArgs(
 	if (!isOptionalBoolean(raw.stopOnBlocked)) {
 		return invalid(`${action} stopOnBlocked must be a boolean.`);
 	}
-	if (!isOptionalBoolean(raw.closeOnExit)) return invalid(`${action} closeOnExit must be a boolean.`);
 	return {
 		ok: true,
 		value: {
+			...output.value,
 			waitFor: raw.waitFor ?? "auto",
-			timeoutSeconds: raw.timeoutSeconds,
-			lines: raw.lines,
-			includeOutput: raw.includeOutput !== false,
 			stopOnBlocked: raw.stopOnBlocked === true,
-			closeOnExit: raw.closeOnExit,
 		},
 	};
 }
@@ -404,15 +422,6 @@ function resolveTrackedTarget(
 		return { ok: false, result: errorResult(resolved.error) };
 	}
 	return { ok: true, entry: resolved.entry };
-}
-
-function workerEnv(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
-	const picked: Record<string, string> = {};
-	for (const name of WORKER_ENV_NAMES) {
-		const value = env[name];
-		if (value !== undefined && value.length > 0) picked[name] = value;
-	}
-	return picked;
 }
 
 async function handleSpawn(
@@ -663,7 +672,7 @@ async function handleClose(
 async function handleHandoff(
 	raw: Record<string, unknown>,
 	deps: RexPaneToolDeps,
-	nowMs: () => number,
+	timers: PaneWaitTimers,
 	signal?: AbortSignal,
 	ctx?: RexPaneToolContext,
 ): Promise<RexPaneToolResult> {
@@ -672,15 +681,18 @@ async function handleHandoff(
 	if (raw.prompt !== undefined && typeof raw.prompt !== "string") {
 		return errorResult("handoff prompt must be a string.");
 	}
-	const waitArgs = validateWaitArgs(raw, "handoff");
+	if (raw.waitFor !== undefined || raw.stopOnBlocked !== undefined) {
+		return errorResult(
+			"handoff always waits for the pane to exit; waitFor and stopOnBlocked apply to wait and worker only.",
+		);
+	}
+	const waitArgs = validateWaitOutputArgs(raw, "handoff");
 	if (!waitArgs.ok) return waitArgs.result;
 
 	const session = await resolveSessionOrError(deps, "handoff", signal);
 	if (!session.ok) return session.result;
 
 	const { label, cwd } = resolveSpawnLabelAndCwd(common.value, deps.registry, ctx);
-	const timeoutSeconds = clampInt(waitArgs.value.timeoutSeconds ?? 300, 5, 3600);
-	const maxLines = clampInt(waitArgs.value.lines ?? deps.config.captureMaxLines, 1, MAX_CAPTURE_LINES);
 
 	const spawned = await deps.rex.spawnBlock(
 		{
@@ -707,102 +719,42 @@ async function handleHandoff(
 		command: common.value.command,
 		cwd,
 		wakeOnFail: false,
-		createdAt: nowMs(),
+		createdAt: timers.nowMs(),
 	});
+	deps.onRegistryChanged();
+
 	const paneRef = formatPaneRef(entry.label, entry.blockId);
-	const releaseSuppression = deps.suppressBlockEvents?.(entry.blockId);
-	let exitHandled = false;
-	try {
-		deps.onRegistryChanged();
-
-		if (signal?.aborted) {
-			return errorResult(
-				`Interactive handoff in ${paneRef} was aborted; pane remains open and tracked.`,
-			);
-		}
-
-		const promptText =
-			raw.prompt !== undefined ? sanitizeSingleLine(raw.prompt, MAX_HANDOFF_PROMPT_CHARS) : "";
-		deps.notify?.(
-			`Interactive handoff opened in Rex ${entry.placement} pane ${paneRef}.${promptText ? ` ${promptText}` : ""}`,
-			"info",
-		);
-
-		const waited = await waitForPaneExit(
-			deps.rex,
-			session.sessionId,
-			entry.blockId,
-			timeoutSeconds,
-			signal,
-		);
-		if (waited.outcome === "aborted") {
-			return errorResult(
-				`Interactive handoff in ${paneRef} was aborted; pane remains open and tracked.`,
-			);
-		}
-		if (waited.outcome === "error") {
-			return errorResult(
-				`Interactive handoff wait failed for ${paneRef}: ${waited.error} (pane remains tracked).`,
-			);
-		}
-
-		exitHandled = waited.outcome === "exited";
-		applyWaitResult(deps, entry.blockId, waited, nowMs);
-
-		const output =
-			waited.outcome !== "closed"
-				? await captureBoundedTail(deps.rex, entry.blockId, maxLines, signal)
-				: "";
-		if (signal?.aborted) {
-			return errorResult(
-				waited.outcome === "closed"
-					? `Interactive handoff in ${paneRef} was aborted.`
-					: `Interactive handoff in ${paneRef} was aborted while capturing output; pane remains open and tracked.`,
-			);
-		}
-
-		let closed = waited.outcome === "closed";
-		let closeWarning: string | undefined;
-		if (
-			waited.outcome === "exited" &&
-			(waitArgs.value.closeOnExit ?? waited.exitCode === 0)
-		) {
-			const closeRes = await autoClosePane(deps, entry.blockId, "handoff pane");
-			closed = closeRes.closed;
-			closeWarning = closeRes.warning;
-		}
-
-		if (waited.outcome === "exited" || waited.outcome === "closed") {
-			await deps.rex.focusBlock(deps.rexBlock);
-		}
-
-		const headerLines: string[] = [];
-		if (waited.outcome === "exited") {
-			const errPart = waited.error ? ` (${waited.error})` : "";
-			headerLines.push(
-				`Handoff pane ${paneRef} exited with code ${waited.exitCode}${errPart} (${closed ? "closed" : "kept open"}).`,
-			);
-		} else if (waited.outcome === "closed") {
-			headerLines.push(`Handoff pane ${paneRef} was closed.`);
-		} else {
-			headerLines.push(
-				`Handoff pane ${paneRef} timed out after ${timeoutSeconds}s (kept open and focused).`,
-			);
-		}
-		if (spawned.warning) headerLines.push(`warning: ${spawned.warning}`);
-		if (closeWarning) headerLines.push(`warning: ${closeWarning}`);
-		if (output.length > 0) headerLines.push("", output);
-		return okResult(headerLines.join("\n"), {
-			blockId: entry.blockId,
-			label: entry.label,
-			placement: entry.placement,
-			outcome: waited.outcome,
-			...(waited.outcome === "exited" ? { exitCode: waited.exitCode } : {}),
-			closed,
-		});
-	} finally {
-		releaseSuppression?.({ exitHandled });
+	if (signal?.aborted) {
+		return errorResult(`Interactive handoff in ${paneRef} was aborted; pane remains open and tracked.`);
 	}
+
+	const promptText =
+		raw.prompt !== undefined ? sanitizeSingleLine(raw.prompt, MAX_HANDOFF_PROMPT_CHARS) : "";
+	deps.notify?.(
+		`Interactive handoff opened in Rex ${entry.placement} pane ${paneRef}.${promptText ? ` ${promptText}` : ""}`,
+		"info",
+	);
+
+	const report = await runPaneWait(deps, {
+		action: "handoff",
+		entry,
+		sessionId: session.sessionId,
+		waitFor: "exit",
+		timeoutSeconds: clampInt(waitArgs.value.timeoutSeconds ?? 300, 5, 3600),
+		stopOnBlocked: false,
+		closeOn: waitArgs.value.closeOnExit === undefined ? "clean" : waitArgs.value.closeOnExit ? "any_exit" : "never",
+		includeOutput: waitArgs.value.includeOutput,
+		maxLines: clampInt(waitArgs.value.lines ?? deps.config.captureMaxLines, 1, MAX_CAPTURE_LINES),
+		warnings: spawned.warning ? [spawned.warning] : [],
+		extraDetails: { action: "handoff", placement: entry.placement },
+		timers,
+		signal,
+	});
+	// Give focus back once the human is done; a timed-out handoff keeps the floating pane focused.
+	if (report.ok && (report.details.outcome === "exited" || report.details.outcome === "closed")) {
+		await deps.rex.focusBlock(deps.rexBlock);
+	}
+	return reportResult(report);
 }
 
 async function handleWait(
@@ -836,7 +788,7 @@ async function handleWait(
 			waitFor,
 			timeoutSeconds: clampInt(waitArgs.value.timeoutSeconds ?? defaultTimeout, 1, 3600),
 			stopOnBlocked: waitArgs.value.stopOnBlocked,
-			closeOnExit: waitArgs.value.closeOnExit === true,
+			closeOn: waitArgs.value.closeOnExit === true ? "clean" : "never",
 			includeOutput: waitArgs.value.includeOutput,
 			maxLines: clampInt(waitArgs.value.lines ?? deps.config.captureMaxLines, 1, MAX_CAPTURE_LINES),
 			timers,
@@ -929,6 +881,10 @@ async function handleWorker(
 	const session = await resolveSessionOrError(deps, "worker", signal);
 	if (!session.ok) return session.result;
 
+	const warnings: string[] = [];
+	const spawnEnv = await resolveWorkerSpawnEnv(deps, warnings, signal);
+	if (signal?.aborted) return errorResult("rex_pane worker aborted.");
+
 	const placement: PaneSpawnPlacement = layout.value.placement ?? deps.config.defaultPlacement;
 	const { label, cwd } = resolveSpawnLabelAndCwd(
 		{ command, ...labelCwd.value },
@@ -950,13 +906,14 @@ async function handleWorker(
 			keepOpen: mode === "print",
 			// The login environment carries PATH and provider credentials; argv stays intact.
 			shell: "login",
-			env: workerEnv(deps.env ?? process.env),
+			...(spawnEnv ? { env: spawnEnv } : {}),
 		},
 		signal,
 	);
 	if (!spawned.ok) {
 		return errorResult(`Failed to spawn omp worker pane: ${spawned.error}`);
 	}
+	if (spawned.warning) warnings.push(spawned.warning);
 
 	const entry = deps.registry.addOwned({
 		blockId: spawned.blockId,
@@ -984,7 +941,7 @@ async function handleWorker(
 			`  cwd: ${cwd}`,
 			`Use rex_pane wait/read/send/close with target "${entry.label}" to manage it.`,
 		];
-		if (spawned.warning) lines.push(`  warning: ${spawned.warning}`);
+		for (const warning of warnings) lines.push(`  warning: ${warning}`);
 		return okResult(lines.join("\n"), {
 			action: "worker",
 			blockId: entry.blockId,
@@ -1003,10 +960,10 @@ async function handleWorker(
 			waitFor: resolveWaitFor(waitArgs.value.waitFor, mode),
 			timeoutSeconds: clampInt(waitArgs.value.timeoutSeconds ?? 300, 1, 3600),
 			stopOnBlocked: waitArgs.value.stopOnBlocked,
-			closeOnExit: waitArgs.value.closeOnExit === true,
+			closeOn: waitArgs.value.closeOnExit === true ? "clean" : "never",
 			includeOutput: waitArgs.value.includeOutput,
 			maxLines: clampInt(waitArgs.value.lines ?? deps.config.captureMaxLines, 1, MAX_CAPTURE_LINES),
-			spawnWarning: spawned.warning,
+			warnings,
 			extraDetails: {
 				action: "worker",
 				mode,
@@ -1019,18 +976,34 @@ async function handleWorker(
 	);
 }
 
+/**
+ * The omp profile variables to pass with `--env`, or undefined when there are none or the Rex CLI
+ * predates the flag (0.1.0-preview.26); a dropped set is reported through `warnings`.
+ */
+async function resolveWorkerSpawnEnv(
+	deps: Pick<RexPaneToolDeps, "rex" | "env">,
+	warnings: string[],
+	signal?: AbortSignal,
+): Promise<Record<string, string> | undefined> {
+	const env = pickWorkerEnv(deps.env ?? process.env);
+	const names = Object.keys(env);
+	if (names.length === 0) return undefined;
+	const server = await deps.rex.queryServerStatus(signal);
+	if (server.ok && supportsSpawnEnv(server.status)) return env;
+	const reason = server.ok
+		? `Rex ${sanitizeSingleLine(server.status.rexVersion, 40)} does not support --env (needs 0.1.0-preview.26 or newer)`
+		: `could not check the Rex version (${sanitizeSingleLine(server.error, 120)})`;
+	warnings.push(`${names.join(", ")} not forwarded: ${reason}; the worker uses its login shell's omp profile.`);
+	return undefined;
+}
+
 export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition {
 	const nowMs = deps.nowMs ?? (() => Date.now());
-	const setTimer =
-		deps.setTimer ??
-		((fn, delayMs) => {
-			const handle = setTimeout(fn, delayMs);
-			handle.unref?.();
-			return handle;
-		});
-	const clearTimer =
-		deps.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
-	const timers: PaneWaitTimers = { nowMs, setTimer, clearTimer };
+	const timers: PaneWaitTimers = {
+		nowMs,
+		setTimer: deps.setTimer ?? setUnrefTimer,
+		clearTimer: deps.clearTimer ?? clearUnrefTimer,
+	};
 
 	return {
 		name: "rex_pane",
@@ -1099,12 +1072,12 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				closeOnExit: {
 					type: "boolean",
 					description:
-						"For handoff (default closes on exit 0), wait (owned panes only, default false), or worker with wait=true (default false): auto-close the owned pane on clean completion (exit 0 or status=done).",
+						"For handoff (default closes on exit 0; true closes after any exit, false keeps it open), wait (owned panes only, default false), or worker with wait=true (default false): auto-close the owned pane on clean completion (exit 0 or status=done).",
 				},
 				includeOutput: {
 					type: "boolean",
 					description:
-						"For wait or worker with wait=true: include trailing captured output when done (default true).",
+						"For wait, handoff, or worker with wait=true: include trailing captured output when done (default true).",
 				},
 				includeSessionBlocks: {
 					type: "boolean",
@@ -1220,7 +1193,7 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				case "close":
 					return handleClose(raw, deps, signal);
 				case "handoff":
-					return handleHandoff(raw, deps, nowMs, signal, ctx);
+					return handleHandoff(raw, deps, timers, signal, ctx);
 				case "wait":
 					return handleWait(raw, deps, timers, signal);
 				case "agents":

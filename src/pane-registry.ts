@@ -8,6 +8,7 @@ import {
 	type RexListeningPort,
 	type RexProgramStatus,
 } from "./rex.ts";
+import { describeProgramStatus, formatProgramState, normalizeProgramState } from "./program-status.ts";
 import { sanitizeSingleLine } from "./text.ts";
 
 export const PANES_ENTRY_TYPE = "omp-rex:panes";
@@ -41,48 +42,6 @@ export function isValidWorkerMode(value: unknown): value is WorkerMode {
 	return typeof value === "string" && VALID_WORKER_MODES.has(value);
 }
 
-export type NormalizedProgramState = "blocked" | "error" | "working" | "done" | "idle" | "unknown";
-
-/**
- * Rex ignores reports with unrecognized states, so an unrecognized value can only come from a
- * newer server; it stays `unknown` rather than collapsing into `idle`.
- */
-export function normalizeProgramState(state: string): NormalizedProgramState {
-	switch (state.trim().toLowerCase()) {
-		case "blocked":
-			return "blocked";
-		case "error":
-			return "error";
-		case "working":
-			return "working";
-		case "done":
-			return "done";
-		case "idle":
-			return "idle";
-		default:
-			return "unknown";
-	}
-}
-
-const MAX_STATE_LABEL_CHARS = 32;
-
-/** One label for a program status everywhere: `blocked(permission)`, `done`, or the raw unknown state. */
-export function formatProgramState(
-	status: Pick<RexProgramStatus, "state" | "kind">,
-	options?: { readonly upperCase?: boolean },
-): string {
-	const normalized = normalizeProgramState(status.state);
-	let state: string =
-		normalized === "unknown"
-			? sanitizeSingleLine(status.state, MAX_STATE_LABEL_CHARS) || "unknown"
-			: normalized;
-	if (options?.upperCase) state = state.toUpperCase();
-	const kind =
-		normalized === "blocked" && status.kind
-			? sanitizeSingleLine(status.kind, MAX_STATE_LABEL_CHARS)
-			: "";
-	return kind ? `${state}(${kind})` : state;
-}
 export interface PaneExitInfo {
 	readonly exitCode: number;
 	readonly error?: string;
@@ -556,11 +515,10 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				normalized === "error" ||
 				(normalized === "done" && prev.workerMode !== undefined);
 			if (status && alertable && prevState !== normalized) {
-				const msgPart = status.message ? `: ${status.message}` : "";
 				event = {
 					at,
 					kind: "status_changed",
-					summary: `${prev.label} [${shortBlockId(blockId)}] status=${formatProgramState(status)}${msgPart}`,
+					summary: `${prev.label} [${shortBlockId(blockId)}] status=${describeProgramStatus(status)}`,
 				};
 			}
 			entries.set(blockId, {

@@ -1,18 +1,14 @@
+import { formatPaneRef, shortBlockId, type PaneRegistry, type PaneRole, type WorkerMode } from "./pane-registry.ts";
 import {
-	formatPaneRef,
 	formatProgramState,
-	isValidWorkerMode,
+	formatStatusDetail,
 	normalizeProgramState,
-	shortBlockId,
-	WORKER_MODES,
 	type NormalizedProgramState,
-	type PaneRegistry,
-	type PaneRole,
-	type WorkerMode,
-} from "./pane-registry.ts";
+} from "./program-status.ts";
 import {
 	REX_TERMINAL_CREATOR,
 	type RexBlockInfo,
+	type RexBlockListResult,
 	type RexClient,
 	type RexProgramStatus,
 } from "./rex.ts";
@@ -24,36 +20,13 @@ export type AgentRadarScope = (typeof AGENT_RADAR_SCOPES)[number];
 export const AGENT_RADAR_STATES = ["all", "blocked", "working", "done", "error", "idle"] as const;
 export type AgentRadarStateFilter = (typeof AGENT_RADAR_STATES)[number];
 
-export const WORKER_THINKING_LEVELS = [
-	"off",
-	"minimal",
-	"low",
-	"medium",
-	"high",
-	"xhigh",
-	"max",
-	"auto",
-] as const;
-export type WorkerThinkingLevel = (typeof WORKER_THINKING_LEVELS)[number];
-
-export const WORKER_APPROVAL_MODES = [
-	"always-ask",
-	"always-ask-cached",
-	"write",
-	"yolo",
-] as const;
-export type WorkerApprovalMode = (typeof WORKER_APPROVAL_MODES)[number];
-
 export const MAX_AGENT_SCAN_BLOCKS = 64;
 
-const SESSION_LIST_CONCURRENCY = 4;
-const STATUS_PROBE_CONCURRENCY = 6;
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+export const SESSION_LIST_CONCURRENCY = 4;
+export const STATUS_PROBE_CONCURRENCY = 6;
 
 const VALID_AGENT_RADAR_SCOPES: ReadonlySet<string> = new Set(AGENT_RADAR_SCOPES);
 const VALID_AGENT_RADAR_STATES: ReadonlySet<string> = new Set(AGENT_RADAR_STATES);
-const VALID_WORKER_THINKING_LEVELS: ReadonlySet<string> = new Set(WORKER_THINKING_LEVELS);
-const VALID_WORKER_APPROVAL_MODES: ReadonlySet<string> = new Set(WORKER_APPROVAL_MODES);
 
 const STATE_RANK: Readonly<Record<NormalizedProgramState, number>> = {
 	blocked: 0,
@@ -70,14 +43,6 @@ export function isValidAgentRadarScope(v: unknown): v is AgentRadarScope {
 
 export function isValidAgentRadarStateFilter(v: unknown): v is AgentRadarStateFilter {
 	return typeof v === "string" && VALID_AGENT_RADAR_STATES.has(v);
-}
-
-function isValidWorkerThinkingLevel(v: unknown): v is WorkerThinkingLevel {
-	return typeof v === "string" && VALID_WORKER_THINKING_LEVELS.has(v);
-}
-
-function isValidWorkerApprovalMode(v: unknown): v is WorkerApprovalMode {
-	return typeof v === "string" && VALID_WORKER_APPROVAL_MODES.has(v);
 }
 
 export interface AgentRadarEntry {
@@ -110,8 +75,9 @@ export interface ScanAgentsOptions {
 	readonly state?: AgentRadarStateFilter;
 	readonly includeSelf?: boolean;
 	/**
-	 * Drop status title/message from untracked panes in other sessions. Any program can set that
-	 * text through OSC 7501, so it must not reach the model unmarked.
+	 * Drop status title/message from untracked panes other than this one. Any program, including
+	 * one on a remote host over SSH, can set that text through OSC 7501, so it must not reach the
+	 * model unmarked.
 	 */
 	readonly redactForeignText?: boolean;
 	readonly signal?: AbortSignal;
@@ -158,6 +124,34 @@ async function mapBounded<T, R>(
 
 	await Promise.all(Array.from({ length: workerCount }, () => worker()));
 	return results;
+}
+
+export interface SessionBlocksListing<S> {
+	readonly session: S;
+	readonly res: RexBlockListResult;
+}
+
+/** Lists blocks for many sessions with bounded concurrency, stopping early once aborted. */
+export async function listBlocksForSessions<S extends { readonly sessionId: string }>(
+	rex: Pick<RexClient, "listBlocks">,
+	sessions: readonly S[],
+	signal?: AbortSignal,
+): Promise<{ readonly aborted: boolean; readonly listings: readonly SessionBlocksListing<S>[] }> {
+	let aborted = false;
+	const results = await mapBounded(
+		sessions,
+		SESSION_LIST_CONCURRENCY,
+		async (session) => {
+			const res = await rex.listBlocks(session.sessionId, signal);
+			if (!res.ok && res.error === "aborted") aborted = true;
+			return { session, res };
+		},
+		() => aborted || Boolean(signal?.aborted),
+	);
+	return {
+		aborted: aborted || Boolean(signal?.aborted),
+		listings: results.filter((item): item is SessionBlocksListing<S> => item !== undefined),
+	};
 }
 
 function shortSessionId(sessionId: string): string {
@@ -261,26 +255,13 @@ export async function scanAgents(
 		}
 		const orderedSessions = [...currentFirst, ...others];
 
-		const blockResults = await mapBounded(
-			orderedSessions,
-			SESSION_LIST_CONCURRENCY,
-			async (session) => {
-				const res = await deps.rex.listBlocks(session.sessionId, signal);
-				if (!res.ok && res.error === "aborted") {
-					sawAborted = true;
-				}
-				return { session, res };
-			},
-			isAborted,
-		);
-
-		if (isAborted()) {
+		const listed = await listBlocksForSessions(deps.rex, orderedSessions, signal);
+		if (listed.aborted) {
 			return { ok: false, error: "aborted" };
 		}
 
 		let failedSessions = 0;
-		for (const item of blockResults) {
-			if (!item) continue;
+		for (const item of listed.listings) {
 			if (!item.res.ok) {
 				failedSessions++;
 				const sessionName =
@@ -368,7 +349,6 @@ export async function scanAgents(
 			options.redactForeignText === true &&
 			trackedRole === null &&
 			!isSelf &&
-			candidate.sessionId !== deps.currentSessionId &&
 			(status.title !== undefined || status.message !== undefined);
 		const { title: _title, message: _message, ...statusWithoutText } = status;
 
@@ -413,15 +393,6 @@ function formatRelativeAge(updatedAt: string | undefined, nowMs: number): string
 	if (diffHours < 24) return `${diffHours}h ago`;
 	const diffDays = Math.floor(diffHours / 24);
 	return `${diffDays}d ago`;
-}
-
-export function formatStatusDetail(status: RexProgramStatus): string {
-	const title = status.title ? sanitizeSingleLine(status.title, 160) : "";
-	const message = status.message ? sanitizeSingleLine(status.message, 160) : "";
-	if (title && message && title !== message) {
-		return sanitizeSingleLine(`${title} — ${message}`, 160);
-	}
-	return title || message;
 }
 
 export function formatAgentRadar(
@@ -497,7 +468,7 @@ export function formatAgentRadar(
 	}
 	if (result.agents.some((a) => a.textRedacted)) {
 		lines.push(
-			"Note: status text from untracked panes in other Rex sessions is omitted; run /rex agents --all to see it.",
+			"Note: status text from untracked panes is omitted; run /rex agents (or /rex agents --all) to see it.",
 		);
 	}
 	for (const warning of result.warnings) {
@@ -509,103 +480,4 @@ export function formatAgentRadar(
 	}
 
 	return lines.join("\n");
-}
-
-export interface OmpWorkerOptions {
-	readonly prompt: string;
-	readonly mode: WorkerMode;
-	readonly model?: string;
-	readonly thinking?: WorkerThinkingLevel;
-	readonly approvalMode?: WorkerApprovalMode;
-	readonly noSession?: boolean;
-	readonly maxTime?: string;
-	readonly maxCost?: number;
-}
-
-export type ParseOmpWorkerOptionsResult =
-	| { readonly ok: true; readonly options: OmpWorkerOptions }
-	| { readonly ok: false; readonly error: string };
-
-/** The one validation layer for model-supplied worker arguments. */
-export function parseOmpWorkerOptions(
-	raw: Readonly<Record<string, unknown>>,
-): ParseOmpWorkerOptionsResult {
-	const fail = (error: string): ParseOmpWorkerOptionsResult => ({ ok: false, error });
-
-	if (typeof raw.prompt !== "string" || raw.prompt.trim().length === 0) {
-		return fail("worker requires a non-empty string prompt.");
-	}
-	if (raw.prompt.includes("\0")) {
-		return fail("worker prompt must not contain null bytes.");
-	}
-	if (raw.mode !== undefined && !isValidWorkerMode(raw.mode)) {
-		return fail(`Invalid worker mode "${String(raw.mode)}". Expected one of: ${WORKER_MODES.join(", ")}.`);
-	}
-
-	let model: string | undefined;
-	if (raw.model !== undefined) {
-		if (typeof raw.model !== "string" || CONTROL_CHAR_RE.test(raw.model)) {
-			return fail("worker model must be a string without control characters or newlines.");
-		}
-		model = raw.model.trim();
-		if (model.length === 0) return fail("worker model must not be empty.");
-	}
-
-	if (raw.thinking !== undefined && !isValidWorkerThinkingLevel(raw.thinking)) {
-		return fail(
-			`Invalid worker thinking level "${String(raw.thinking)}". Expected one of: ${WORKER_THINKING_LEVELS.join(", ")}.`,
-		);
-	}
-	if (raw.approvalMode !== undefined && !isValidWorkerApprovalMode(raw.approvalMode)) {
-		return fail(
-			`Invalid worker approval mode "${String(raw.approvalMode)}". Expected one of: ${WORKER_APPROVAL_MODES.join(", ")}.`,
-		);
-	}
-	if (raw.noSession !== undefined && typeof raw.noSession !== "boolean") {
-		return fail("worker noSession must be a boolean.");
-	}
-
-	let maxTime: string | undefined;
-	if (raw.maxTime !== undefined) {
-		if (typeof raw.maxTime !== "string" || CONTROL_CHAR_RE.test(raw.maxTime)) {
-			return fail("worker maxTime must be a string without control characters.");
-		}
-		maxTime = raw.maxTime.trim();
-		if (maxTime.length === 0 || /\s/.test(maxTime)) {
-			return fail("worker maxTime must be a non-empty duration without whitespace.");
-		}
-	}
-
-	if (
-		raw.maxCost !== undefined &&
-		(typeof raw.maxCost !== "number" || !Number.isFinite(raw.maxCost) || raw.maxCost <= 0)
-	) {
-		return fail("worker maxCost must be a finite number greater than 0.");
-	}
-
-	return {
-		ok: true,
-		options: {
-			prompt: raw.prompt,
-			mode: raw.mode ?? "interactive",
-			...(model !== undefined ? { model } : {}),
-			...(raw.thinking !== undefined ? { thinking: raw.thinking } : {}),
-			...(raw.approvalMode !== undefined ? { approvalMode: raw.approvalMode } : {}),
-			...(raw.noSession !== undefined ? { noSession: raw.noSession } : {}),
-			...(maxTime !== undefined ? { maxTime } : {}),
-			...(raw.maxCost !== undefined ? { maxCost: raw.maxCost } : {}),
-		},
-	};
-}
-
-/** argv for a visible omp worker: flags as `--flag=value` tokens and `--` before the prompt. */
-export function buildOmpWorkerCommand(ompBinPath: string, options: OmpWorkerOptions): readonly string[] {
-	const flags: string[] = [];
-	if (options.model !== undefined) flags.push(`--model=${options.model}`);
-	if (options.thinking !== undefined) flags.push(`--thinking=${options.thinking}`);
-	if (options.approvalMode !== undefined) flags.push(`--approval-mode=${options.approvalMode}`);
-	if (options.noSession) flags.push("--no-session");
-	if (options.maxTime !== undefined) flags.push(`--max-time=${options.maxTime}`);
-	if (options.maxCost !== undefined) flags.push(`--max-cost=${options.maxCost}`);
-	return [ompBinPath, ...(options.mode === "print" ? ["-p"] : []), ...flags, "--", options.prompt];
 }
