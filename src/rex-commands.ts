@@ -10,8 +10,10 @@ import {
 	type PaneRegistry,
 } from "./pane-registry.ts";
 import type { ReleaseBlockSuppression, WatcherStatus } from "./pane-watcher.ts";
+import { formatAgentRadar, normalizeProgramState, scanAgents } from "./rex-agents.ts";
 import {
 	REX_TERMINAL_CREATOR,
+	isValidRexBlock,
 	supportsResumeEnvRules,
 	type RexBlockInfo,
 	type RexClient,
@@ -32,10 +34,14 @@ export interface RexCommandDeps {
 		| "detectRuleDrift"
 		| "renderRule"
 		| "writeRuleFile"
+		| "listSessions"
+		| "inspectSession"
 		| "listBlocks"
 		| "closeBlocks"
+		| "focusBlock"
 		| "queryBlockProcess"
 		| "queryBlockPorts"
+		| "queryBlockProgramStatus"
 	>;
 	readonly registry: PaneRegistry;
 	readonly config: OmpRexConfig;
@@ -51,7 +57,10 @@ export interface RexCommandDeps {
 	readonly nowMs?: () => number;
 }
 
-const SUBCOMMANDS = ["status", "panes", "watch", "unwatch", "clean", "rule"] as const;
+const SUBCOMMANDS = ["status", "panes", "agents", "focus", "watch", "unwatch", "clean", "rule"] as const;
+const AGENTS_FLAGS = ["--all", "--blocked", "--self"] as const;
+const AGENTS_FLAG_SET: ReadonlySet<string> = new Set(AGENTS_FLAGS);
+const AGENTS_CONFLICTS: Readonly<Record<string, string>> = {};
 const WATCH_FLAGS = ["--writable", "--readonly", "--wake", "--no-wake"] as const;
 const WATCH_FLAG_SET: ReadonlySet<string> = new Set(WATCH_FLAGS);
 const WATCH_CONFLICTS: Readonly<Record<string, string>> = {
@@ -112,6 +121,16 @@ export function getRexArgumentCompletions(
 	const leadingPrefix = leadingTokens.join(" ");
 	const withPrefix = (candidate: string): string => `${leadingPrefix} ${candidate}`;
 
+	if (sub === "agents") {
+		return completeExclusiveOptions(
+			AGENTS_FLAGS,
+			AGENTS_CONFLICTS,
+			leadingTokens.slice(1),
+			current,
+			withPrefix,
+		);
+	}
+
 	if (sub === "watch") {
 		if (leadingTokens.length >= 2 && (hasTrailingSpace || current.startsWith("-"))) {
 			return completeExclusiveOptions(
@@ -125,10 +144,13 @@ export function getRexArgumentCompletions(
 		return null;
 	}
 
-	if (sub === "unwatch" && registry) {
+	if ((sub === "unwatch" || sub === "focus") && registry) {
 		if (leadingTokens.length > 1) return null;
-		const watched = registry.list().filter((e) => e.role === "watched");
-		const matches = watched
+		const entries =
+			sub === "unwatch"
+				? registry.list().filter((e) => e.role === "watched")
+				: registry.list();
+		const matches = entries
 			.filter(
 				(e) =>
 					e.label.toLowerCase().startsWith(current) ||
@@ -249,6 +271,152 @@ async function handlePanes(deps: RexCommandDeps): Promise<RexCommandResult> {
 		}
 	}
 	return { level: "info", message: lines.join("\n") };
+}
+
+async function handleAgents(
+	tokens: readonly string[],
+	deps: RexCommandDeps,
+	nowMs: () => number,
+): Promise<RexCommandResult> {
+	const extraArgs = tokens.slice(1);
+	const unknown = extraArgs.find((arg) => !AGENTS_FLAG_SET.has(arg));
+	if (unknown !== undefined) {
+		return {
+			level: "error",
+			message: `Unknown /rex agents option "${unknown}". Usage: /rex agents [--all] [--blocked] [--self]`,
+		};
+	}
+
+	const flags = new Set(extraArgs);
+	const hasAll = flags.has("--all");
+	const hasBlocked = flags.has("--blocked");
+	const hasSelf = flags.has("--self");
+
+	if (!hasAll && !deps.rexBlock) {
+		return {
+			level: "warning",
+			message:
+				"Not running inside a Rex pane (REX_BLOCK unset). Use /rex agents --all to scan across Rex sessions.",
+		};
+	}
+
+	const currentSessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
+	if (!hasAll && !currentSessionId) {
+		return {
+			level: "error",
+			message: "Could not resolve current Rex session ID.",
+		};
+	}
+
+	const res = await scanAgents(
+		{
+			rex: deps.rex,
+			registry: deps.registry,
+			currentSessionId,
+			currentBlockId: deps.rexBlock,
+		},
+		{
+			scope: hasAll ? "server" : "session",
+			state: hasBlocked ? "blocked" : "all",
+			includeSelf: hasSelf,
+		},
+	);
+	if (!res.ok) {
+		return {
+			level: "error",
+			message: `Failed to scan Rex agents: ${res.error}`,
+		};
+	}
+
+	const hasAlert = res.agents.some((agent) => {
+		const state = normalizeProgramState(agent.status.state);
+		return state === "blocked" || state === "error";
+	});
+
+	return {
+		level: hasAlert ? "warning" : "info",
+		message: formatAgentRadar(res, nowMs()),
+	};
+}
+
+async function handleFocus(
+	tokens: readonly string[],
+	deps: RexCommandDeps,
+): Promise<RexCommandResult> {
+	const args = tokens.slice(1);
+	if (args.length !== 1) {
+		return {
+			level: "error",
+			message: "Usage: /rex focus <target>",
+		};
+	}
+
+	const target = args[0];
+	let blockId: string | null = null;
+	let label: string | null = null;
+	let listError: string | null = null;
+
+	const tracked = deps.registry.resolveTarget(target);
+	if (tracked.ok) {
+		blockId = tracked.entry.blockId;
+		label = tracked.entry.label;
+	} else if (tracked.error.includes("is ambiguous")) {
+		return {
+			level: "error",
+			message: tracked.error,
+		};
+	} else if (deps.rexBlock) {
+		const sessionId = await deps.resolveSessionId();
+		if (sessionId) {
+			const listed = await deps.rex.listBlocks(sessionId);
+			if (listed.ok) {
+				deps.onSessionBlocksListed?.(listed.blocks);
+				let notFound = false;
+				const matched = resolveBlockTarget(target, listed.blocks, (trimmed) => {
+					notFound = true;
+					return `No Rex pane matching "${trimmed}".`;
+				});
+				if (matched.ok) {
+					blockId = matched.item.blockId;
+					label = matched.item.label || null;
+				} else if (!notFound) {
+					return {
+						level: "error",
+						message: matched.error,
+					};
+				}
+			} else {
+				listError = listed.error;
+			}
+		}
+	}
+
+	if (!blockId) {
+		if (target.startsWith("block:") && target.length > "block:".length && isValidRexBlock(target)) {
+			blockId = target;
+		} else {
+			return {
+				level: "error",
+				message: listError
+					? `No Rex pane matching "${target}" (failed to list session blocks: ${listError}).`
+					: `No Rex pane matching "${target}".`,
+			};
+		}
+	}
+
+	const ref = label ? formatPaneRef(label, blockId) : blockId;
+	const focused = await deps.rex.focusBlock(blockId);
+	if (!focused.ok) {
+		return {
+			level: "error",
+			message: `Failed to focus Rex pane ${ref}: ${focused.error}`,
+		};
+	}
+
+	return {
+		level: "info",
+		message: `Focused Rex pane ${ref}.`,
+	};
 }
 
 async function handleWatch(
@@ -483,6 +651,10 @@ export async function runRexCommand(
 			return handleRule(tokens, deps);
 		case "panes":
 			return handlePanes(deps);
+		case "agents":
+			return handleAgents(tokens, deps, nowMs);
+		case "focus":
+			return handleFocus(tokens, deps);
 		case "watch":
 			return handleWatch(tokens, deps, nowMs);
 		case "unwatch":
@@ -494,7 +666,7 @@ export async function runRexCommand(
 		default:
 			return {
 				level: "warning",
-				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | panes | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | rule [full|minimal] [--write] [--env|--no-env]]`,
+				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | panes | agents [--all] [--blocked] [--self] | focus <target> | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | rule [full|minimal] [--write] [--env|--no-env]]`,
 			};
 	}
 }
