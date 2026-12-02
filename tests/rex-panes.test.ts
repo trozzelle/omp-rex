@@ -589,6 +589,12 @@ describe("RexClient pane and event operations", () => {
 						stdout: JSON.stringify({ type: "timeout", block_id: "block:b1" }),
 					};
 				}
+				if (mode === "okTimeoutPayload") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ type: "timeout", block_id: "block:b1" }),
+					};
+				}
 				if (mode === "nonOkBareBlockId") {
 					return {
 						ok: false,
@@ -596,6 +602,42 @@ describe("RexClient pane and event operations", () => {
 						exitCode: 1,
 						stdout: JSON.stringify({ block_id: "block:b1" }),
 					};
+				}
+				if (mode === "terminalClosedMidWait") {
+					return {
+						ok: false,
+						error:
+							"Command failed: rex wait -s session:s1 block:b1 --for 10s --json\nError: block …b1 closed\n",
+						exitCode: 1,
+						stdout: JSON.stringify({ block_id: "block:b1" }) + "\n",
+					};
+				}
+				if (mode === "commandEchoTimeoutNotFound") {
+					return {
+						ok: false,
+						error:
+							"Command failed: rex wait -s session:s1 block:timeout-1 --for 10s --json\nError: block not found\n",
+						exitCode: 3,
+					};
+				}
+				if (mode === "connectionIoTimeout") {
+					return {
+						ok: false,
+						error:
+							"Command failed: rex wait -s session:s1 block:b1 --for 10s --json\nError: dial tcp 127.0.0.1:9000: i/o timeout\n",
+						exitCode: 1,
+					};
+				}
+				if (mode === "liveWaitTimeout") {
+					return {
+						ok: false,
+						error:
+							"Command failed: rex wait -s session:s1 block:b1 --for 1s --json\nError: wait timed out after 1s: context deadline exceeded\n",
+						exitCode: 1,
+					};
+				}
+				if (mode === "rexTimeout") {
+					return { ok: false, error: "rex_timeout" };
 				}
 				if (mode === "prettyExit") {
 					return {
@@ -621,8 +663,20 @@ describe("RexClient pane and event operations", () => {
 		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: false, error: "spawn error" });
 		mode = "nonOkTimeoutBlockId";
 		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: true, outcome: "timed_out" });
+		mode = "okTimeoutPayload";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: true, outcome: "timed_out" });
 		mode = "nonOkBareBlockId";
 		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: false, error: "exit status 1" });
+		mode = "terminalClosedMidWait";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: true, outcome: "closed" });
+		mode = "commandEchoTimeoutNotFound";
+		expect(await rex.waitBlock("session:s1", "block:timeout-1")).toMatchObject({ ok: false });
+		mode = "connectionIoTimeout";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toMatchObject({ ok: false });
+		mode = "liveWaitTimeout";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: true, outcome: "timed_out" });
+		mode = "rexTimeout";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: true, outcome: "timed_out" });
 		mode = "prettyExit";
 		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({
 			ok: true,

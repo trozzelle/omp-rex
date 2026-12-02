@@ -79,26 +79,34 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	let backoffMs = INITIAL_BACKOFF_MS;
 	let reconnectTimer: unknown = null;
 	const lastWakeAt = new Map<string, number>();
-	const suppressedBlocks = new Map<string, number>();
+	const suppressedBlocks = new Map<string, Set<{ sawExit: boolean }>>();
 	const handledExitBlocks = new Set<string>();
 
 	function isSuppressed(blockId: string): boolean {
-		return (suppressedBlocks.get(blockId) ?? 0) > 0;
+		const tokens = suppressedBlocks.get(blockId);
+		return tokens !== undefined && tokens.size > 0;
 	}
 
 	function suppressBlockEvents(blockId: string): ReleaseBlockSuppression {
-		suppressedBlocks.set(blockId, (suppressedBlocks.get(blockId) ?? 0) + 1);
+		const token = { sawExit: false };
+		let tokens = suppressedBlocks.get(blockId);
+		if (!tokens) {
+			tokens = new Set();
+			suppressedBlocks.set(blockId, tokens);
+		}
+		tokens.add(token);
 		let released = false;
 		return (options) => {
 			if (released) return;
 			released = true;
-			const count = (suppressedBlocks.get(blockId) ?? 0) - 1;
-			if (count <= 0) {
-				suppressedBlocks.delete(blockId);
-			} else {
-				suppressedBlocks.set(blockId, count);
+			const activeTokens = suppressedBlocks.get(blockId);
+			if (activeTokens) {
+				activeTokens.delete(token);
+				if (activeTokens.size === 0) {
+					suppressedBlocks.delete(blockId);
+				}
 			}
-			if (options?.exitHandled && deps.registry.has(blockId)) {
+			if (options?.exitHandled && !token.sawExit && deps.registry.has(blockId)) {
 				handledExitBlocks.add(blockId);
 			}
 		};
@@ -187,19 +195,16 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			deps.onBlocksClosed?.([parsed.blockId]);
 			lastWakeAt.delete(parsed.blockId);
 			handledExitBlocks.delete(parsed.blockId);
-			if (isSuppressed(parsed.blockId)) {
-				const removed = deps.registry.remove(parsed.blockId);
-				if (removed) {
-					deps.persist();
-					sync();
-				}
-				return;
-			}
-			const removed = deps.registry.recordClosed(parsed.blockId, nowMs());
+			const suppressed = isSuppressed(parsed.blockId);
+			const removed = suppressed
+				? deps.registry.remove(parsed.blockId)
+				: deps.registry.recordClosed(parsed.blockId, nowMs());
 			if (removed) {
 				deps.persist();
-				const safeLabel = safeDisplayLabel(removed.label, parsed.blockId);
-				deps.notify(`Rex pane ${formatPaneRef(safeLabel, parsed.blockId)} closed.`, "info");
+				if (!suppressed) {
+					const safeLabel = safeDisplayLabel(removed.label, parsed.blockId);
+					deps.notify(`Rex pane ${formatPaneRef(safeLabel, parsed.blockId)} closed.`, "info");
+				}
 				sync();
 			}
 			return;
@@ -216,7 +221,15 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 					...(parsed.error !== undefined ? { error: parsed.error } : {}),
 					at: nowMs(),
 				};
-				if (isSuppressed(parsed.blockId) || handledExitBlocks.delete(parsed.blockId)) {
+				const suppressed = isSuppressed(parsed.blockId);
+				const alreadyHandled = handledExitBlocks.delete(parsed.blockId);
+				if (suppressed || alreadyHandled) {
+					if (suppressed) {
+						const tokens = suppressedBlocks.get(parsed.blockId);
+						if (tokens) {
+							for (const token of tokens) token.sawExit = true;
+						}
+					}
 					deps.registry.hydrateExit(parsed.blockId, exitInfo);
 					break;
 				}
@@ -289,8 +302,13 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			let changed = false;
 			for (const blockId of candidateIds) {
 				if (!liveIds.has(blockId) && deps.registry.has(blockId)) {
-					deps.registry.recordClosed(blockId, nowMs());
+					if (isSuppressed(blockId)) {
+						deps.registry.remove(blockId);
+					} else {
+						deps.registry.recordClosed(blockId, nowMs());
+					}
 					lastWakeAt.delete(blockId);
+					handledExitBlocks.delete(blockId);
 					changed = true;
 				}
 			}

@@ -1212,10 +1212,10 @@ function parseWaitOutcome(res: ProcessExecResult): RexWaitResult {
 		return { ok: false, error: "aborted" };
 	}
 
-	const rawStdout = res.ok ? res.stdout : (res.stdout ?? "");
-	let parsed = rawStdout.trim().length > 0 ? parseJsonObject(rawStdout) : null;
-	if (!parsed && rawStdout.length > 0) {
-		const lines = rawStdout
+	const trimmed = (res.ok ? res.stdout : (res.stdout ?? "")).trim();
+	let parsed = trimmed.length > 0 ? parseJsonObject(trimmed) : null;
+	if (!parsed && trimmed.includes("\n")) {
+		const lines = trimmed
 			.split(/\r?\n/)
 			.map((l) => l.trim())
 			.filter((l) => l.length > 0);
@@ -1232,10 +1232,14 @@ function parseWaitOutcome(res: ProcessExecResult): RexWaitResult {
 			...(typeof payload.error === "string" ? { error: payload.error } : {}),
 		};
 	}
+	if (parsed?.type === "timeout") {
+		return { ok: true, outcome: "timed_out" };
+	}
+	const errBody = res.ok ? "" : res.error.replace(/^Command failed:[^\n]*\n?/, "");
 	if (
 		parsed &&
 		(parsed.type === "block_closed" ||
-			(res.ok &&
+			((res.ok || /\bclosed\b/i.test(errBody)) &&
 				parsed.type === undefined &&
 				typeof payload?.block_id === "string" &&
 				payload.exit_code === undefined &&
@@ -1247,7 +1251,7 @@ function parseWaitOutcome(res: ProcessExecResult): RexWaitResult {
 	if (res.ok) {
 		return { ok: true, outcome: "exited", exitCode: 0 };
 	}
-	if (parsed?.type === "timeout" || /timed out|timeout|deadline|rex_timeout/i.test(res.error)) {
+	if (res.error === "rex_timeout" || /timed out|context deadline exceeded/i.test(errBody)) {
 		return { ok: true, outcome: "timed_out" };
 	}
 	return { ok: false, error: res.error };

@@ -606,4 +606,106 @@ describe("PaneWatcher", () => {
 		expect(registry.has("block:fresh2")).toBe(true);
 		watcher.stop();
 	});
+
+	test("suppressBlockEvents supports nested ref-counting, idempotent release, exitHandled cleanup, and suppressed reconnect reconciliation", async () => {
+		const notifications: Array<{ msg: string; level: string }> = [];
+		const timers: Array<{ delay: number; fn: () => void }> = [];
+		let listedBlocks: Array<Record<string, unknown>> = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks: listedBlocks }) };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({ blockId: "block:s1", label: "one", placement: "split-right", createdAt: 1 });
+		registry.addOwned({ blockId: "block:s2", label: "two", placement: "split-right", createdAt: 2 });
+		registry.addOwned({ blockId: "block:s3", label: "three", placement: "split-right", createdAt: 3 });
+		const watcher = createPaneWatcher({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			wakeCooldownMs: 3000,
+			nowMs: () => 5000,
+			setTimer: (fn, delay) => {
+				timers.push({ fn, delay });
+				return timers.length;
+			},
+			clearTimer: () => {},
+			notify: (msg, level) => notifications.push({ msg, level }),
+			wake: () => {},
+			persist: () => {},
+		});
+		watcher.setSessionId("session:s1");
+		watcher.sync();
+
+		// 1. Nested ref-counting + idempotent double release
+		const r1 = watcher.suppressBlockEvents("block:s1");
+		const r2 = watcher.suppressBlockEvents("block:s1");
+		r1();
+		r1(); // idempotent: must not release r2's count
+		proc.eventStreams[0].emitLine(
+			makeSessionEvent({
+				type: "block_event",
+				payload: {
+					block_id: "block:s1",
+					creator_name: "com.superlogical.terminal",
+					name: "child_exited",
+					payload: { exit_code: 0 },
+				},
+			}),
+		);
+		expect(notifications).toEqual([]);
+		expect(registry.drainUnreadEvents()).toEqual([]);
+		expect(registry.get("block:s1")?.state).toBe("exited");
+		// Release r2 with exitHandled: true after exit already arrived -> no stale handledExitBlocks entry
+		r2({ exitHandled: true });
+
+		// 2. exitHandled: true when child_exited arrives AFTER release suppresses the late event once
+		const rLate = watcher.suppressBlockEvents("block:s2");
+		rLate({ exitHandled: true });
+		proc.eventStreams[0].emitLine(
+			makeSessionEvent({
+				type: "block_event",
+				payload: {
+					block_id: "block:s2",
+					creator_name: "com.superlogical.terminal",
+					name: "child_exited",
+					payload: { exit_code: 0 },
+				},
+			}),
+		);
+		expect(notifications).toEqual([]);
+		expect(registry.drainUnreadEvents()).toEqual([]);
+		expect(registry.get("block:s2")?.state).toBe("exited");
+
+		// 3. reconcileAfterReconnect while suppressed removes block silently without orphaned closed event
+		const rClose = watcher.suppressBlockEvents("block:s3");
+		listedBlocks = [
+			{
+				block_id: "block:s1",
+				label: "one",
+				creator_name: "com.superlogical.terminal",
+				flavor: "com.superlogical.terminal.shell",
+				placement: "placed",
+			},
+			{
+				block_id: "block:s2",
+				label: "two",
+				creator_name: "com.superlogical.terminal",
+				flavor: "com.superlogical.terminal.shell",
+				placement: "placed",
+			},
+		];
+		proc.eventStreams[0].emitClose(1);
+		timers[0].fn();
+		await flushAsync();
+		rClose();
+
+		expect(registry.has("block:s3")).toBe(false);
+		expect(registry.drainUnreadEvents()).toEqual([]);
+		expect(notifications).toEqual([]);
+		watcher.stop();
+	});
 });

@@ -1,5 +1,5 @@
 import { hasNoToolsFlag } from "../src/cli-flags.ts";
-import { loadConfig, resolveConfigPath, type OmpRexConfig } from "../src/config.ts";
+import { loadConfig, resolveConfigPath, type AutoRenameMode, type OmpRexConfig } from "../src/config.ts";
 import {
 	PANES_ENTRY_TYPE,
 	createPaneRegistry,
@@ -115,6 +115,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			siblingPanes: readonly RexSiblingPaneSummary[];
 		} = { siblingPanes: [] };
 		let lastAppliedRename: string | null = null;
+		let sessionRenameEpoch = 0;
 		let renameQueue: Promise<void> = Promise.resolve();
 		const shutdownAbort = new AbortController();
 		let latestNotify: ((message: string, level: "info" | "warning" | "error") => void) | null =
@@ -124,6 +125,10 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			if (ctx?.ui?.notify) {
 				latestNotify = ctx.ui.notify;
 			}
+		}
+
+		function notifyUi(message: string, level: "info" | "warning" | "error"): void {
+			latestNotify?.(message, level);
 		}
 
 		function updateSiblingTopology(blocks: readonly RexBlockInfo[]): void {
@@ -169,9 +174,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			registry,
 			wakeCooldownMs: loaded.config.wakeCooldownMs,
 			nowMs,
-			notify(message, level) {
-				latestNotify?.(message, level);
-			},
+			notify: notifyUi,
 			wake(payload) {
 				try {
 					pi.sendMessage?.(
@@ -213,9 +216,12 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			return resolvingSession;
 		}
 
-		async function runSyncAutoRename(ctx: OmpExtensionContext | undefined): Promise<void> {
-			const mode = loaded.config.autoRename;
-			if (!ctx?.hasUI || shutdownAbort.signal.aborted || mode === "off" || !rexBlock) return;
+		async function runSyncAutoRename(
+			ctx: OmpExtensionContext,
+			mode: Exclude<AutoRenameMode, "off">,
+			activeRexBlock: string,
+		): Promise<void> {
+			if (shutdownAbort.signal.aborted) return;
 			try {
 				const rawName = ctx.sessionManager?.getSessionName?.() ?? pi.getSessionName?.();
 				if (!rawName) return;
@@ -225,8 +231,8 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 				let key: string;
 				let runRename: (signal: AbortSignal) => Promise<RexSimpleResult>;
 				if (mode === "block") {
-					key = `block:${rexBlock}:${label}`;
-					runRename = (signal) => rex.renameBlock(rexBlock, label, signal);
+					key = `block:${activeRexBlock}:${label}`;
+					runRename = (signal) => rex.renameBlock(activeRexBlock, label, signal);
 				} else {
 					const sessionId = await resolveSessionId();
 					if (shutdownAbort.signal.aborted || !sessionId) return;
@@ -234,16 +240,12 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					runRename = (signal) => rex.renameSession(sessionId, label, signal);
 				}
 
-				if (lastAppliedRename === key) {
-					if (mode === "session") {
-						workspaceTopology = { ...workspaceTopology, sessionLabel: label };
-					}
-					return;
-				}
+				if (lastAppliedRename === key) return;
 				const res = await runRename(shutdownAbort.signal);
 				if (res.ok && !shutdownAbort.signal.aborted) {
 					lastAppliedRename = key;
 					if (mode === "session") {
+						sessionRenameEpoch++;
 						workspaceTopology = { ...workspaceTopology, sessionLabel: label };
 					}
 				}
@@ -253,15 +255,11 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		}
 
 		function syncAutoRename(ctx: OmpExtensionContext | undefined): Promise<void> {
-			if (
-				!ctx?.hasUI ||
-				shutdownAbort.signal.aborted ||
-				loaded.config.autoRename === "off" ||
-				!rexBlock
-			) {
+			const mode = loaded.config.autoRename;
+			if (!ctx?.hasUI || shutdownAbort.signal.aborted || mode === "off" || !rexBlock) {
 				return Promise.resolve();
 			}
-			const task = () => runSyncAutoRename(ctx);
+			const task = () => runSyncAutoRename(ctx, mode, rexBlock);
 			renameQueue = renameQueue.then(task, task);
 			return renameQueue;
 		}
@@ -288,6 +286,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 				ctx?.sessionManager?.getBranch?.() ?? ctx?.sessionManager?.getEntries?.() ?? [];
 			const persisted = extractLatestPersistedPanes(entries, sessionId);
 
+			const renameEpochBeforeInspect = sessionRenameEpoch;
 			const [sessionInfo, listed] = await Promise.all([
 				rex.inspectSession(sessionId, abortController.signal),
 				rex.listBlocks(sessionId, abortController.signal),
@@ -297,7 +296,9 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			if (sessionInfo.ok) {
 				workspaceTopology = {
 					...workspaceTopology,
-					sessionLabel: sessionInfo.label || undefined,
+					...(sessionRenameEpoch === renameEpochBeforeInspect
+						? { sessionLabel: sessionInfo.label || undefined }
+						: {}),
 					windowCount: sessionInfo.windowCount,
 				};
 			}
@@ -339,11 +340,11 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		pi.on("before_agent_start", (event, ctx) => {
 			rememberUi(ctx);
 			const eventRec = asRecord(event);
-			const isRevive = eventRec?.reason === "revive";
-			if (ctx?.hasUI && !isRevive) {
-				void syncAutoRename(ctx);
+			if (!ctx?.hasUI || eventRec?.reason === "revive") {
+				return;
 			}
-			if (!ctx?.hasUI || !loaded.config.sessionContext || !rexBlock || noTools || isRevive) {
+			void syncAutoRename(ctx);
+			if (!loaded.config.sessionContext || !rexBlock || noTools) {
 				return;
 			}
 			const rawPrompt = eventRec?.systemPrompt;
@@ -401,9 +402,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					rexBlock,
 					resolveSessionId,
 					onRegistryChanged,
-					notify(message, level) {
-						latestNotify?.(message, level);
-					},
+					notify: notifyUi,
 					onSessionBlocksListed: updateSiblingTopology,
 					onBlocksClosed: pruneSiblingTopology,
 					suppressBlockEvents: watcher.suppressBlockEvents,

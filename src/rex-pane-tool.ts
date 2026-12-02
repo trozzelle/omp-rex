@@ -1,5 +1,6 @@
 import path from "node:path";
 import {
+	MAX_CAPTURE_LINES,
 	PANE_SPAWN_PLACEMENTS,
 	clampInt,
 	isValidPaneSpawnPlacement,
@@ -99,6 +100,7 @@ export interface RexPaneToolDeps {
 
 const MAX_READ_OUTPUT_CHARS = 65_536;
 const MAX_PANE_LABEL_CHARS = 64;
+const MAX_HANDOFF_PROMPT_CHARS = 160;
 
 function errorResult(message: string): RexPaneToolResult {
 	return { content: [{ type: "text", text: message }], isError: true };
@@ -341,8 +343,15 @@ async function handleSpawn(
 	});
 	deps.onRegistryChanged();
 
+	const paneRef = formatPaneRef(entry.label, entry.blockId);
+	if (signal?.aborted) {
+		return errorResult(
+			`rex_pane spawn aborted after creating ${paneRef}; pane remains open and tracked.`,
+		);
+	}
+
 	const lines = [
-		`Spawned owned Rex pane ${formatPaneRef(entry.label, entry.blockId)} (${entry.blockId})`,
+		`Spawned owned Rex pane ${paneRef} (${entry.blockId})`,
 		`  placement: ${entry.placement}`,
 		`  command: ${common.args.command.join(" ")}`,
 		`  cwd: ${cwd}`,
@@ -427,18 +436,17 @@ async function handleRead(
 	const target = resolveTrackedTarget(raw.target, "read", deps.registry);
 	if (!target.ok) return target.result;
 	const entry = target.entry;
+	const paneRef = formatPaneRef(entry.label, entry.blockId);
 	if (!deps.registry.canRead(entry.blockId)) {
-		return errorResult(`Pane ${formatPaneRef(entry.label, entry.blockId)} cannot be read.`);
+		return errorResult(`Pane ${paneRef} cannot be read.`);
 	}
 
 	const captured = await deps.rex.captureBlock(entry.blockId, signal);
 	if (!captured.ok) {
-		return errorResult(
-			`Failed to capture pane ${formatPaneRef(entry.label, entry.blockId)}: ${captured.error}`,
-		);
+		return errorResult(`Failed to capture pane ${paneRef}: ${captured.error}`);
 	}
 
-	const maxLines = clampInt(raw.lines ?? deps.config.captureMaxLines, 1, 2000);
+	const maxLines = clampInt(raw.lines ?? deps.config.captureMaxLines, 1, MAX_CAPTURE_LINES);
 	const formatted = formatBoundedCapture(captured, maxLines);
 
 	const parts: string[] = [];
@@ -474,10 +482,11 @@ async function handleSend(
 	const target = resolveTrackedTarget(raw.target, "send", deps.registry);
 	if (!target.ok) return target.result;
 	const entry = target.entry;
+	const paneRef = formatPaneRef(entry.label, entry.blockId);
 	if (!deps.registry.canWrite(entry.blockId)) {
 		const shortId = shortBlockId(entry.blockId);
 		return errorResult(
-			`Pane ${formatPaneRef(entry.label, entry.blockId)} is read-only. Run /rex watch ${shortId} --writable to allow input.`,
+			`Pane ${paneRef} is read-only. Run /rex watch ${shortId} --writable to allow input.`,
 		);
 	}
 
@@ -497,7 +506,7 @@ async function handleSend(
 		const res = await deps.rex.sendKeys(entry.blockId, keys, signal);
 		if (!res.ok) return errorResult(`Failed to send keys: ${res.error}`);
 	}
-	return okResult(`Sent input to ${formatPaneRef(entry.label, entry.blockId)}.`);
+	return okResult(`Sent input to ${paneRef}.`);
 }
 
 async function handleClose(
@@ -508,21 +517,20 @@ async function handleClose(
 	const target = resolveTrackedTarget(raw.target, "close", deps.registry);
 	if (!target.ok) return target.result;
 	const entry = target.entry;
+	const paneRef = formatPaneRef(entry.label, entry.blockId);
 	if (!deps.registry.canClose(entry.blockId)) {
 		return errorResult(
-			`Refusing to close ${formatPaneRef(entry.label, entry.blockId)}: only owned companion panes can be closed by the agent.`,
+			`Refusing to close ${paneRef}: only owned companion panes can be closed by the agent.`,
 		);
 	}
 	const releaseSuppression = deps.suppressBlockEvents?.(entry.blockId);
 	try {
 		const closed = await deps.rex.closeBlocks([entry.blockId], signal);
 		if (!closed.ok) {
-			return errorResult(
-				`Failed to close pane ${formatPaneRef(entry.label, entry.blockId)}: ${closed.error}`,
-			);
+			return errorResult(`Failed to close pane ${paneRef}: ${closed.error}`);
 		}
 		removeClosedBlock(deps, entry.blockId);
-		return okResult(`Closed owned Rex pane ${formatPaneRef(entry.label, entry.blockId)}.`);
+		return okResult(`Closed owned Rex pane ${paneRef}.`);
 	} finally {
 		releaseSuppression?.();
 	}
@@ -570,7 +578,7 @@ async function handleHandoff(
 
 	const { label, cwd } = resolveSpawnLabelAndCwd(common.args, deps.registry, ctx);
 	const timeoutSeconds = clampInt(raw.timeoutSeconds ?? 300, 5, 3600);
-	const maxLines = clampInt(raw.lines ?? deps.config.captureMaxLines, 1, 2000);
+	const maxLines = clampInt(raw.lines ?? deps.config.captureMaxLines, 1, MAX_CAPTURE_LINES);
 
 	const spawned = await deps.rex.spawnBlock(
 		{
@@ -599,6 +607,7 @@ async function handleHandoff(
 		wakeOnFail: false,
 		createdAt: nowMs(),
 	});
+	const paneRef = formatPaneRef(entry.label, entry.blockId);
 	const releaseSuppression = deps.suppressBlockEvents?.(entry.blockId);
 	let exitHandled = false;
 	try {
@@ -606,13 +615,14 @@ async function handleHandoff(
 
 		if (signal?.aborted) {
 			return errorResult(
-				`Interactive handoff in ${formatPaneRef(entry.label, entry.blockId)} was aborted; pane remains open and tracked.`,
+				`Interactive handoff in ${paneRef} was aborted; pane remains open and tracked.`,
 			);
 		}
 
-		const promptText = raw.prompt?.trim();
+		const promptText =
+			raw.prompt !== undefined ? sanitizeSingleLine(raw.prompt, MAX_HANDOFF_PROMPT_CHARS) : "";
 		deps.notify?.(
-			`Interactive handoff opened in Rex ${entry.placement} pane ${formatPaneRef(entry.label, entry.blockId)}.${promptText ? ` ${promptText}` : ""}`,
+			`Interactive handoff opened in Rex ${entry.placement} pane ${paneRef}.${promptText ? ` ${promptText}` : ""}`,
 			"info",
 		);
 
@@ -623,8 +633,8 @@ async function handleHandoff(
 		if (!waited.ok) {
 			const msg =
 				waited.error === "aborted"
-					? `Interactive handoff in ${formatPaneRef(entry.label, entry.blockId)} was aborted; pane remains open and tracked.`
-					: `Interactive handoff wait failed for ${formatPaneRef(entry.label, entry.blockId)}: ${waited.error} (pane remains tracked).`;
+					? `Interactive handoff in ${paneRef} was aborted; pane remains open and tracked.`
+					: `Interactive handoff wait failed for ${paneRef}: ${waited.error} (pane remains tracked).`;
 			return errorResult(msg);
 		}
 
@@ -640,12 +650,13 @@ async function handleHandoff(
 		if (signal?.aborted) {
 			return errorResult(
 				waited.outcome === "closed"
-					? `Interactive handoff in ${formatPaneRef(entry.label, entry.blockId)} was aborted.`
-					: `Interactive handoff in ${formatPaneRef(entry.label, entry.blockId)} was aborted while capturing output; pane remains open and tracked.`,
+					? `Interactive handoff in ${paneRef} was aborted.`
+					: `Interactive handoff in ${paneRef} was aborted while capturing output; pane remains open and tracked.`,
 			);
 		}
 
 		let closed = waited.outcome === "closed";
+		let closeWarning: string | undefined;
 		const shouldClose =
 			waited.outcome === "exited" &&
 			(raw.closeOnExit !== undefined ? raw.closeOnExit : waited.exitCode === 0);
@@ -654,6 +665,8 @@ async function handleHandoff(
 			if (closeRes.ok) {
 				removeClosedBlock(deps, entry.blockId);
 				closed = true;
+			} else {
+				closeWarning = `Could not auto-close handoff pane (${closeRes.error}); pane remains tracked.`;
 			}
 		}
 
@@ -665,18 +678,18 @@ async function handleHandoff(
 		if (waited.outcome === "exited") {
 			const errPart = waited.error ? ` (${waited.error})` : "";
 			headerLines.push(
-				`Handoff pane ${formatPaneRef(entry.label, entry.blockId)} exited with code ${waited.exitCode}${errPart} (${closed ? "closed" : "kept open"}).`,
+				`Handoff pane ${paneRef} exited with code ${waited.exitCode}${errPart} (${closed ? "closed" : "kept open"}).`,
 			);
 		} else if (waited.outcome === "closed") {
-			headerLines.push(`Handoff pane ${formatPaneRef(entry.label, entry.blockId)} was closed.`);
+			headerLines.push(`Handoff pane ${paneRef} was closed.`);
 		} else {
 			headerLines.push(
-				`Handoff pane ${formatPaneRef(entry.label, entry.blockId)} timed out after ${timeoutSeconds}s (kept open and focused).`,
+				`Handoff pane ${paneRef} timed out after ${timeoutSeconds}s (kept open and focused).`,
 			);
 		}
 		if (spawned.warning) headerLines.push(`warning: ${spawned.warning}`);
+		if (closeWarning) headerLines.push(`warning: ${closeWarning}`);
 		if (output.length > 0) headerLines.push("", output);
-
 		return okResult(headerLines.join("\n"), {
 			blockId: entry.blockId,
 			label: entry.label,
@@ -709,11 +722,12 @@ async function handleWait(
 	const target = resolveTrackedTarget(raw.target, "wait", deps.registry);
 	if (!target.ok) return target.result;
 	const entry = target.entry;
+	const paneRef = formatPaneRef(entry.label, entry.blockId);
 	if (!deps.registry.canRead(entry.blockId)) {
-		return errorResult(`Pane ${formatPaneRef(entry.label, entry.blockId)} cannot be waited on.`);
+		return errorResult(`Pane ${paneRef} cannot be waited on.`);
 	}
 
-	const maxLines = clampInt(raw.lines ?? deps.config.captureMaxLines, 1, 2000);
+	const maxLines = clampInt(raw.lines ?? deps.config.captureMaxLines, 1, MAX_CAPTURE_LINES);
 	const includeOutput = raw.includeOutput !== false;
 
 	if (entry.state === "exited" && entry.lastExit) {
@@ -724,7 +738,7 @@ async function handleWait(
 			return errorResult("rex_pane wait aborted.");
 		}
 		const errPart = entry.lastExit.error ? ` (${entry.lastExit.error})` : "";
-		const header = `Pane ${formatPaneRef(entry.label, entry.blockId)} already exited with code ${entry.lastExit.exitCode}${errPart}.`;
+		const header = `Pane ${paneRef} already exited with code ${entry.lastExit.exitCode}${errPart}.`;
 		return okResult(output.length > 0 ? `${header}\n\n${output}` : header, {
 			blockId: entry.blockId,
 			label: entry.label,
@@ -746,9 +760,7 @@ async function handleWait(
 			signal,
 		});
 		if (!waited.ok) {
-			return errorResult(
-				`Failed waiting for pane ${formatPaneRef(entry.label, entry.blockId)}: ${waited.error}`,
-			);
+			return errorResult(`Failed waiting for pane ${paneRef}: ${waited.error}`);
 		}
 
 		if (waited.outcome === "exited") {
@@ -766,13 +778,12 @@ async function handleWait(
 		let header: string;
 		if (waited.outcome === "exited") {
 			const errPart = waited.error ? ` (${waited.error})` : "";
-			header = `Pane ${formatPaneRef(entry.label, entry.blockId)} exited with code ${waited.exitCode}${errPart}.`;
+			header = `Pane ${paneRef} exited with code ${waited.exitCode}${errPart}.`;
 		} else if (waited.outcome === "closed") {
-			header = `Pane ${formatPaneRef(entry.label, entry.blockId)} closed.`;
+			header = `Pane ${paneRef} closed.`;
 		} else {
-			header = `Timed out waiting for pane ${formatPaneRef(entry.label, entry.blockId)} after ${timeoutSeconds}s.`;
+			header = `Timed out waiting for pane ${paneRef} after ${timeoutSeconds}s.`;
 		}
-
 		return okResult(output.length > 0 ? `${header}\n\n${output}` : header, {
 			blockId: entry.blockId,
 			label: entry.label,

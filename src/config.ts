@@ -15,6 +15,7 @@ export type PaneSpawnPlacement = (typeof PANE_SPAWN_PLACEMENTS)[number];
 
 export const AUTO_RENAME_MODES = ["block", "session", "off"] as const;
 export type AutoRenameMode = (typeof AUTO_RENAME_MODES)[number];
+export const MAX_CAPTURE_LINES = 2000;
 
 const VALID_PLACEMENTS: ReadonlySet<string> = new Set(PANE_SPAWN_PLACEMENTS);
 const VALID_AUTO_RENAME_MODES: ReadonlySet<string> = new Set(AUTO_RENAME_MODES);
@@ -133,7 +134,7 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 
 	let captureMaxLines = DEFAULT_CONFIG.captureMaxLines;
 	if (typeof obj.captureMaxLines === "number" && Number.isFinite(obj.captureMaxLines)) {
-		captureMaxLines = clampInt(obj.captureMaxLines, 1, 2000);
+		captureMaxLines = clampInt(obj.captureMaxLines, 1, MAX_CAPTURE_LINES);
 	} else if (obj.captureMaxLines !== undefined) {
 		warnings.push("captureMaxLines must be a finite number");
 	}

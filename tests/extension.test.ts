@@ -1251,10 +1251,16 @@ describe("omp-rex v2 extension integration", () => {
 		expect(appliedOrder).toEqual(["Initial Title", "Older Title", "Newer Title"]);
 	});
 
-	test("autoRename skips non-UI lifecycle hooks, aborts in-flight/queued renames on shutdown, and refreshes sessionLabel on dedup", async () => {
+	test("autoRename skips non-UI lifecycle hooks, aborts in-flight/queued renames on shutdown, and keeps sessionLabel consistent", async () => {
 		const renameSignals: AbortSignal[] = [];
 		const applied: string[] = [];
 		let inspectSessionLabel = "Old Label";
+		let holdNextInspect = false;
+		let inspectStarted!: () => void;
+		let inspectGate = new Promise<void>((r) => {
+			inspectStarted = r;
+		});
+		let releaseInspect!: () => void;
 		let blockFirstRename = false;
 		let firstRenameStarted!: () => void;
 		const firstRenameGate = new Promise<void>((r) => {
@@ -1262,7 +1268,6 @@ describe("omp-rex v2 extension integration", () => {
 		});
 		let releaseFirstRename!: () => void;
 		let throwOnRename = false;
-
 		const proc = createMemoryRexProcessAdapter({
 			exec: async (_bin, args, _timeout, signal) => {
 				if (args[0] === "block" && args[1] === "inspect") {
@@ -1281,11 +1286,19 @@ describe("omp-rex v2 extension integration", () => {
 					};
 				}
 				if (args[0] === "session" && args[1] === "inspect") {
+					const labelAtStart = inspectSessionLabel;
+					if (holdNextInspect) {
+						holdNextInspect = false;
+						inspectStarted();
+						await new Promise<void>((r) => {
+							releaseInspect = r;
+						});
+					}
 					return {
 						ok: true,
 						stdout: JSON.stringify({
 							session_id: "session:s1",
-							label: inspectSessionLabel,
+							label: labelAtStart,
 							windows: [{}],
 						}),
 					};
@@ -1330,7 +1343,7 @@ describe("omp-rex v2 extension integration", () => {
 		await fakeHeadless.handlers.get("agent_end")?.({}, nonUiCtx);
 		expect(applied).toEqual([]);
 
-		// 2. session mode refreshes workspaceTopology.sessionLabel on dedup fast path after stale inspectSession
+		// 2a. session mode preserves external Rex session rename on dedup fast path
 		const fakeSession = createFakePi();
 		createOmpRexExtension({
 			config: { ...DEFAULT_CONFIG, autoRename: "session" },
@@ -1338,23 +1351,41 @@ describe("omp-rex v2 extension integration", () => {
 			argv: ["omp", "cli.ts"],
 			rexProcess: proc,
 		})(fakeSession.pi);
+		let currentSessionName = "Feature Work";
 		const uiCtx: OmpExtensionContext = {
 			hasUI: true,
-			sessionManager: { getBranch: () => [], getSessionName: () => "Feature Work" },
+			sessionManager: { getBranch: () => [], getSessionName: () => currentSessionName },
 		};
 		await fakeSession.handlers.get("session_start")?.({}, uiCtx);
 		expect(applied).toEqual(["Feature Work"]);
-		// Simulate a second reconcileSession whose inspectSession still returns stale "Old Label"
-		inspectSessionLabel = "Old Label";
+		// External user rename in Rex -> reconcileSession reads "User Renamed"; dedup fast path must not clobber it
+		inspectSessionLabel = "User Renamed";
 		await fakeSession.handlers.get("session_switch")?.({}, uiCtx);
-		// Dedup fast path should not invoke rename again, yet still keep sessionLabel="Feature Work"
 		expect(applied).toEqual(["Feature Work"]);
-		const turn = fakeSession.handlers.get("before_agent_start")?.(
+		const turnAfterExternal = fakeSession.handlers.get("before_agent_start")?.(
 			{ systemPrompt: "Sys" },
 			uiCtx,
 		) as { systemPrompt?: string };
-		expect(turn.systemPrompt).toContain('session="Feature Work" [session:s1]');
+		expect(turnAfterExternal.systemPrompt).toContain('session="User Renamed" [session:s1]');
 
+		// 2b. stale in-flight inspectSession cannot overwrite a newer concurrent session rename
+		inspectSessionLabel = "Stale Before Rename";
+		holdNextInspect = true;
+		inspectGate = new Promise<void>((r) => {
+			inspectStarted = r;
+		});
+		const switchPromise = fakeSession.handlers.get("session_switch")?.({}, uiCtx) as Promise<void>;
+		await inspectGate;
+		currentSessionName = "Concurrent Title";
+		await fakeSession.handlers.get("agent_end")?.({}, uiCtx);
+		releaseInspect();
+		await switchPromise;
+		expect(applied).toEqual(["Feature Work", "Concurrent Title"]);
+		const turnAfterRace = fakeSession.handlers.get("before_agent_start")?.(
+			{ systemPrompt: "Sys" },
+			uiCtx,
+		) as { systemPrompt?: string };
+		expect(turnAfterRace.systemPrompt).toContain('session="Concurrent Title" [session:s1]');
 		// 3. Unexpected exception inside autoRename is swallowed safely
 		throwOnRename = true;
 		await fakeSession.handlers.get("agent_end")?.(
@@ -1514,7 +1545,7 @@ describe("omp-rex v2 extension integration", () => {
 			{ systemPrompt: "Base" },
 			ctx,
 		) as { systemPrompt?: string };
-		expect(turn1.systemPrompt).not.toContain("Recent pane events");
+		expect(turn1.systemPrompt).not.toContain("Recent Rex pane events:");
 
 		// 2. Handoff with closeOnExit: false where child_exited arrives on watcher AFTER handoff returns
 		notes.length = 0;
@@ -1541,7 +1572,7 @@ describe("omp-rex v2 extension integration", () => {
 			{ systemPrompt: "Base" },
 			ctx,
 		) as { systemPrompt?: string };
-		expect(turn2.systemPrompt).not.toContain("Recent pane events");
+		expect(turn2.systemPrompt).not.toContain("Recent Rex pane events:");
 
 		// 3. rex_pane wait on a wakeOnFail owned pane suppresses duplicate event, notification, and wake
 		notes.length = 0;
@@ -1585,9 +1616,38 @@ describe("omp-rex v2 extension integration", () => {
 		expect(notes).toHaveLength(2);
 		expect(notes[1].msg).toContain("exited with code 0");
 
-		// 5. /rex clean suppresses watcher block_closed notification & orphaned events
+		// 5. Unsuppressed exit from step 4 DOES appear in "Recent Rex pane events:" before draining
 		notes.length = 0;
-		fake.handlers.get("before_agent_start")?.({ systemPrompt: "Base" }, ctx); // drain prior exit
+		const turnWithExit = fake.handlers.get("before_agent_start")?.(
+			{ systemPrompt: "Base" },
+			ctx,
+		) as { systemPrompt?: string };
+		expect(turnWithExit.systemPrompt).toContain("Recent Rex pane events:");
+		expect(turnWithExit.systemPrompt).toContain("exited with code 0");
+
+		// 6. rex_pane close suppresses concurrent block_closed watcher notification & orphaned event
+		await fake.tools.get("rex_pane")!.execute(
+			"sp5",
+			{ action: "spawn", command: ["sleep", "60"], label: "temp" },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		notes.length = 0;
+		const closeRes = await fake.tools.get("rex_pane")!.execute("cl5", {
+			action: "close",
+			target: "temp",
+		});
+		expect(closeRes.isError).toBeFalsy();
+		expect(notes).toEqual([]);
+		const turnAfterClose = fake.handlers.get("before_agent_start")?.(
+			{ systemPrompt: "Base" },
+			ctx,
+		) as { systemPrompt?: string };
+		expect(turnAfterClose.systemPrompt).not.toContain("Recent Rex pane events:");
+
+		// 7. /rex clean suppresses watcher block_closed notification & orphaned events
+		notes.length = 0;
 		await fake.commands.get("rex")!.handler("clean", ctx);
 		expect(notes).toHaveLength(1);
 		expect(notes[0].msg).toContain("Closed 3 owned companion panes");
@@ -1595,6 +1655,6 @@ describe("omp-rex v2 extension integration", () => {
 			{ systemPrompt: "Base" },
 			ctx,
 		) as { systemPrompt?: string };
-		expect(turnAfterClean.systemPrompt).not.toContain("Recent pane events");
+		expect(turnAfterClean.systemPrompt).not.toContain("Recent Rex pane events:");
 	});
 });

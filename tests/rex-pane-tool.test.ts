@@ -762,4 +762,144 @@ describe("rex_pane tool", () => {
 		expect(listAborted.isError).toBe(true);
 		expect(listAborted.content[0].text).toContain("aborted");
 	});
+
+	test("handoff sanitizes prompt, warns on auto-close failure, spawn handles float abort, and handoff/wait validate parameter types", async () => {
+		const notifications: string[] = [];
+		let n = 0;
+		let abortOnFloat: AbortController | null = null;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "split") {
+					return { ok: true, stdout: JSON.stringify({ block_ids: [`block:01a2-ed000${++n}`] }) };
+				}
+				if (args[0] === "api" && args[1] === "call" && args[2] === "session.float_block") {
+					if (abortOnFloat) {
+						abortOnFloat.abort();
+						return { ok: false, error: "aborted" };
+					}
+					return { ok: true, stdout: JSON.stringify({ layer_id: "l1", revision: 1 }) };
+				}
+				if (args[0] === "wait") {
+					return { ok: true, stdout: JSON.stringify({ exit_code: 0 }) };
+				}
+				if (args[0] === "capture") {
+					return { ok: true, stdout: "done\n" };
+				}
+				if (args[0] === "block" && args[1] === "close") {
+					return { ok: false, error: "close_denied" };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		const registry = createPaneRegistry("block:self");
+		const tool = createRexPaneTool({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			notify: (msg) => notifications.push(msg),
+		});
+
+		// 1. handoff sanitizes prompt (strips ANSI/newlines & bounds length) and warns when auto-close fails
+		const longPrompt = `Line1\n\x1b[31mLine2\x1b[0m ${"x".repeat(250)}`;
+		const ho = await tool.execute(
+			"ho-warn",
+			{ action: "handoff", command: ["gh", "auth"], label: "auth", prompt: longPrompt },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(ho.isError).toBeFalsy();
+		expect(ho.details).toMatchObject({ outcome: "exited", exitCode: 0, closed: false });
+		expect(ho.content[0].text).toContain("kept open");
+		expect(ho.content[0].text).toContain("warning: Could not auto-close handoff pane (close_denied)");
+		expect(registry.has("block:01a2-ed0001")).toBe(true);
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0]).not.toContain("\n");
+		expect(notifications[0]).not.toContain("\x1b");
+		expect(notifications[0].length).toBeLessThan(260);
+
+		// 2. spawn abort during session.float_block tracks the created pane and returns abort error
+		const acSpawn = new AbortController();
+		abortOnFloat = acSpawn;
+		const spAborted = await tool.execute(
+			"sp-abort",
+			{ action: "spawn", command: ["npm", "run", "dev"], placement: "float" },
+			acSpawn.signal,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		abortOnFloat = null;
+		expect(spAborted.isError).toBe(true);
+		expect(spAborted.content[0].text).toContain("aborted");
+		expect(registry.has("block:01a2-ed0002")).toBe(true);
+
+		// 3. Invalid parameter types for handoff and wait
+		expect(
+			(
+				await tool.execute("bad-hp", {
+					action: "handoff",
+					command: ["echo"],
+					prompt: 123 as unknown as string,
+				})
+			).isError,
+		).toBe(true);
+		expect(
+			(
+				await tool.execute("bad-ht", {
+					action: "handoff",
+					command: ["echo"],
+					timeoutSeconds: Number.NaN,
+				})
+			).isError,
+		).toBe(true);
+		expect(
+			(
+				await tool.execute("bad-hc", {
+					action: "handoff",
+					command: ["echo"],
+					closeOnExit: "yes" as unknown as boolean,
+				})
+			).isError,
+		).toBe(true);
+		expect(
+			(
+				await tool.execute("bad-hl", {
+					action: "handoff",
+					command: ["echo"],
+					lines: Number.POSITIVE_INFINITY,
+				})
+			).isError,
+		).toBe(true);
+		expect(
+			(
+				await tool.execute("bad-wt", {
+					action: "wait",
+					target: "auth",
+					timeoutSeconds: "30" as unknown as number,
+				})
+			).isError,
+		).toBe(true);
+		expect(
+			(
+				await tool.execute("bad-wl", {
+					action: "wait",
+					target: "auth",
+					lines: Number.NaN,
+				})
+			).isError,
+		).toBe(true);
+		expect(
+			(
+				await tool.execute("bad-wo", {
+					action: "wait",
+					target: "auth",
+					includeOutput: "no" as unknown as boolean,
+				})
+			).isError,
+		).toBe(true);
+	});
 });
