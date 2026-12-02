@@ -1188,6 +1188,7 @@ describe("rex_pane tool", () => {
 		expect(w1.isError).toBeFalsy();
 		expect(w1.content[0].text).toContain("Spawned visible omp worker");
 		expect(w1.content[0].text).toContain("mode=interactive");
+		expect(w1.content[0].text).toContain('Use rex_pane wait/read/send/close with target "omp-worker"');
 		expect(w1.details).toEqual({
 			action: "worker",
 			blockId: "block:01a2-wkr001",
@@ -1987,5 +1988,128 @@ describe("rex_pane tool", () => {
 		expect(rAbort.content[0].text).toContain("aborted");
 		expect(timers.get(abortTimerId)?.cleared).toBe(true);
 		expect(proc.eventStreams[3].killed).toBe(true);
+	});
+
+	test("status wait fails fast on fallback stream close, ignores delayed initial probe after live status event, and includes paneRef on blocking worker abort", async () => {
+		let resolveDelayedProbe: ((res: { ok: true; stdout: string }) => void) | null = null;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "split") {
+					return { ok: true, stdout: JSON.stringify({ block_ids: ["block:01a2-abw001"] }) };
+				}
+				if (args[0] === "api" && args[2] === `${REX_TERMINAL_CREATOR}.program_status`) {
+					const payload = JSON.parse(args[3] ?? "{}");
+					if (payload.block_id === "block:01a2-rac001") {
+						return new Promise((resolve) => {
+							resolveDelayedProbe = resolve;
+						});
+					}
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				if (args[0] === "capture") {
+					return { ok: true, stdout: "live output\n" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-dsc001",
+			label: "disc-w",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: 1,
+		});
+		registry.addOwned({
+			blockId: "block:01a2-rac001",
+			label: "race-w",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: 2,
+		});
+
+		const tool = createRexPaneTool({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ompBinPath: "/usr/local/bin/omp",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		});
+
+		// 1. Fallback stream disconnecting fails fast instead of hanging until timeout
+		const pDiscErr = tool.execute("dc1", { action: "wait", target: "disc-w" });
+		await new Promise((r) => setTimeout(r, 10));
+		proc.eventStreams[0].emitClose(1, "socket disconnected");
+		const rDiscErr = await pDiscErr;
+		expect(rDiscErr.isError).toBe(true);
+		expect(rDiscErr.content[0].text).toContain("Failed waiting for pane");
+		expect(rDiscErr.content[0].text).toContain("socket disconnected");
+
+		// Fallback stream closing without error string includes exit code
+		const pDiscCode = tool.execute("dc2", { action: "wait", target: "disc-w" });
+		await new Promise((r) => setTimeout(r, 10));
+		proc.eventStreams[1].emitClose(137);
+		const rDiscCode = await pDiscCode;
+		expect(rDiscCode.isError).toBe(true);
+		expect(rDiscCode.content[0].text).toContain("event stream closed (code 137)");
+
+		// 2. Delayed initial "done" probe is ignored after a live "working" event arrives
+		const pRace = tool.execute("rc1", { action: "wait", target: "race-w" });
+		let settledRace = false;
+		void pRace.then(() => {
+			settledRace = true;
+		});
+		await new Promise((r) => setTimeout(r, 10));
+		expect(resolveDelayedProbe).not.toBeNull();
+
+		// Live "working" arrives BEFORE the delayed initial probe finishes
+		proc.eventStreams[2].emitLine(
+			sessionBlockEventLine("block:01a2-rac001", "program_status_changed", {
+				id: "",
+				record: { state: "working", message: "Processing new turn" },
+			}),
+		);
+		// Now the stale delayed initial probe resolves with "done"
+		resolveDelayedProbe!({
+			ok: true,
+			stdout: JSON.stringify({
+				records: [{ id: "", state: "done", message: "Old turn done" }],
+			}),
+		});
+		await new Promise((r) => setTimeout(r, 15));
+		expect(settledRace).toBe(false);
+		expect(registry.get("block:01a2-rac001")?.programStatus?.state).toBe("working");
+
+		// Live "done" settles the wait cleanly
+		proc.eventStreams[2].emitLine(
+			sessionBlockEventLine("block:01a2-rac001", "program_status_changed", {
+				id: "",
+				record: { state: "done", message: "New turn complete" },
+			}),
+		);
+		const rRace = await pRace;
+		expect(rRace.isError).toBeFalsy();
+		expect(rRace.content[0].text).toContain("New turn complete");
+		expect(rRace.details).toMatchObject({ waitFor: "status", outcome: "status_done" });
+
+		// 3. Aborting a blocking worker includes paneRef and leaves pane tracked
+		const ac = new AbortController();
+		const pWorkerAbort = tool.execute(
+			"wa1",
+			{ action: "worker", prompt: "Long task", label: "slow-worker", wait: true },
+			ac.signal,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		await new Promise((r) => setTimeout(r, 10));
+		ac.abort();
+		const rWorkerAbort = await pWorkerAbort;
+		expect(rWorkerAbort.isError).toBe(true);
+		expect(rWorkerAbort.content[0].text).toContain('"slow-worker" [abw001]');
+		expect(rWorkerAbort.content[0].text).toContain("pane remains open and tracked");
+		expect(registry.has("block:01a2-abw001")).toBe(true);
 	});
 });

@@ -395,7 +395,7 @@ function formatRelativeAge(updatedAt: string | undefined, nowMs: number): string
 	return `${diffDays}d ago`;
 }
 
-function formatStatusDetail(status: RexProgramStatus): string {
+export function formatStatusDetail(status: RexProgramStatus): string {
 	const title = status.title ? sanitizeSingleLine(status.title, 160) : "";
 	const message = status.message ? sanitizeSingleLine(status.message, 160) : "";
 	if (title && message && title !== message) {

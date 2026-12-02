@@ -28,6 +28,7 @@ import {
 	WORKER_THINKING_LEVELS,
 	buildOmpWorkerCommand,
 	formatAgentRadar,
+	formatStatusDetail,
 	isValidAgentRadarScope,
 	isValidAgentRadarStateFilter,
 	isValidWorkerMode,
@@ -793,16 +794,8 @@ type BlockStatusWaitOutcome =
 	| { readonly outcome: "exited"; readonly exitCode: number; readonly error?: string }
 	| { readonly outcome: "closed" }
 	| { readonly outcome: "timed_out" }
-	| { readonly outcome: "aborted" };
-
-function formatStatusDetail(status: RexProgramStatus): string {
-	const title = status.title ? sanitizeSingleLine(status.title, 160) : "";
-	const message = status.message ? sanitizeSingleLine(status.message, 160) : "";
-	if (title && message && title !== message) {
-		return sanitizeSingleLine(`${title} — ${message}`, 160);
-	}
-	return title || message;
-}
+	| { readonly outcome: "aborted" }
+	| { readonly outcome: "error"; readonly error: string };
 
 function isInitialStatusSnapshotStale(
 	entry: Pick<PaneEntry, "lastDispatchedAt" | "lastDispatchedStatusAt">,
@@ -854,6 +847,7 @@ async function waitForBlockStatus(
 	}
 
 	let settled = false;
+	let sawLiveStatusEvent = false;
 	let unsubscribe: (() => void) | null = null;
 	let fallbackStream: RexEventStreamHandle | null = null;
 	let timerHandle: unknown = null;
@@ -882,9 +876,16 @@ async function waitForBlockStatus(
 			if (ev.recordId.length > 0 || (ev.status?.id !== undefined && ev.status.id.length > 0)) {
 				return;
 			}
+			sawLiveStatusEvent = true;
 			if (!ev.status) return;
 			const matched = matchTerminalStatus(ev.status, options.stopOnBlocked);
 			if (matched) settle(matched);
+			return;
+		}
+		if (ev.kind === "program_status_removed") {
+			if (ev.recordId.length === 0) {
+				sawLiveStatusEvent = true;
+			}
 			return;
 		}
 		if (ev.kind === "child_exited") {
@@ -926,6 +927,13 @@ async function waitForBlockStatus(
 				}
 				onEvent(ev);
 			});
+			fallbackStream.onClose((code, error) => {
+				if (settled) return;
+				settle({
+					outcome: "error",
+					error: error || `event stream closed (code ${code ?? "unknown"})`,
+				});
+			});
 		}
 
 		if (!settled) {
@@ -943,7 +951,7 @@ async function waitForBlockStatus(
 						entry.blockId,
 						probeAbort.signal,
 					);
-					if (settled || !res.ok || !res.root) return;
+					if (settled || sawLiveStatusEvent || !res.ok || !res.root) return;
 					if (isInitialStatusSnapshotStale(entry, res.root)) return;
 					deps.registry.recordProgramStatus(entry.blockId, res.root, options.nowMs(), "", {
 						suppressUnread: true,
@@ -1007,13 +1015,19 @@ async function awaitTrackedPane(
 		signal,
 	} = options;
 	const paneRef = formatPaneRef(entry.label, entry.blockId);
+	const abortError = (): RexPaneToolResult =>
+		errorResult(
+			actionLabel === "worker"
+				? `rex_pane worker aborted while waiting on ${paneRef} (pane remains open and tracked).`
+				: `rex_pane ${actionLabel} aborted.`,
+		);
 
 	if (entry.state === "exited" && entry.lastExit) {
 		const output = includeOutput
 			? await captureBoundedTail(deps.rex, entry.blockId, maxLines, signal)
 			: "";
 		if (signal?.aborted) {
-			return errorResult(`rex_pane ${actionLabel} aborted.`);
+			return abortError();
 		}
 		let closed = false;
 		let closeWarning: string | undefined;
@@ -1070,6 +1084,9 @@ async function awaitTrackedPane(
 				signal,
 			});
 			if (!waited.ok) {
+				if (waited.error === "aborted") {
+					return abortError();
+				}
 				return errorResult(`Failed waiting for pane ${paneRef}: ${waited.error}`);
 			}
 
@@ -1083,7 +1100,7 @@ async function awaitTrackedPane(
 					? await captureBoundedTail(deps.rex, entry.blockId, maxLines, signal)
 					: "";
 			if (signal?.aborted) {
-				return errorResult(`rex_pane ${actionLabel} aborted.`);
+				return abortError();
 			}
 
 			let closed = waited.outcome === "closed";
@@ -1149,7 +1166,10 @@ async function awaitTrackedPane(
 		});
 
 		if (waited.outcome === "aborted") {
-			return errorResult(`rex_pane ${actionLabel} aborted.`);
+			return abortError();
+		}
+		if (waited.outcome === "error") {
+			return errorResult(`Failed waiting for pane ${paneRef}: ${waited.error}`);
 		}
 
 		if (
@@ -1184,7 +1204,7 @@ async function awaitTrackedPane(
 				? await captureBoundedTail(deps.rex, entry.blockId, maxLines, signal)
 				: "";
 		if (signal?.aborted) {
-			return errorResult(`rex_pane ${actionLabel} aborted.`);
+			return abortError();
 		}
 
 		let closed = waited.outcome === "closed";
@@ -1533,6 +1553,7 @@ async function handleWorker(
 			`Spawned visible omp worker ${paneRef} (mode=${mode}, placement=${entry.placement})`,
 			`  blockId: ${entry.blockId}`,
 			`  cwd: ${cwd}`,
+			`Use rex_pane wait/read/send/close with target "${entry.label}" to manage it.`,
 		];
 		if (spawned.warning) lines.push(`  warning: ${spawned.warning}`);
 		return okResult(lines.join("\n"), {
