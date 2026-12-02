@@ -14,46 +14,72 @@ mkdir -p "$scratch/plugin"
 cp package.json "$scratch/plugin/"
 cp -R extensions src "$scratch/plugin/"
 
-# Probe extension loaded after omp-rex to positively verify omp-rex evaluated and scrubbed token.
-mkdir -p "$scratch/probe"
-cat >"$scratch/probe/index.ts" <<'EOF'
-export default function () {
-	const state = (globalThis as Record<symbol, { tokenCaptured?: boolean } | undefined>)[
-		Symbol.for("omp-rex.ledger.v2")
-	];
-	if (!state?.tokenCaptured || process.env.OSC7577_TOKEN !== undefined) {
-		process.stderr.write("SMOKE_LOAD_PROBE=fail\n");
-		process.exit(42);
-	}
-	process.stderr.write("SMOKE_LOAD_PROBE=ok\n");
-}
-EOF
-
-echo "smoke: loading $scratch/plugin in $(HOME="$scratch/home" "$omp_bin" --version 2>/dev/null || echo omp)"
+omp_version="$(HOME="$scratch/home" "$omp_bin" --version 2>/dev/null || echo omp)"
+echo "smoke: loading $scratch/plugin in $omp_version (with REX_BLOCK)"
 if ! env -u PI_CODING_AGENT_DIR -u PI_CONFIG_DIR -u PI_CONFIG_FILES -u OMP_PROFILE -u PI_PROFILE \
 	-u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME \
-	HOME="$scratch/home" OSC7577_TOKEN="smoke-load-token-1234567890" \
-	"$omp_bin" models find __nonexistent__ --json --no-extensions -e "$scratch/plugin" -e "$scratch/probe" \
+	HOME="$scratch/home" REX_BLOCK="block:01a23398-93af-7eb1-ab9c-538faaaecde3" \
+	"$omp_bin" models find __nonexistent__ --json --no-extensions -e "$scratch/plugin" \
 	>"$scratch/stdout" 2>"$scratch/stderr"; then
 	cat "$scratch/stderr" >&2
-	echo "FAIL: omp exited with non-zero status while loading plugin" >&2
+	echo "FAIL: omp exited with non-zero status while loading plugin with REX_BLOCK" >&2
 	exit 1
 fi
 
 if grep -qiE "failed to load extension|syntaxerror|cannot find module|referenceerror|typeerror" "$scratch/stderr"; then
 	cat "$scratch/stderr" >&2
-	echo "FAIL: extension load error detected" >&2
+	echo "FAIL: extension load error detected (with REX_BLOCK)" >&2
 	exit 1
 fi
 
-if ! grep -q "^SMOKE_LOAD_PROBE=ok$" "$scratch/stderr"; then
-	cat "$scratch/stderr" >&2
-	echo "FAIL: omp-rex extension did not initialize as expected" >&2
+echo "smoke: loading $scratch/plugin in $omp_version (without REX_BLOCK)"
+if ! env -u PI_CODING_AGENT_DIR -u PI_CONFIG_DIR -u PI_CONFIG_FILES -u OMP_PROFILE -u PI_PROFILE \
+	-u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u REX_BLOCK \
+	HOME="$scratch/home" \
+	"$omp_bin" models find __nonexistent__ --json --no-extensions -e "$scratch/plugin" \
+	>"$scratch/stdout2" 2>"$scratch/stderr2"; then
+	cat "$scratch/stderr2" >&2
+	echo "FAIL: omp exited with non-zero status while loading plugin without REX_BLOCK" >&2
 	exit 1
 fi
+
+if grep -qiE "failed to load extension|syntaxerror|cannot find module|referenceerror|typeerror" "$scratch/stderr2"; then
+	cat "$scratch/stderr2" >&2
+	echo "FAIL: extension load error detected (without REX_BLOCK)" >&2
+	exit 1
+fi
+
+echo "smoke: verifying isolated registration with and without REX_BLOCK"
+bun -e '
+const mod = await import(process.argv[1]);
+function collect(env: Record<string, string>) {
+	const tools: string[] = [];
+	const commands: string[] = [];
+	const ext = mod.createOmpRexExtension({ env, argv: ["omp", "cli.ts"] });
+	ext({
+		on() {},
+		registerCommand(name: string) { commands.push(name); },
+		registerTool(tool: { name: string }) { tools.push(tool.name); },
+	});
+	return { tools, commands };
+}
+const inside = collect({ REX_BLOCK: "block:01a23398-93af-7eb1-ab9c-538faaaecde3" });
+if (!inside.commands.includes("rex") || !inside.tools.includes("rex_pane")) {
+	console.error("FAIL: expected /rex and rex_pane inside Rex, got:", inside);
+	process.exit(1);
+}
+const outside = collect({});
+if (!outside.commands.includes("rex") || outside.tools.includes("rex_pane")) {
+	console.error("FAIL: expected only /rex outside Rex, got:", outside);
+	process.exit(1);
+}
+console.log("smoke: isolated registration OK");
+' "$scratch/plugin/extensions/index.ts"
 
 echo "smoke: verifying CLI flag catalog against omp --help"
-HOME="$scratch/home" "$omp_bin" --help >"$scratch/help.txt" 2>&1
+env -u PI_CODING_AGENT_DIR -u PI_CONFIG_DIR -u PI_CONFIG_FILES -u OMP_PROFILE -u PI_PROFILE \
+	-u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u REX_BLOCK \
+	HOME="$scratch/home" "$omp_bin" --help >"$scratch/help.txt" 2>&1
 bun -e '
 import fs from "node:fs";
 import { OMP_FLAG_SPECS } from "./src/cli-flags.ts";

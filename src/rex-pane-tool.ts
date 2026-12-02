@@ -1,0 +1,525 @@
+import path from "node:path";
+import {
+	PANE_SPAWN_PLACEMENTS,
+	clampInt,
+	isValidPaneSpawnPlacement,
+	type OmpRexConfig,
+	type PaneSpawnPlacement,
+} from "./config.ts";
+import {
+	formatPaneRef,
+	formatPaneSummary,
+	formatSiblingTerminalSummary,
+	getUntrackedSiblingTerminals,
+	refreshPaneMetadata,
+	shortBlockId,
+	type PaneEntry,
+	type PaneRegistry,
+} from "./pane-registry.ts";
+import { asRecord, type RexClient } from "./rex.ts";
+import { tailBoundedOutput } from "./text.ts";
+
+const SHELL_MODES = ["login", "interactive", "none"] as const;
+type ShellMode = (typeof SHELL_MODES)[number];
+const VALID_SHELL_MODES: ReadonlySet<string> = new Set(SHELL_MODES);
+
+export interface RexPaneToolParams {
+	readonly action: "spawn" | "list" | "read" | "send" | "close";
+	readonly command?: readonly string[];
+	readonly label?: string;
+	readonly cwd?: string;
+	readonly placement?: PaneSpawnPlacement;
+	readonly ratio?: number;
+	readonly focus?: boolean;
+	readonly keepOpen?: boolean;
+	readonly shell?: ShellMode;
+	readonly wakeOnFail?: boolean;
+	readonly includeSessionBlocks?: boolean;
+	readonly target?: string;
+	readonly lines?: number;
+	readonly includeMeta?: boolean;
+	readonly text?: string;
+	readonly keys?: readonly string[];
+}
+
+export interface RexPaneToolResult {
+	readonly content: Array<{ readonly type: "text"; readonly text: string }>;
+	readonly details?: Record<string, unknown>;
+	readonly isError?: boolean;
+}
+
+export interface RexPaneToolContext {
+	readonly cwd?: string;
+}
+
+export interface RexPaneToolDefinition {
+	readonly name: "rex_pane";
+	readonly label: string;
+	readonly description: string;
+	readonly parameters: Record<string, unknown>;
+	execute(
+		toolCallId: string,
+		params: RexPaneToolParams,
+		signal?: AbortSignal,
+		onUpdate?: unknown,
+		ctx?: RexPaneToolContext,
+	): Promise<RexPaneToolResult>;
+}
+
+export interface RexPaneToolDeps {
+	readonly rex: Pick<
+		RexClient,
+		| "spawnBlock"
+		| "listBlocks"
+		| "captureBlock"
+		| "sendText"
+		| "sendKeys"
+		| "closeBlocks"
+		| "queryBlockProcess"
+		| "queryBlockPorts"
+	>;
+	readonly registry: PaneRegistry;
+	readonly config: OmpRexConfig;
+	readonly rexBlock: string;
+	readonly resolveSessionId: () => Promise<string | null>;
+	readonly onRegistryChanged: () => void;
+	readonly nowMs?: () => number;
+}
+
+const MAX_READ_OUTPUT_CHARS = 65_536;
+
+function errorResult(message: string): RexPaneToolResult {
+	return { content: [{ type: "text", text: message }], isError: true };
+}
+
+function okResult(text: string, details?: Record<string, unknown>): RexPaneToolResult {
+	return { content: [{ type: "text", text }], ...(details ? { details } : {}) };
+}
+
+function deriveLabel(
+	requested: string | undefined,
+	command: readonly string[],
+	existingLabels: ReadonlySet<string>,
+): string {
+	const cleanedRequested = requested?.trim();
+	const base =
+		cleanedRequested && cleanedRequested.length > 0
+			? cleanedRequested
+			: `omp-${path.basename(command[0] || "pane").replace(/[^A-Za-z0-9._-]/g, "") || "pane"}`;
+
+	if (!existingLabels.has(base.toLowerCase())) return base;
+	let suffix = 2;
+	while (existingLabels.has(`${base}-${suffix}`.toLowerCase())) {
+		suffix++;
+	}
+	return `${base}-${suffix}`;
+}
+
+function isValidShellMode(value: unknown): value is ShellMode {
+	return typeof value === "string" && VALID_SHELL_MODES.has(value);
+}
+
+function isStringArray(value: unknown): value is readonly string[] {
+	return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function resolveTrackedTarget(
+	value: unknown,
+	action: string,
+	registry: PaneRegistry,
+): { readonly ok: true; readonly entry: PaneEntry } | { readonly ok: false; readonly result: RexPaneToolResult } {
+	if (typeof value !== "string" || value.trim().length === 0) {
+		return {
+			ok: false,
+			result: errorResult(
+				`${action} requires a non-empty string target (pane block ID, short ID, or label).`,
+			),
+		};
+	}
+	const resolved = registry.resolveTarget(value);
+	if (!resolved.ok) {
+		return { ok: false, result: errorResult(resolved.error) };
+	}
+	return { ok: true, entry: resolved.entry };
+}
+
+async function handleSpawn(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	nowMs: () => number,
+	signal?: AbortSignal,
+	ctx?: RexPaneToolContext,
+): Promise<RexPaneToolResult> {
+	if (!isStringArray(raw.command) || raw.command.length === 0 || raw.command[0].length === 0) {
+		return errorResult("spawn requires a non-empty command array of strings.");
+	}
+	if (raw.label !== undefined && typeof raw.label !== "string") {
+		return errorResult("spawn label must be a string.");
+	}
+	if (raw.cwd !== undefined && typeof raw.cwd !== "string") {
+		return errorResult("spawn cwd must be a string.");
+	}
+	if (raw.placement !== undefined && !isValidPaneSpawnPlacement(raw.placement)) {
+		return errorResult(
+			`Invalid spawn placement "${String(raw.placement)}". Expected one of: ${PANE_SPAWN_PLACEMENTS.join(", ")}.`,
+		);
+	}
+	if (raw.ratio !== undefined && (typeof raw.ratio !== "number" || !Number.isFinite(raw.ratio))) {
+		return errorResult("spawn ratio must be a finite number between 10 and 90.");
+	}
+	if (raw.focus !== undefined && typeof raw.focus !== "boolean") {
+		return errorResult("spawn focus must be a boolean.");
+	}
+	if (raw.keepOpen !== undefined && typeof raw.keepOpen !== "boolean") {
+		return errorResult("spawn keepOpen must be a boolean.");
+	}
+	if (raw.shell !== undefined && !isValidShellMode(raw.shell)) {
+		return errorResult('spawn shell must be "login", "interactive", or "none".');
+	}
+	if (raw.wakeOnFail !== undefined && typeof raw.wakeOnFail !== "boolean") {
+		return errorResult("spawn wakeOnFail must be a boolean.");
+	}
+
+	const sessionId = await deps.resolveSessionId();
+	if (signal?.aborted) {
+		return errorResult("rex_pane spawn aborted.");
+	}
+	if (!sessionId) {
+		return errorResult("Unable to resolve current Rex session for REX_BLOCK.");
+	}
+
+	const placement: PaneSpawnPlacement = raw.placement ?? deps.config.defaultPlacement;
+	const ratio = raw.ratio !== undefined ? clampInt(raw.ratio, 10, 90) : undefined;
+	const existingLabels = new Set(deps.registry.list().map((p) => p.label.toLowerCase()));
+	const label = deriveLabel(raw.label, raw.command, existingLabels);
+	const cwd = raw.cwd || ctx?.cwd || process.cwd();
+
+	const spawned = await deps.rex.spawnBlock(
+		{
+			sessionId,
+			anchorBlockId: deps.rexBlock,
+			command: raw.command,
+			cwd,
+			label,
+			placement,
+			ratio,
+			focus: raw.focus ?? false,
+			keepOpen: raw.keepOpen ?? true,
+			shell: raw.shell ?? "login",
+		},
+		signal,
+	);
+	if (!spawned.ok) {
+		return errorResult(`Failed to spawn Rex pane: ${spawned.error}`);
+	}
+
+	const entry = deps.registry.addOwned({
+		blockId: spawned.blockId,
+		label,
+		placement: spawned.placement,
+		command: raw.command,
+		cwd,
+		wakeOnFail: raw.wakeOnFail ?? false,
+		createdAt: nowMs(),
+	});
+	deps.onRegistryChanged();
+
+	const lines = [
+		`Spawned owned Rex pane ${formatPaneRef(entry.label, entry.blockId)} (${entry.blockId})`,
+		`  placement: ${entry.placement}`,
+		`  command: ${raw.command.join(" ")}`,
+		`  cwd: ${cwd}`,
+	];
+	if (spawned.warning) lines.push(`  warning: ${spawned.warning}`);
+	return okResult(lines.join("\n"), {
+		blockId: entry.blockId,
+		label: entry.label,
+		placement: entry.placement,
+		command: [...raw.command],
+		cwd,
+	});
+}
+
+async function handleList(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	nowMs: () => number,
+	signal?: AbortSignal,
+): Promise<RexPaneToolResult> {
+	if (raw.includeSessionBlocks !== undefined && typeof raw.includeSessionBlocks !== "boolean") {
+		return errorResult("list includeSessionBlocks must be a boolean.");
+	}
+	const tracked = deps.registry.list();
+	await Promise.all(
+		tracked.map((entry) =>
+			refreshPaneMetadata(deps.rex, deps.registry, entry.blockId, nowMs(), signal),
+		),
+	);
+	if (signal?.aborted) {
+		return errorResult("rex_pane list aborted.");
+	}
+	const refreshed = deps.registry.list();
+	const out: string[] = [];
+	if (refreshed.length === 0) {
+		out.push("No tracked Rex panes.");
+	} else {
+		out.push("Tracked Rex panes:");
+		for (const entry of refreshed) {
+			out.push(formatPaneSummary(entry));
+		}
+	}
+
+	if (raw.includeSessionBlocks) {
+		const sessionId = await deps.resolveSessionId();
+		if (signal?.aborted) {
+			return errorResult("rex_pane list aborted.");
+		}
+		if (sessionId) {
+			const listed = await deps.rex.listBlocks(sessionId, signal);
+			if (listed.ok) {
+				const siblings = getUntrackedSiblingTerminals(listed.blocks, deps.rexBlock, deps.registry);
+				if (siblings.length > 0) {
+					out.push("", "Untracked sibling terminal blocks (attach with /rex watch <id>):");
+					for (const b of siblings) {
+						out.push(formatSiblingTerminalSummary(b));
+					}
+				}
+			}
+		}
+	}
+	return okResult(out.join("\n"));
+}
+
+async function handleRead(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	nowMs: () => number,
+	signal?: AbortSignal,
+): Promise<RexPaneToolResult> {
+	if (raw.lines !== undefined && (typeof raw.lines !== "number" || !Number.isFinite(raw.lines))) {
+		return errorResult("read lines must be a finite number.");
+	}
+	if (raw.includeMeta !== undefined && typeof raw.includeMeta !== "boolean") {
+		return errorResult("read includeMeta must be a boolean.");
+	}
+
+	const target = resolveTrackedTarget(raw.target, "read", deps.registry);
+	if (!target.ok) return target.result;
+	const entry = target.entry;
+	if (!deps.registry.canRead(entry.blockId)) {
+		return errorResult(`Pane ${formatPaneRef(entry.label, entry.blockId)} cannot be read.`);
+	}
+
+	const captured = await deps.rex.captureBlock(entry.blockId, signal);
+	if (!captured.ok) {
+		return errorResult(
+			`Failed to capture pane ${formatPaneRef(entry.label, entry.blockId)}: ${captured.error}`,
+		);
+	}
+
+	const maxLines = clampInt(raw.lines ?? deps.config.captureMaxLines, 1, 2000);
+	const bounded = tailBoundedOutput(captured.text, maxLines, MAX_READ_OUTPUT_CHARS);
+
+	const parts: string[] = [];
+	if (raw.includeMeta !== false) {
+		await refreshPaneMetadata(deps.rex, deps.registry, entry.blockId, nowMs(), signal);
+		if (signal?.aborted) {
+			return errorResult("rex_pane read aborted.");
+		}
+		const fresh = deps.registry.get(entry.blockId) ?? entry;
+		parts.push(formatPaneSummary(fresh));
+		if (fresh.cwd) parts.push(`cwd: ${fresh.cwd}`);
+	}
+	if (bounded.charTruncated) {
+		parts.push(
+			`[output truncated to last ${MAX_READ_OUTPUT_CHARS} chars; showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`,
+		);
+	} else if (captured.truncated) {
+		parts.push(`[output truncated from large scrollback; showing last ${bounded.shownLines} lines]`);
+	} else if (bounded.truncated) {
+		parts.push(`[showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`);
+	}
+	parts.push(bounded.text);
+	return okResult(parts.join("\n"));
+}
+
+async function handleSend(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	signal?: AbortSignal,
+): Promise<RexPaneToolResult> {
+	if (raw.text !== undefined && typeof raw.text !== "string") {
+		return errorResult("send text must be a string.");
+	}
+	if (
+		raw.keys !== undefined &&
+		(!isStringArray(raw.keys) || raw.keys.some((k) => k.length === 0))
+	) {
+		return errorResult("send keys must be an array of non-empty strings.");
+	}
+
+	const target = resolveTrackedTarget(raw.target, "send", deps.registry);
+	if (!target.ok) return target.result;
+	const entry = target.entry;
+	if (!deps.registry.canWrite(entry.blockId)) {
+		const shortId = shortBlockId(entry.blockId);
+		return errorResult(
+			`Pane ${formatPaneRef(entry.label, entry.blockId)} is read-only. Run /rex watch ${shortId} --writable to allow input.`,
+		);
+	}
+
+	const text = raw.text && raw.text.length > 0 ? raw.text : undefined;
+	const keys = raw.keys && raw.keys.length > 0 ? raw.keys : undefined;
+	if (!text && !keys) {
+		return errorResult("send requires non-empty text and/or keys.");
+	}
+	if (text) {
+		const res = await deps.rex.sendText(entry.blockId, text, signal);
+		if (!res.ok) return errorResult(`Failed to send text: ${res.error}`);
+	}
+	if (keys) {
+		if (signal?.aborted) {
+			return errorResult("rex_pane send aborted.");
+		}
+		const res = await deps.rex.sendKeys(entry.blockId, keys, signal);
+		if (!res.ok) return errorResult(`Failed to send keys: ${res.error}`);
+	}
+	return okResult(`Sent input to ${formatPaneRef(entry.label, entry.blockId)}.`);
+}
+
+async function handleClose(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	signal?: AbortSignal,
+): Promise<RexPaneToolResult> {
+	const target = resolveTrackedTarget(raw.target, "close", deps.registry);
+	if (!target.ok) return target.result;
+	const entry = target.entry;
+	if (!deps.registry.canClose(entry.blockId)) {
+		return errorResult(
+			`Refusing to close ${formatPaneRef(entry.label, entry.blockId)}: only owned companion panes can be closed by the agent.`,
+		);
+	}
+	const closed = await deps.rex.closeBlocks([entry.blockId], signal);
+	if (!closed.ok) {
+		return errorResult(
+			`Failed to close pane ${formatPaneRef(entry.label, entry.blockId)}: ${closed.error}`,
+		);
+	}
+	deps.registry.remove(entry.blockId);
+	deps.onRegistryChanged();
+	return okResult(`Closed owned Rex pane ${formatPaneRef(entry.label, entry.blockId)}.`);
+}
+
+export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition {
+	const nowMs = deps.nowMs ?? (() => Date.now());
+
+	return {
+		name: "rex_pane",
+		label: "Rex Pane",
+		description:
+			"Manage visible companion Rex terminal panes owned by this OMP session and read user-watched Rex panes. Owned panes support spawn/list/read/send/close; watched panes are read-only unless opted in via /rex watch --writable.",
+		parameters: {
+			type: "object",
+			properties: {
+				action: {
+					type: "string",
+					enum: ["spawn", "list", "read", "send", "close"],
+					description: "Operation to perform on Rex panes.",
+				},
+				command: {
+					type: "array",
+					items: { type: "string" },
+					description: "For spawn: argv array to run in the companion pane.",
+				},
+				label: {
+					type: "string",
+					description: "For spawn: short human-readable label for the pane.",
+				},
+				cwd: {
+					type: "string",
+					description: "For spawn: working directory (defaults to OMP session cwd).",
+				},
+				placement: {
+					type: "string",
+					enum: [...PANE_SPAWN_PLACEMENTS],
+					description: "For spawn: split-right, split-below, split-left, split-above, window, or float.",
+				},
+				ratio: {
+					type: "number",
+					description: "For split placements: new pane size percentage (10-90).",
+				},
+				focus: {
+					type: "boolean",
+					description: "For spawn: whether to focus the new pane (default false).",
+				},
+				keepOpen: {
+					type: "boolean",
+					description: "For spawn: keep pane open after command exits so output stays readable (default true).",
+				},
+				shell: {
+					type: "string",
+					enum: [...SHELL_MODES],
+					description: "For spawn: login (default), interactive, or none.",
+				},
+				wakeOnFail: {
+					type: "boolean",
+					description: "For spawn: queue a follow-up turn if the pane exits non-zero or reports error status (default false).",
+				},
+				includeSessionBlocks: {
+					type: "boolean",
+					description: "For list: also list untracked sibling terminal blocks in this Rex session.",
+				},
+				target: {
+					type: "string",
+					description: "For read/send/close: full block ID, short ID suffix, or unique pane label.",
+				},
+				lines: {
+					type: "number",
+					description: "For read: maximum trailing lines to return (default from config, max 2000).",
+				},
+				includeMeta: {
+					type: "boolean",
+					description: "For read: prepend refreshed state/process/ports summary (default true).",
+				},
+				text: {
+					type: "string",
+					description: "For send: literal text to send to the pane.",
+				},
+				keys: {
+					type: "array",
+					items: { type: "string" },
+					description: "For send: Rex key names to press (e.g. ['ctrl+c'], ['enter']).",
+				},
+			},
+			required: ["action"],
+		},
+
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			if (signal?.aborted) {
+				return errorResult("rex_pane operation aborted.");
+			}
+			const raw = asRecord(params);
+			if (!raw) {
+				return errorResult("rex_pane requires an object parameter payload.");
+			}
+
+			switch (raw.action) {
+				case "spawn":
+					return handleSpawn(raw, deps, nowMs, signal, ctx);
+				case "list":
+					return handleList(raw, deps, nowMs, signal);
+				case "read":
+					return handleRead(raw, deps, nowMs, signal);
+				case "send":
+					return handleSend(raw, deps, signal);
+				case "close":
+					return handleClose(raw, deps, signal);
+				default:
+					return errorResult(
+						`Unknown rex_pane action "${String(raw.action)}". Expected spawn, list, read, send, or close.`,
+					);
+			}
+		},
+	};
+}

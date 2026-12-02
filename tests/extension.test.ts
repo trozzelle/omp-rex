@@ -2,880 +2,790 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createOmpRexTestHandle, type OmpExtensionApi } from "../extensions/index.ts";
-import { DEFAULT_CONFIG, type OmpRexConfig } from "../src/config.ts";
-import { createProcessLedger, type ProcessLedger } from "../src/process-ledger.ts";
-import type { ProcessExecResult } from "../src/rex.ts";
 import {
-	createMemoryHostAdapter,
-	createMemoryRexProcessAdapter,
-	createMemoryTerminalAdapter,
-} from "./adapters.ts";
-
-const SESSION_A = "01a165a8-7467-71cb-b28d-0704b3a35a64";
-const SESSION_B = "01a165a8-7467-71cb-b28d-0704b3a35a65";
-const DEFAULT_FILE = "/home/u/.omp/agent/sessions/s.jsonl";
-
-function makeHarness(
-	overrides: {
-		ledger?: ProcessLedger;
-		token?: string;
-		launchEnv?: NodeJS.ProcessEnv;
-		argv?: string[];
-		config?: Partial<OmpRexConfig>;
-		configWarning?: string;
-		fileExists?: (p: string) => boolean;
-		existingFiles?: Iterable<string>;
-		tty?: boolean;
-		allowWrite?: boolean;
-		rexBlock?: string;
-		env?: NodeJS.ProcessEnv;
-		platform?: NodeJS.Platform;
-		uid?: number;
-		execRex?: (
-			bin: string,
-			args: readonly string[],
-			timeoutMs: number,
-		) => Promise<ProcessExecResult> | ProcessExecResult;
-	} = {},
-) {
-	const handlers = new Map<string, Array<(...args: any[]) => any>>();
-	const commands = new Map<string, any>();
-	const notifications: Array<{ msg: string; level?: string }> = [];
+	createOmpRexExtension,
+	type OmpExtensionApi,
+	type OmpExtensionContext,
+} from "../extensions/index.ts";
+import { DEFAULT_CONFIG } from "../src/config.ts";
+import { PANES_ENTRY_TYPE } from "../src/pane-registry.ts";
+import { REX_CONTEXT_MARKER } from "../src/rex-context.ts";
+import type { RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
+import { createMemoryRexProcessAdapter } from "./adapters.ts";
+function createFakePi() {
+	const handlers = new Map<string, (event: unknown, ctx: OmpExtensionContext) => unknown>();
+	const commands = new Map<
+		string,
+		{
+			description: string;
+			getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string }> | null;
+			handler: (rawArgs: string, ctx: OmpExtensionContext) => Promise<void> | void;
+		}
+	>();
+	const tools = new Map<string, RexPaneToolDefinition>();
+	const appended: Array<{ customType: string; data: unknown }> = [];
+	const sentMessages: Array<{ msg: unknown; opts: unknown }> = [];
 
 	const pi: OmpExtensionApi = {
-		on(event, fn) {
-			const list = handlers.get(event) ?? [];
-			list.push(fn);
-			handlers.set(event, list);
+		on(event, handler) {
+			handlers.set(event, handler as (event: unknown, ctx: OmpExtensionContext) => unknown);
 		},
 		registerCommand(name, def) {
 			commands.set(name, def);
 		},
+		registerTool(tool) {
+			tools.set(tool.name, tool);
+		},
+		appendEntry(customType, data) {
+			appended.push({ customType, data });
+		},
+		sendMessage(msg, opts) {
+			sentMessages.push({ msg, opts });
+		},
 	};
 
-	const launchEnv: NodeJS.ProcessEnv = { ...overrides.launchEnv };
-	if (overrides.token !== undefined) launchEnv.OSC7577_TOKEN = overrides.token;
-	const ledger =
-		overrides.ledger ??
-		createProcessLedger({
-			env: launchEnv,
-			cwd: "/work/repo",
-			execPath: "/usr/local/bin/omp",
-			argv: ["bun", "/$bunfs/root/omp-darwin-arm64", ...(overrides.argv ?? [])],
-		});
-
-	const hostEnv: NodeJS.ProcessEnv = { ...overrides.env };
-	if (overrides.rexBlock !== undefined) hostEnv.REX_BLOCK = overrides.rexBlock;
-
-	const host = createMemoryHostAdapter({
-		platform: overrides.platform ?? "darwin",
-		pid: 4242,
-		uid: overrides.uid ?? 501,
-		nowMs: 1_795_543_200_000,
-		env: hostEnv,
-		existingFiles: overrides.existingFiles ?? [DEFAULT_FILE],
-		fileExists: overrides.fileExists,
-	});
-	const terminal = createMemoryTerminalAdapter({
-		tty: overrides.tty ?? true,
-		allowWrite: overrides.allowWrite ?? true,
-	});
-	const rexProcess = createMemoryRexProcessAdapter({
-		exec:
-			overrides.execRex ??
-			((_bin, args) => {
-				if (args[0] === "config") {
-					return { ok: true, stdout: JSON.stringify({ resume_rules: [] }) };
-				}
-				return { ok: true, stdout: JSON.stringify({ records: [] }) };
-			}),
-	});
-
-	const handle = createOmpRexTestHandle({
-		ledger,
-		config: { ...DEFAULT_CONFIG, ...overrides.config },
-		configWarning: overrides.configWarning,
-		host,
-		terminal,
-		rexProcess,
-	});
-	handle.extension(pi);
-
-	const makeCtx = (
-		opts: { hasUI?: boolean; cwd?: string; sessionId?: string; sessionFile?: string } = {},
-	) => ({
-		hasUI: opts.hasUI ?? true,
-		cwd: opts.cwd ?? "/work/repo",
-		sessionManager: {
-			getSessionId: () => (opts.sessionId !== undefined ? opts.sessionId : SESSION_A),
-			getSessionFile: () => (opts.sessionFile !== undefined ? opts.sessionFile : DEFAULT_FILE),
-		},
-		ui: {
-			notify(msg: string, level?: string) {
-				notifications.push({ msg, level });
-			},
-		},
-	});
-
-	async function emit(event: string, payload: any, ctx: any) {
-		const list = handlers.get(event) ?? [];
-		let last: any;
-		for (const fn of list) last = await fn(payload, ctx);
-		return last;
-	}
-
-	async function runRex(rawArgs: string, ctx = makeCtx()) {
-		await commands.get("rex").handler(rawArgs, ctx);
-		return notifications.at(-1)!;
-	}
-
-	return {
-		handle,
-		settle: handle.settle,
-		host,
-		terminal,
-		rexProcess,
-		writes: terminal.writes,
-		notifications,
-		commands,
-		emit,
-		runRex,
-		makeCtx,
-		handlers,
-	};
+	return { pi, handlers, commands, tools, appended, sentMessages };
 }
 
-describe("omp-rex extension lifecycle", () => {
-	test("defers OSC 7577 report until session file exists on disk, then emits on agent_end", async () => {
-		const h = makeHarness({
-			token: "dummy-token-replace-me-1234",
-			existingFiles: [],
+describe("omp-rex v2 extension integration", () => {
+	test("does not register rex_pane outside Rex and /rex status reports unset", async () => {
+		const fake = createFakePi();
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: true, stdout: JSON.stringify({ resume_rules: [] }) }),
 		});
-		const ctx = h.makeCtx();
+		const ext = createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: {},
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		});
+		ext(fake.pi);
 
-		await h.emit("session_start", { type: "session_start" }, ctx);
-		expect(h.writes).toHaveLength(0);
-		expect((await h.runRex("status", ctx)).msg).toContain(
-			"Last report: none (deferred_until_session_on_disk)",
-		);
+		expect(fake.tools.has("rex_pane")).toBe(false);
+		expect(fake.commands.has("rex")).toBe(true);
 
-		h.host.addFile(DEFAULT_FILE);
-		await h.emit("agent_end", { type: "agent_end" }, ctx);
-		expect(h.writes).toHaveLength(1);
-		expect(h.writes[0]).toStartWith("\x1b]7577;pid=4242:time=1795543200:argv=");
-		expect((await h.runRex("status", ctx)).msg).toContain(`Last report: omp --resume ${SESSION_A}`);
+		const notes: string[] = [];
+		await fake.commands.get("rex")!.handler("status", {
+			hasUI: true,
+			ui: { notify: (m) => notes.push(m) },
+		});
+		expect(notes[0]).toContain("REX_BLOCK: (unset)");
 	});
 
-	test("never registers session_shutdown handler and never clears on shutdown", () => {
-		const h = makeHarness({ token: "dummy-token-replace-me-1234" });
-		expect(h.handlers.has("session_shutdown")).toBe(false);
-	});
-
-	test("emits clear=1 when switching from a reported session to an ephemeral or invalid session", async () => {
-		const h = makeHarness({ token: "dummy-token-replace-me-1234" });
-		await h.emit("session_start", { type: "session_start" }, h.makeCtx());
-		expect(h.writes).toHaveLength(1);
-
-		await h.emit("session_switch", { type: "session_switch" }, h.makeCtx({ sessionFile: "" }));
-		expect(h.writes).toHaveLength(2);
-		expect(h.writes[1]).toContain(":clear=1:");
-		expect((await h.runRex("status")).msg).toContain("Last report: none (ephemeral_session)");
-
-		// Re-report then transition to invalid UUID -> clears again.
-		await h.emit("session_switch", { type: "session_switch" }, h.makeCtx());
-		expect(h.writes).toHaveLength(3);
-		await h.emit(
-			"session_switch",
-			{ type: "session_switch" },
-			h.makeCtx({ sessionId: "not-a-uuid" }),
-		);
-		expect(h.writes).toHaveLength(4);
-		expect(h.writes[3]).toContain(":clear=1:");
-		expect((await h.runRex("status")).msg).toContain("Last report: none (invalid_session_id)");
-	});
-
-	test("preserves live report state across module re-evaluation so clear=1 still fires while config refreshes", async () => {
-		const sharedLedger = createProcessLedger({
-			env: { OSC7577_TOKEN: "dummy-token-replace-me-1234" },
-			cwd: "/work/repo",
-			execPath: "/usr/local/bin/omp",
-			argv: ["bun", "/$bunfs/root/omp-darwin-arm64"],
-		});
-
-		const beforeReEval = makeHarness({ ledger: sharedLedger, config: { resumeMode: "resume" } });
-		await beforeReEval.emit("session_start", {}, beforeReEval.makeCtx());
-		expect(beforeReEval.writes).toHaveLength(1);
-
-		// Simulate module re-evaluation with updated config sharing the same Process Ledger.
-		const afterReEval = makeHarness({ ledger: sharedLedger, config: { resumeMode: "restore" } });
-		expect((await afterReEval.runRex("status")).msg).toContain("resumeMode=restore");
-		expect((await afterReEval.runRex("status")).msg).toContain(
-			`Last report: omp --resume ${SESSION_A}`,
-		);
-
-		// Switching to an ephemeral session after module re-evaluation still emits clear=1.
-		await afterReEval.emit("session_switch", {}, afterReEval.makeCtx({ sessionFile: "" }));
-		expect(afterReEval.writes).toHaveLength(1);
-		expect(afterReEval.writes[0]).toContain(":clear=1:");
-	});
-
-	test("binds both a UI and a non-UI session to the same extension instance without cross-contamination", async () => {
-		let resolveRule!: (val: ProcessExecResult) => void;
-		const rulePromise = new Promise<ProcessExecResult>((r) => {
-			resolveRule = r;
-		});
-		const h = makeHarness({
-			token: "dummy-token-replace-me-1234",
-			rexBlock: "blk_shared",
-			execRex: (_bin, args) =>
-				args[0] === "config" ? rulePromise : { ok: true, stdout: '{"records":[]}' },
-		});
-
-		// Bind a second OmpExtensionApi (representing a subagent / non-UI session) to the same extension function.
-		const subHandlers = new Map<string, Array<(...args: any[]) => any>>();
-		const subPi: OmpExtensionApi = {
-			on(event, fn) {
-				const list = subHandlers.get(event) ?? [];
-				list.push(fn);
-				subHandlers.set(event, list);
+	test("reconciles persisted panes on session_start, injects & drains events on before_agent_start, wakes on fail, and respects closeOwnedOnExit", async () => {
+		const fake = createFakePi();
+		const closedBlocks: string[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:01a2-self00",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:01a2-self00",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-live01",
+									label: "dev",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-watc02",
+									label: "logs",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "call" && args[4] === "process") {
+					return { ok: true, stdout: JSON.stringify({ foreground: { pid: 99, name: "bun" } }) };
+				}
+				if (args[0] === "block" && args[1] === "call" && args[4] === "ports") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							status: "ok",
+							ports: [{ address: "127.0.0.1", port: 3000, protocol: "tcp" }],
+						}),
+					};
+				}
+				if (args[0] === "capture") {
+					return { ok: true, stdout: "Error: port already in use\n" };
+				}
+				if (args[0] === "block" && args[1] === "close") {
+					closedBlocks.push(...args.slice(2));
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "" };
 			},
-			registerCommand() {},
+		});
+
+		const ext = createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, closeOwnedOnExit: true },
+			env: { REX_BLOCK: "block:01a2-self00" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		});
+		ext(fake.pi);
+
+		expect(fake.tools.has("rex_pane")).toBe(true);
+		expect(fake.commands.get("rex")?.getArgumentCompletions?.("wa")).toEqual([
+			{ value: "watch", label: "watch" },
+		]);
+
+		const notifications: Array<{ msg: string; level: string }> = [];
+		const ctx: OmpExtensionContext = {
+			hasUI: true,
+			cwd: "/repo",
+			sessionManager: {
+				getBranch: () => [
+					{
+						type: "custom",
+						customType: PANES_ENTRY_TYPE,
+						data: {
+							version: 1,
+							sessionId: "session:s1",
+							panes: [
+								{
+									blockId: "block:01a2-live01",
+									label: "dev",
+									role: "owned",
+									writable: true,
+									wakeOnFail: true,
+									placement: "split-right",
+									createdAt: 1,
+								},
+								{
+									blockId: "block:01a2-watc02",
+									label: "logs",
+									role: "watched",
+									writable: false,
+									wakeOnFail: false,
+									placement: "existing",
+									createdAt: 2,
+								},
+								{
+									blockId: "block:01a2-dead99",
+									label: "old",
+									role: "owned",
+									writable: true,
+									wakeOnFail: false,
+									placement: "split-below",
+									createdAt: 3,
+								},
+							],
+						},
+					},
+				],
+			},
+			ui: {
+				notify(msg, level) {
+					notifications.push({ msg, level });
+				},
+			},
 		};
-		h.handle.extension(subPi);
 
-		async function emitSub(event: string, payload: any, ctx: any) {
-			const list = subHandlers.get(event) ?? [];
-			let last: any;
-			for (const fn of list) last = await fn(payload, ctx);
-			return last;
-		}
+		await fake.handlers.get("session_start")?.({}, ctx);
 
-		const uiCtx = h.makeCtx({ hasUI: true, sessionId: SESSION_A });
-		const subCtx = h.makeCtx({ hasUI: false, sessionId: SESSION_B, sessionFile: "" });
+		// Pruned dead99 -> persisted cleaned snapshot, and watcher started
+		expect(fake.appended).toHaveLength(1);
+		expect(fake.appended[0].customType).toBe(PANES_ENTRY_TYPE);
+		expect(proc.eventStreams).toHaveLength(1);
 
-		// Start UI session report (in-flight awaiting Rex rule query), then fire non-UI session events.
-		const uiStart = h.emit("session_start", {}, uiCtx);
-		await emitSub("session_start", {}, subCtx);
-		await emitSub("session_switch", {}, subCtx);
-		await emitSub("agent_end", {}, subCtx);
-		expect(await emitSub("before_agent_start", { systemPrompt: ["sub"] }, subCtx)).toBeUndefined();
+		// Emit non-zero child_exited on wakeOnFail owned pane
+		proc.eventStreams[0].emitLine(
+			JSON.stringify({
+				type: "session_event",
+				payload: {
+					session_id: "session:s1",
+					event: {
+						type: "block_event",
+						payload: {
+							block_id: "block:01a2-live01",
+							creator_name: "com.superlogical.terminal",
+							name: "child_exited",
+							payload: { exit_code: 1, error: "exit status 1" },
+						},
+					},
+				},
+			}),
+		);
+		await new Promise((r) => setTimeout(r, 15));
 
-		// Completing the rule query must still emit the UI session's report.
-		resolveRule({ ok: true, stdout: JSON.stringify({ resume_rules: [] }) });
-		await uiStart;
-		expect(h.writes).toHaveLength(1);
-		expect((await h.runRex("status", uiCtx)).msg).toContain(`Last report: omp --resume ${SESSION_A}`);
+		expect(notifications.some((n) => n.level === "warning" && n.msg.includes("dev"))).toBe(true);
+		expect(fake.sentMessages).toHaveLength(1);
+		expect(fake.sentMessages[0].opts).toEqual({ deliverAs: "followUp", triggerTurn: true });
+		expect((fake.sentMessages[0].msg as { content: string }).content).toContain("port already in use");
 
-		// Subsequent non-UI session events must not emit clear=1 or clobber UI report state.
-		await emitSub("session_switch", {}, subCtx);
-		await emitSub("agent_start", {}, subCtx);
-		expect(h.writes).toHaveLength(1);
-		const status = (await h.runRex("status", uiCtx)).msg;
-		expect(status).toContain(`Last report: omp --resume ${SESSION_A}`);
-		expect(status).not.toContain("Last skip:");
+		// First before_agent_start injects tracked panes + recent event and drains events
+		const turn1 = fake.handlers.get("before_agent_start")?.(
+			{ systemPrompt: "System." },
+			ctx,
+		) as { systemPrompt?: string };
+		expect(turn1.systemPrompt).toContain(REX_CONTEXT_MARKER);
+		expect(turn1.systemPrompt).toContain("dev [live01]");
+		expect(turn1.systemPrompt).toContain("Recent Rex pane events:");
 
-		// UI session still receives Rex Session Context while non-UI session does not.
-		const uiPrompt = await h.emit("before_agent_start", { systemPrompt: ["ui"] }, uiCtx);
-		expect(uiPrompt.systemPrompt).toHaveLength(2);
-		expect(uiPrompt.systemPrompt[1]).toContain("REX_BLOCK=blk_shared");
-		expect(await emitSub("before_agent_start", { systemPrompt: ["sub"] }, subCtx)).toBeUndefined();
+		// Second turn does not repeat drained events
+		const turn2 = fake.handlers.get("before_agent_start")?.(
+			{ systemPrompt: "System." },
+			ctx,
+		) as { systemPrompt?: string };
+		expect(turn2.systemPrompt).toContain("dev [live01]");
+		expect(turn2.systemPrompt).not.toContain("Recent Rex pane events:");
+
+		// Shutdown stops watcher and closes only owned panes (never watched)
+		await fake.handlers.get("session_shutdown")?.({}, ctx);
+		expect(proc.eventStreams[0].killed).toBe(true);
+		expect(closedBlocks).toEqual(["block:01a2-live01"]);
 	});
 
-	test("ignores subagent / non-UI sessions completely and respects sessionContext=false", async () => {
-		const h = makeHarness({ token: "dummy-token-replace-me-1234", rexBlock: "blk_1" });
-		const ctx = h.makeCtx({ hasUI: false });
-		await h.emit("session_start", { type: "session_start" }, ctx);
-		const res = await h.emit("before_agent_start", { systemPrompt: ["base"] }, ctx);
-		expect(h.writes).toHaveLength(0);
-		expect(res).toBeUndefined();
+	test("leaves owned panes running on shutdown when closeOwnedOnExit is false and skips context under --no-tools", async () => {
+		const fake = createFakePi();
+		const closedBlocks: string[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:self",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "split") {
+					return { ok: true, stdout: JSON.stringify({ block_ids: ["block:own1"] }) };
+				}
+				if (args[0] === "block" && args[1] === "close") {
+					closedBlocks.push(...args.slice(2));
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
 
-		const noCtxH = makeHarness({ rexBlock: "blk_1", config: { sessionContext: false } });
+		const ext = createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts", "--no-tools"],
+			rexProcess: proc,
+		});
+		ext(fake.pi);
+
 		expect(
-			await noCtxH.emit("before_agent_start", { systemPrompt: ["base"] }, noCtxH.makeCtx()),
-		).toBeUndefined();
-	});
-
-	test("gates Rex context injection using arity-aware --no-tools detection (fixes --model --no-tools)", async () => {
-		const noToolsH = makeHarness({ argv: ["--no-tools"], rexBlock: "blk_1" });
-		expect(
-			await noToolsH.emit("before_agent_start", { systemPrompt: ["base"] }, noToolsH.makeCtx()),
+			fake.handlers.get("before_agent_start")?.({ systemPrompt: "Sys" }, { hasUI: true }),
 		).toBeUndefined();
 
-		// --no-tools consumed as value of --model must NOT suppress Rex Session Context.
-		const modelValH = makeHarness({ argv: ["--model", "--no-tools"], rexBlock: "blk_1" });
-		const injected = await modelValH.emit(
-			"before_agent_start",
-			{ systemPrompt: ["base"] },
-			modelValH.makeCtx(),
+		await fake.tools.get("rex_pane")!.execute(
+			"c1",
+			{ action: "spawn", command: ["bun", "dev"], label: "dev" },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
 		);
-		expect(injected.systemPrompt).toHaveLength(2);
-		expect(injected.systemPrompt[1]).toContain("REX_BLOCK=blk_1");
+		await fake.handlers.get("session_shutdown")?.({}, { hasUI: true });
+		expect(closedBlocks).toEqual([]);
+		expect(proc.eventStreams[0].killed).toBe(true);
 	});
 
-	test("shows one-time untrusted warning deterministically via settle() without setTimeout", async () => {
-		const h = makeHarness({
-			token: "dummy-token-replace-me-1234",
-			rexBlock: "blk_1",
-			execRex: (_bin, args) => {
-				if (args[0] === "config") {
-					return { ok: true, stdout: JSON.stringify({ resume_rules: [] }) };
-				}
-				return {
-					ok: true,
-					stdout: JSON.stringify({
-						records: [
-							{ owner: { pid: 4242 }, chosen: true, trusted: false, untrusted_reason: "no_rule" },
-						],
-					}),
-				};
-			},
-		});
-		const ctx = h.makeCtx();
-		await h.emit("session_start", { type: "session_start" }, ctx);
-		await h.settle();
-		expect(h.notifications.some((n) => n.msg.includes("no_rule"))).toBe(true);
-	});
-
-	test("retries trust verification after empty query, error, thrown rejection, or missing notify and latches once delivered", async () => {
-		let recordCalls = 0;
-		const h = makeHarness({
-			token: "dummy-token-replace-me-1234",
-			rexBlock: "blk_1",
-			execRex: (_bin, args) => {
-				if (args[0] === "config") {
-					return { ok: true, stdout: JSON.stringify({ resume_rules: [] }) };
-				}
-				recordCalls++;
-				if (recordCalls === 1) return { ok: true, stdout: JSON.stringify({ records: [] }) };
-				if (recordCalls === 2) return { ok: false, error: "rex_timeout" };
-				if (recordCalls === 3) return Promise.reject(new Error("transient_ipc_failure"));
-				return {
-					ok: true,
-					stdout: JSON.stringify({
-						records: [
-							{ owner: { pid: 4242 }, chosen: false, trusted: true, rule: "other" },
-							{ owner: { pid: 4242 }, chosen: true, trusted: false, untrusted_reason: "no_rule" },
-						],
-					}),
-				};
-			},
-		});
-		const ctx = h.makeCtx();
-		const ctxWithoutNotify = { ...h.makeCtx(), ui: undefined };
-
-		// 1: empty records -> retries.
-		await h.emit("session_start", {}, ctx);
-		await h.settle();
-		expect(h.notifications).toHaveLength(0);
-
-		// 2: rex error result -> retries.
-		await h.emit("session_switch", {}, ctx);
-		await h.settle();
-		expect(h.notifications).toHaveLength(0);
-
-		// 3: thrown rejection caught by .catch() -> retries.
-		await h.emit("session_switch", {}, ctx);
-		await h.settle();
-		expect(h.notifications).toHaveLength(0);
-
-		// 4: untrusted record with no notify callback -> does not latch, retries later.
-		await h.emit("session_switch", {}, ctxWithoutNotify);
-		await h.settle();
-		expect(h.notifications).toHaveLength(0);
-
-		// 5: untrusted record with notify callback -> delivers warning and latches.
-		await h.emit("session_switch", {}, ctx);
-		await h.settle();
-		expect(h.notifications).toHaveLength(1);
-		expect(h.notifications[0].msg).toContain("no_rule");
-
-		// Once latched, subsequent reports do not re-query.
-		await h.emit("session_switch", {}, ctx);
-		await h.settle();
-		expect(recordCalls).toBe(5);
-	});
-
-	test("latches trust verification when Rex reports a trusted record so it is not re-queried", async () => {
-		let recordCalls = 0;
-		const h = makeHarness({
-			token: "dummy-token-replace-me-1234",
-			rexBlock: "blk_1",
-			execRex: (_bin, args) => {
-				if (args[0] === "config") {
-					return { ok: true, stdout: JSON.stringify({ resume_rules: [] }) };
-				}
-				recordCalls++;
-				return {
-					ok: true,
-					stdout: JSON.stringify({
-						records: [{ owner: { pid: 4242 }, chosen: true, trusted: true, rule: "omp" }],
-					}),
-				};
-			},
-		});
-		const ctx = h.makeCtx();
-
-		await h.emit("session_start", {}, ctx);
-		await h.settle();
-		expect(recordCalls).toBe(1);
-		expect(h.notifications).toHaveLength(0);
-
-		await h.emit("session_switch", {}, ctx);
-		await h.settle();
-		expect(recordCalls).toBe(1);
-		expect(h.notifications).toHaveLength(0);
-	});
-
-	test("emits clear=1 when a refreshed rule now refuses a previously reported launch flag", async () => {
-		let refuseYolo = false;
-		const h = makeHarness({
-			token: "dummy-token-replace-me-1234",
-			argv: ["--yolo"],
-			execRex: (_bin, args) => {
-				if (args[0] === "config") {
+	test("clears tracked panes and stops watcher when switching to a session with no persisted panes", async () => {
+		const fake = createFakePi();
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
 					return {
 						ok: true,
 						stdout: JSON.stringify({
-							resume_rules: [
+							session_id: "session:s1",
+							block: {
+								block_id: "block:self",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
 								{
-									name: "omp",
-									rule: {
-										command: ["omp", ["--resume", "--restore"], { match: "uuid" }],
-										flags: { "--yolo": refuseYolo ? "refuse" : "keep" },
+									block_id: "block:self",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-live01",
+									label: "dev",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		const ext = createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		});
+		ext(fake.pi);
+
+		await fake.handlers.get("session_start")?.(
+			{},
+			{
+				hasUI: true,
+				sessionManager: {
+					getBranch: () => [
+						{
+							type: "custom",
+							customType: PANES_ENTRY_TYPE,
+							data: {
+								version: 1,
+								sessionId: "session:s1",
+								panes: [
+									{
+										blockId: "block:01a2-live01",
+										label: "dev",
+										role: "owned",
+										writable: true,
+										wakeOnFail: false,
+										placement: "split-right",
+										createdAt: 1,
 									},
-								},
-							],
-						}),
-					};
-				}
-				return { ok: true, stdout: '{"records":[]}' };
+								],
+							},
+						},
+					],
+				},
 			},
-		});
-		const ctx = h.makeCtx();
-
-		await h.emit("session_start", {}, ctx);
-		expect(h.writes).toHaveLength(1);
-		expect(h.writes[0]).not.toContain(":clear=1:");
-
-		refuseYolo = true;
-		expect(await h.runRex("report", ctx)).toEqual({
-			msg: "Skipped: rex_rule_refuses_flag:--yolo",
-			level: "warning",
-		});
-		expect(h.writes).toHaveLength(2);
-		expect(h.writes[1]).toContain(":clear=1:");
-		expect((await h.runRex("status", ctx)).msg).toContain(
-			"Last report: none (rex_rule_refuses_flag:--yolo)",
 		);
-	});
+		expect(proc.eventStreams).toHaveLength(1);
+		expect(proc.eventStreams[0].killed).toBe(false);
 
-	test("leaves hasReported true when clear=1 write fails so a later clear still fires", async () => {
-		const h = makeHarness({ token: "dummy-token-replace-me-1234" });
-		await h.emit("session_start", {}, h.makeCtx());
-		expect(h.writes).toHaveLength(1);
-
-		// Simulate terminal write failure during clear attempt on switch to ephemeral session.
-		h.terminal.setAllowWrite(false);
-		await h.emit("session_switch", {}, h.makeCtx({ sessionFile: "" }));
-		expect(h.writes).toHaveLength(1);
-		const statusAfterFailedClear = (await h.runRex("status")).msg;
-		expect(statusAfterFailedClear).toContain(`Last report: omp --resume ${SESSION_A}`);
-		expect(statusAfterFailedClear).toContain("Last skip: ephemeral_session");
-
-		// Once terminal writes recover, switching to ephemeral emits clear=1 because hasReported stayed true.
-		h.terminal.setAllowWrite(true);
-		await h.emit("session_switch", {}, h.makeCtx({ sessionFile: "" }));
-		expect(h.writes).toHaveLength(2);
-		expect(h.writes[1]).toContain(":clear=1:");
-		expect((await h.runRex("status")).msg).toContain("Last report: none (ephemeral_session)");
-	});
-
-	test("renders 'Skipped: superseded' when /rex report is superseded by a newer session switch", async () => {
-		let resolveManualRule!: (val: ProcessExecResult) => void;
-		const manualRulePromise = new Promise<ProcessExecResult>((r) => {
-			resolveManualRule = r;
-		});
-		const h = makeHarness({
-			token: "dummy-token-replace-me-1234",
-			execRex: (_bin, args) =>
-				args[0] === "config" ? manualRulePromise : { ok: true, stdout: '{"records":[]}' },
-		});
-
-		const manualReport = h.runRex("report", h.makeCtx({ sessionId: SESSION_A }));
-		const newerSwitch = h.emit("session_switch", {}, h.makeCtx({ sessionId: SESSION_B }));
-		resolveManualRule({ ok: true, stdout: JSON.stringify({ resume_rules: [] }) });
-
-		const manualNotification = await manualReport;
-		await newerSwitch;
-		expect(manualNotification).toEqual({ msg: "Skipped: superseded", level: "warning" });
-		expect(h.writes).toHaveLength(1);
-		expect((await h.runRex("status")).msg).toContain(`Last report: omp --resume ${SESSION_B}`);
-	});
-
-	test("drops stale session_start report when session_switch to ephemeral occurs during async rule fetch", async () => {
-		let resolveRule!: (val: ProcessExecResult) => void;
-		const rulePromise = new Promise<ProcessExecResult>((r) => {
-			resolveRule = r;
-		});
-		const h = makeHarness({
-			token: "dummy-token-replace-me-1234",
-			execRex: (_bin, args) =>
-				args[0] === "config" ? rulePromise : { ok: true, stdout: '{"records":[]}' },
-		});
-
-		const startPromise = h.emit("session_start", {}, h.makeCtx());
-		await h.emit("session_switch", {}, h.makeCtx({ sessionFile: "" }));
-		resolveRule({ ok: true, stdout: JSON.stringify({ resume_rules: [] }) });
-		await startPromise;
-
-		expect(h.writes).toHaveLength(0);
-		expect((await h.runRex("status")).msg).toContain("Last report: none (ephemeral_session)");
-	});
-
-	test("deduplicates concurrent rule fetch and only writes latest session on overlapping session_start + session_switch", async () => {
-		let ruleCalls = 0;
-		let resolveRule!: (val: ProcessExecResult) => void;
-		const rulePromise = new Promise<ProcessExecResult>((r) => {
-			resolveRule = r;
-		});
-		const h = makeHarness({
-			token: "dummy-token-replace-me-1234",
-			execRex: (_bin, args) => {
-				if (args[0] === "config") {
-					ruleCalls++;
-					return rulePromise;
-				}
-				return { ok: true, stdout: '{"records":[]}' };
+		await fake.handlers.get("session_switch")?.(
+			{},
+			{
+				hasUI: true,
+				sessionManager: { getBranch: () => [] },
 			},
-		});
-
-		const pA = h.emit("session_start", {}, h.makeCtx({ sessionId: SESSION_A }));
-		const pB = h.emit("session_switch", {}, h.makeCtx({ sessionId: SESSION_B }));
-		resolveRule({ ok: true, stdout: JSON.stringify({ resume_rules: [] }) });
-		await Promise.all([pA, pB]);
-
-		expect(ruleCalls).toBe(1);
-		expect(h.writes).toHaveLength(1);
-		expect((await h.runRex("status")).msg).toContain(`Last report: omp --resume ${SESSION_B}`);
-	});
-
-	test("deduplicates concurrent agent_start + agent_end deferred flushes on fast turns", async () => {
-		let ruleCalls = 0;
-		let resolveRule!: (val: ProcessExecResult) => void;
-		const rulePromise = new Promise<ProcessExecResult>((r) => {
-			resolveRule = r;
-		});
-		const h = makeHarness({
-			token: "dummy-token-replace-me-1234",
-			existingFiles: [],
-			execRex: (_bin, args) => {
-				if (args[0] === "config") {
-					ruleCalls++;
-					return rulePromise;
-				}
-				return { ok: true, stdout: '{"records":[]}' };
-			},
-		});
-		const ctx = h.makeCtx();
-
-		await h.emit("session_start", {}, ctx);
-		h.host.addFile(DEFAULT_FILE);
-
-		const pStart = h.emit("agent_start", {}, ctx);
-		const pEnd = h.emit("agent_end", {}, ctx);
-		resolveRule({ ok: true, stdout: JSON.stringify({ resume_rules: [] }) });
-		await Promise.all([pStart, pEnd]);
-
-		expect(ruleCalls).toBe(1);
-		expect(h.writes).toHaveLength(1);
-	});
-
-	test("emits clear=1 when switching from reported Session A to unpersisted Session B", async () => {
-		const fileA = "/home/u/.omp/agent/sessions/a.jsonl";
-		const fileB = "/home/u/.omp/agent/sessions/b.jsonl";
-		const h = makeHarness({
-			token: "dummy-token-replace-me-1234",
-			existingFiles: [fileA],
-		});
-
-		await h.emit("session_start", {}, h.makeCtx({ sessionId: SESSION_A, sessionFile: fileA }));
-		expect(h.writes).toHaveLength(1);
-
-		const ctxB = h.makeCtx({ sessionId: SESSION_B, sessionFile: fileB });
-		await h.emit("session_switch", {}, ctxB);
-		expect(h.writes).toHaveLength(2);
-		expect(h.writes[1]).toContain(":clear=1:");
-
-		expect((await h.runRex("status", ctxB)).msg).toContain(
-			"Last report: none (deferred_until_session_on_disk)",
 		);
+		expect(proc.eventStreams[0].killed).toBe(true);
+
+		const listAfter = await fake.tools.get("rex_pane")!.execute("l1", { action: "list" });
+		expect(listAfter.content[0].text).toContain("No tracked Rex panes.");
 	});
 
-	test("emits clear=1 when sequence exceeds 2048B after an earlier report", async () => {
-		const sharedLedger = createProcessLedger({
-			env: { OSC7577_TOKEN: "dummy-token-replace-me-1234" },
-			cwd: "/work/repo",
-			execPath: "/usr/local/bin/omp",
-			argv: ["bun", "/$bunfs/root/omp-darwin-arm64", "--system-prompt", "x".repeat(1600)],
-		});
-		// Seed a prior report into the Process Ledger so we verify clear=1 on >2048B overflow.
-		sharedLedger.record({
-			kind: "reported",
-			report: {
-				argv: ["omp", "--resume", SESSION_A],
-				cwd: "/work/repo",
-				timestamp: 1_795_543_100,
-				sessionId: SESSION_A,
-				sequenceBytes: 120,
-			},
-		});
-		const h = makeHarness({ ledger: sharedLedger });
-		await h.emit("session_start", {}, h.makeCtx());
-		expect(h.writes).toHaveLength(1);
-		expect(h.writes[0]).toContain(":clear=1:");
-		expect((await h.runRex("status")).msg).toContain(
-			"Last report: none (sequence_exceeds_2048_bytes)",
-		);
-	});
+	test("isolates PaneRegistry across multiple bindings of the same extension factory and respects options.env/homeDir for config", async () => {
+		const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-ext-home-"));
+		try {
+			const cfgDir = path.join(tmpHome, ".omp", "agent", "omp-rex");
+			fs.mkdirSync(cfgDir, { recursive: true });
+			fs.writeFileSync(
+				path.join(cfgDir, "config.json"),
+				JSON.stringify({ closeOwnedOnExit: true, defaultPlacement: "float" }),
+			);
 
-	test("/rex report reports current call outcome on defer, skip, and terminal write failure", async () => {
-		const fileA = "/home/u/.omp/agent/sessions/a.jsonl";
-		const fileB = "/home/u/.omp/agent/sessions/b.jsonl";
-		const h = makeHarness({
-			token: "dummy-token-replace-me-1234",
-			existingFiles: [fileA],
-		});
-		const ctxA = h.makeCtx({ sessionId: SESSION_A, sessionFile: fileA });
-		const ctxB = h.makeCtx({ sessionId: SESSION_B, sessionFile: fileB });
-
-		h.terminal.setAllowWrite(false);
-		expect(await h.runRex("report", ctxA)).toEqual({
-			msg: "Skipped: terminal_write_failed",
-			level: "warning",
-		});
-
-		h.terminal.setAllowWrite(true);
-		const okRes = await h.runRex("report", ctxA);
-		expect(okRes.level).toBe("info");
-		expect(okRes.msg).toStartWith("Reported: omp --resume ");
-
-		// Subsequent write failure surfaces Last skip alongside Last report in /rex status.
-		h.terminal.setAllowWrite(false);
-		expect(await h.runRex("report", ctxA)).toEqual({
-			msg: "Skipped: terminal_write_failed",
-			level: "warning",
-		});
-		const statusWithSkip = (await h.runRex("", ctxA)).msg;
-		expect(statusWithSkip).toContain("Last report: omp --resume ");
-		expect(statusWithSkip).toContain("Last skip: terminal_write_failed");
-
-		h.terminal.setAllowWrite(true);
-		h.terminal.setTty(false);
-		expect(await h.runRex("report", ctxA)).toEqual({
-			msg: "Skipped: no_tty",
-			level: "warning",
-		});
-
-		h.terminal.setTty(true);
-		expect(await h.runRex("report", ctxB)).toEqual({
-			msg: "Skipped: deferred_until_session_on_disk",
-			level: "warning",
-		});
-		expect(h.writes.at(-1)).toContain(":clear=1:");
-	});
-
-	test("does not permanently cache transient rex rule errors and renders all /rex status branches", async () => {
-		let configCalls = 0;
-		let recordMode: "none" | "trusted" | "untrusted" | "error" = "none";
-		const h = makeHarness({
-			token: "dummy-token-replace-me-1234",
-			launchEnv: { TMUX: "/tmp/tmux-1000/default,1,0" },
-			argv: ["--system-prompt", "inline text"],
-			configWarning: "invalid resumeMode",
-			rexBlock: "blk_1",
-			execRex: (_bin, args) => {
-				if (args[0] === "config") {
-					configCalls++;
-					if (configCalls === 1) return { ok: false, error: "rex_timeout" };
-					if (configCalls === 2) return { ok: true, stdout: JSON.stringify({ resume_rules: [] }) };
-					if (configCalls === 3) return { ok: false, error: "broken_init_lua" };
-					// Full rule with drift (missing many flags)
-					return {
-						ok: true,
-						stdout: JSON.stringify({
-							resume_rules: [
-								{
-									name: "omp",
-									rule: {
-										command: ["omp", ["--resume", "--restore"], { match: "uuid" }],
-										flags: { "--model": { "1": "keep", values: 1 } },
-									},
-								},
-							],
-						}),
-					};
-				}
-				if (recordMode === "none") return { ok: true, stdout: JSON.stringify({ records: [] }) };
-				if (recordMode === "trusted") {
-					return {
-						ok: true,
-						stdout: JSON.stringify({
-							records: [
-								{
-									owner: { pid: 4242 },
-									chosen: true,
-									trusted: true,
-									rule: "omp",
-									reported_command: ["omp", "--resume", SESSION_A, "--yolo"],
-								},
-							],
-						}),
-					};
-				}
-				if (recordMode === "untrusted") {
-					return {
-						ok: true,
-						stdout: JSON.stringify({
-							records: [
-								{
-									owner: { pid: 4242 },
-									chosen: true,
-									source: "detected",
-									trusted: false,
-									untrusted_reason: "dir_not_allowed",
-								},
-							],
-						}),
-					};
-				}
-				return { ok: false, error: "rex_timeout" };
-			},
-		});
-		const ctx = h.makeCtx();
-
-		// First report hits transient error; second retries.
-		await h.emit("session_start", {}, ctx);
-		expect(configCalls).toBe(1);
-		await h.emit("session_switch", {}, ctx);
-		expect(configCalls).toBe(2);
-
-		// Status with unavailable rule + none for PID + warnings.
-		const s1 = (await h.runRex("status", ctx)).msg;
-		expect(s1).toContain("OSC7577_TOKEN: captured (JS env scrubbed; C environ scrub unavailable)");
-		expect(s1).toContain("Config warning: invalid resumeMode");
-		expect(s1).toContain("Warning: nested terminal (tmux)");
-		expect(s1).toContain("Warning: inline --system-prompt/--append-system-prompt");
-		expect(s1).toContain("Rex rule: unavailable (broken_init_lua)");
-		expect(s1).toContain("Rex server record: none for this PID");
-
-		// Status with drifted full rule + trusted record with reported_command rewrite note.
-		recordMode = "trusted";
-		const s2 = (await h.runRex("status", ctx)).msg;
-		expect(s2).toContain("Rex rule: full (1 flags)");
-		expect(s2).toContain("Rule drift:");
-		expect(s2).toContain("Rex server record: trusted (rule=omp)");
-		expect(s2).toContain("Note: Rex rewrote reported_command");
-
-		// Status with UNTRUSTED detected record.
-		recordMode = "untrusted";
-		const s3 = (await h.runRex("status", ctx)).msg;
-		expect(s3).toContain("Rex server record: UNTRUSTED (dir_not_allowed, source=detected)");
-
-		// Status with unavailable server check.
-		recordMode = "error";
-		const s4 = (await h.runRex("status", ctx)).msg;
-		expect(s4).toContain("Rex server check: unavailable (rex_timeout)");
-	});
-
-	test("handles absent/invalid token, win32, uid=0, restore verb check, real /rex rule --write, and never leaks token", async () => {
-		const secret = "super-secret-osc7577-token-9999";
-
-		const noTokH = makeHarness({});
-		await noTokH.emit("session_start", {}, noTokH.makeCtx());
-		expect((await noTokH.runRex("status")).msg).toContain("OSC7577_TOKEN: absent");
-		expect((await noTokH.runRex("status")).msg).toContain("Last report: none (no_osc7577_token)");
-
-		const badTokH = makeHarness({ token: "short" });
-		await badTokH.emit("session_start", {}, badTokH.makeCtx());
-		expect((await badTokH.runRex("status")).msg).toContain("OSC7577_TOKEN: invalid format");
-		expect((await badTokH.runRex("status")).msg).toContain(
-			"Last report: none (invalid_osc7577_token)",
-		);
-
-		const winH = makeHarness({ token: secret, platform: "win32" });
-		await winH.emit("session_start", {}, winH.makeCtx());
-		expect((await winH.runRex("status")).msg).toContain(
-			"Last report: none (unsupported_platform_win32)",
-		);
-
-		const rootH = makeHarness({ token: secret, uid: 0 });
-		await rootH.emit("session_start", {}, rootH.makeCtx());
-		expect((await rootH.runRex("status")).msg).toContain(
-			"Last report: none (unsupported_root_user)",
-		);
-
-		const verbDeniedH = makeHarness({
-			token: secret,
-			config: { resumeMode: "restore" },
-			execRex: (_bin, args) =>
-				args[0] === "config"
-					? {
+			const closedBlocks: string[] = [];
+			let spawnN = 0;
+			const proc = createMemoryRexProcessAdapter({
+				exec: (_bin, args) => {
+					if (args[0] === "block" && args[1] === "inspect") {
+						return {
 							ok: true,
 							stdout: JSON.stringify({
-								resume_rules: [
-									{ name: "omp", rule: { command: ["omp", "--resume", { match: "uuid" }] } },
-								],
+								session_id: "session:s1",
+								block: {
+									block_id: "block:self",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
 							}),
-						}
-					: { ok: true, stdout: '{"records":[]}' },
+						};
+					}
+					if (args[0] === "split") {
+						spawnN++;
+						return { ok: true, stdout: JSON.stringify({ block_ids: [`block:own${spawnN}`] }) };
+					}
+					if (args[0] === "api" && args[1] === "call") {
+						return { ok: true, stdout: JSON.stringify({ layer_id: "layer:1", revision: 1 }) };
+					}
+					if (args[0] === "block" && args[1] === "close") {
+						closedBlocks.push(...args.slice(2));
+						return { ok: true, stdout: "" };
+					}
+					return { ok: true, stdout: "{}" };
+				},
+			});
+
+			const factory = createOmpRexExtension({
+				env: { REX_BLOCK: "block:self" },
+				homeDir: tmpHome,
+				argv: ["omp", "cli.ts"],
+				rexProcess: proc,
+			});
+
+			const fake1 = createFakePi();
+			const fake2 = createFakePi();
+			factory(fake1.pi);
+			factory(fake2.pi);
+
+			// Instance 1 spawns an owned pane (using defaultPlacement="float" loaded from tmpHome)
+			const spawnRes = await fake1.tools.get("rex_pane")!.execute("s1", {
+				action: "spawn",
+				command: ["bun", "dev"],
+				label: "dev1",
+			});
+			expect(spawnRes.details?.placement).toBe("float");
+
+			// Instance 2 starts with empty persisted state and shuts down -> MUST NOT wipe or close Instance 1's pane
+			await fake2.handlers.get("session_start")?.({}, { hasUI: true, sessionManager: { getBranch: () => [] } });
+			await fake2.handlers.get("session_shutdown")?.({}, { hasUI: true });
+			expect(closedBlocks).toEqual([]);
+
+			const list1 = await fake1.tools.get("rex_pane")!.execute("l1", { action: "list" });
+			expect(list1.content[0].text).toContain("dev1");
+
+			// Instance 1 shutdown closes only its own pane within the 1500ms shutdown budget
+			await fake1.handlers.get("session_shutdown")?.({}, { hasUI: true });
+			expect(closedBlocks).toEqual(["block:own1"]);
+			const closeCall = proc.calls.find((c) => c.args[0] === "block" && c.args[1] === "close");
+			expect(closeCall?.timeoutMs).toBeLessThanOrEqual(1500);
+		} finally {
+			fs.rmSync(tmpHome, { recursive: true, force: true });
+		}
+	});
+
+	test("quiesces session state before awaits on session_switch, cancels in-flight wakes, handles branch hooks, and preserves unread events on revive/missing prompt", async () => {
+		const fake = createFakePi();
+		let resolveCapture!: (v: { ok: true; stdout: string }) => void;
+		let listFail = false;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:self",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					if (listFail) return { ok: false, error: "rex_timeout" };
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:self",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-live01",
+									label: "dev",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-br0002",
+									label: "branch-pane",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				if (args[0] === "capture") {
+					return new Promise((resolve) => {
+						resolveCapture = resolve;
+					});
+				}
+				return { ok: true, stdout: "{}" };
+			},
 		});
-		await verbDeniedH.emit("session_start", {}, verbDeniedH.makeCtx());
-		expect(verbDeniedH.writes).toHaveLength(0);
-		expect((await verbDeniedH.runRex("status")).msg).toContain(
-			"Last report: none (resume_verb_not_in_rex_rule:--restore)",
+
+		const ext = createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		});
+		ext(fake.pi);
+
+		// Verify session_tree, session_branch, and session_clear are subscribed
+		expect(fake.handlers.has("session_tree")).toBe(true);
+		expect(fake.handlers.has("session_branch")).toBe(true);
+		expect(fake.handlers.has("session_clear")).toBe(true);
+
+		const makeEntry = (blockId: string, label: string, wakeOnFail = true) => [
+			{
+				type: "custom",
+				customType: PANES_ENTRY_TYPE,
+				data: {
+					version: 1,
+					sessionId: "session:s1",
+					panes: [
+						{
+							blockId,
+							label,
+							role: "owned",
+							writable: true,
+							wakeOnFail,
+							placement: "split-right",
+							createdAt: 1,
+						},
+					],
+				},
+			},
+		];
+
+		// Session A starts with dev pane
+		await fake.handlers.get("session_start")?.(
+			{},
+			{ hasUI: true, sessionManager: { getBranch: () => makeEntry("block:01a2-live01", "dev") } },
 		);
 
-		// Local-substitutable /rex rule --write into a real temp XDG dir + symlink refusal.
-		const tmpXdg = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-ext-"));
-		try {
-			const restoreH = makeHarness({
-				token: secret,
-				config: { resumeMode: "restore" },
-				env: { XDG_CONFIG_HOME: tmpXdg },
-			});
-			const ctx = restoreH.makeCtx({ cwd: "" });
+		// Trigger child_exited wake in Session A (captureBlock stays pending)
+		proc.eventStreams[0].emitLine(
+			JSON.stringify({
+				type: "session_event",
+				payload: {
+					session_id: "session:s1",
+					event: {
+						type: "block_event",
+						payload: {
+							block_id: "block:01a2-live01",
+							creator_name: "com.superlogical.terminal",
+							name: "child_exited",
+							payload: { exit_code: 1 },
+						},
+					},
+				},
+			}),
+		);
 
-			const rep = await restoreH.runRex("report", ctx);
-			expect(rep.msg).toContain("Reported: omp --restore ");
-			expect(rep.msg).not.toContain(secret);
+		// Missing systemPrompt and reason="revive" MUST NOT drain unread events
+		expect(fake.handlers.get("before_agent_start")?.({}, { hasUI: true })).toBeUndefined();
+		expect(
+			fake.handlers.get("before_agent_start")?.(
+				{ systemPrompt: "Revive prompt", reason: "revive" },
+				{ hasUI: true },
+			),
+		).toBeUndefined();
 
-			const rulePrint = await restoreH.runRex("rule minimal", ctx);
-			expect(rulePrint.msg).toContain('rex.set("resume.trust.omp"');
-			expect(rulePrint.msg).toContain(path.join(tmpXdg, "rex", "init.lua"));
-			expect(rulePrint.msg).not.toContain(secret);
+		// Real turn with string[] prompt receives the preserved unread event!
+		const realTurn = fake.handlers.get("before_agent_start")?.(
+			{ systemPrompt: ["Base array prompt."] },
+			{ hasUI: true },
+		) as { systemPrompt?: string[] };
+		expect(Array.isArray(realTurn?.systemPrompt)).toBe(true);
+		expect(realTurn.systemPrompt?.[1]).toContain("Recent Rex pane events:");
+		expect(realTurn.systemPrompt?.[1]).toContain("exited with code 1");
 
-			const writeOk = await restoreH.runRex("rule --write", ctx);
-			expect(writeOk.level).toBe("info");
-			expect(writeOk.msg).toContain(path.join(tmpXdg, "rex", "init.lua"));
-			expect(writeOk.msg).not.toContain(secret);
-			const ruleDest = path.join(tmpXdg, "rex", "omp-resume.lua");
-			expect(fs.statSync(ruleDest).mode & 0o777).toBe(0o600);
+		// Switch to Session B while listBlocks FAILS -> Session A panes MUST still be cleared, and Session A's in-flight wake MUST NOT fire into Session B
+		listFail = true;
+		await fake.handlers.get("session_switch")?.(
+			{},
+			{ hasUI: true, sessionManager: { getBranch: () => makeEntry("block:01a2-br0002", "branch-pane") } },
+		);
+		resolveCapture({ ok: true, stdout: "Session A error output\n" });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(fake.sentMessages).toHaveLength(0);
+		const listAfterFailedSwitch = await fake.tools.get("rex_pane")!.execute("l1", { action: "list" });
+		expect(listAfterFailedSwitch.content[0].text).toContain("No tracked Rex panes.");
 
-			// Replace destination with a symlink -> /rex rule --write surfaces error.
-			fs.unlinkSync(ruleDest);
-			const victim = path.join(tmpXdg, "victim.txt");
-			fs.writeFileSync(victim, "untouched");
-			fs.symlinkSync(victim, ruleDest);
-			const writeErr = await restoreH.runRex("rule --write", ctx);
-			expect(writeErr.level).toBe("error");
-			expect(writeErr.msg).toMatch(/symlink/i);
+		// Branch switch via session_tree restores branch-pane cleanly when listBlocks succeeds
+		listFail = false;
+		await fake.handlers.get("session_tree")?.(
+			{},
+			{ hasUI: true, sessionManager: { getBranch: () => makeEntry("block:01a2-br0002", "branch-pane") } },
+		);
+		const listAfterTree = await fake.tools.get("rex_pane")!.execute("l2", { action: "list" });
+		expect(listAfterTree.content[0].text).toContain("branch-pane");
 
-			const bogus = await restoreH.runRex("bogus", ctx);
-			expect(bogus.level).toBe("warning");
-			expect(bogus.msg).toContain('Unknown /rex subcommand "bogus"');
-		} finally {
-			fs.rmSync(tmpXdg, { recursive: true, force: true });
-		}
+		// session_clear clears tracked panes
+		await fake.handlers.get("session_clear")?.({}, { hasUI: true, sessionManager: { getBranch: () => [] } });
+		const listAfterClear = await fake.tools.get("rex_pane")!.execute("l3", { action: "list" });
+		expect(listAfterClear.content[0].text).toContain("No tracked Rex panes.");
+	});
+
+	test("overlapping session_start/session_switch aborts stale listBlocks and ignores superseded reconcile", async () => {
+		const fake = createFakePi();
+		let listCount = 0;
+		let resolveFirstList!: (v: { ok: true; stdout: string }) => void;
+		let markFirstListStarted!: () => void;
+		const firstListStarted = new Promise<void>((resolve) => {
+			markFirstListStarted = resolve;
+		});
+		let firstSignalAborted = false;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args, _timeout, signal) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:self",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					listCount++;
+					if (listCount === 1) {
+						signal?.addEventListener("abort", () => {
+							firstSignalAborted = true;
+						});
+						markFirstListStarted();
+						return new Promise((resolve) => {
+							resolveFirstList = resolve;
+						});
+					}
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:01a2-sessB2",
+									label: "paneB",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		const ext = createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		});
+		ext(fake.pi);
+
+		const mkEntries = (blockId: string, label: string) => [
+			{
+				type: "custom",
+				customType: PANES_ENTRY_TYPE,
+				data: {
+					version: 1,
+					sessionId: "session:s1",
+					panes: [
+						{
+							blockId,
+							label,
+							role: "owned",
+							writable: true,
+							wakeOnFail: false,
+							placement: "split-right",
+							createdAt: 1,
+						},
+					],
+				},
+			},
+		];
+
+		const startA = fake.handlers.get("session_start")?.(
+			{},
+			{ hasUI: true, sessionManager: { getBranch: () => mkEntries("block:01a2-sessA1", "paneA") } },
+		);
+		await firstListStarted;
+		// Supersede with session_switch to Session B before Session A's listBlocks completes
+		const switchB = fake.handlers.get("session_switch")?.(
+			{},
+			{ hasUI: true, sessionManager: { getBranch: () => mkEntries("block:01a2-sessB2", "paneB") } },
+		);
+		await switchB;
+		expect(firstSignalAborted).toBe(true);
+
+		// Resolve Session A's stale listBlocks -> must not overwrite Session B's panes
+		resolveFirstList({
+			ok: true,
+			stdout: JSON.stringify({
+				blocks: [
+					{
+						block_id: "block:01a2-sessA1",
+						label: "paneA",
+						creator_name: "com.superlogical.terminal",
+						flavor: "com.superlogical.terminal.shell",
+						placement: "placed",
+					},
+				],
+			}),
+		});
+		await startA;
+
+		const listed = await fake.tools.get("rex_pane")!.execute("l1", { action: "list" });
+		expect(listed.content[0].text).toContain("paneB");
+		expect(listed.content[0].text).not.toContain("paneA");
 	});
 });

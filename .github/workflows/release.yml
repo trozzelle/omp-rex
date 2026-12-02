@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  OMP_VERSION: "19.1.0"
+  OMP_VERSION: "19.4.1"
   BUN_VERSION: "1.4.5"
   NODE_VERSION: "22"
 
@@ -34,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -50,7 +50,7 @@ jobs:
             echo "::error::Tag '$TAG' does not match package.json version '$pkg_version' (expected '$expected')"
             exit 1
           fi
-          git rev-parse "${TAG}^{commit}" >/dev/null
+          git rev-parse "refs/tags/${TAG}^{commit}" >/dev/null
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -71,7 +71,7 @@ jobs:
           bun install -g "@oh-my-pi/pi-coding-agent@${OMP_VERSION}"
           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
 
-      - name: Test (unit + real OMP PTY)
+      - name: Test
         run: bun test
 
       - name: Load smoke and CLI flag drift check
@@ -88,7 +88,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -109,7 +109,7 @@ jobs:
             echo "::error::Tag '$TAG' does not match package.json version '$pkg_version' (expected '$expected')"
             exit 1
           fi
-          sha="$(git rev-parse "${TAG}^{commit}")"
+          sha="$(git rev-parse "refs/tags/${TAG}^{commit}")"
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
           if [[ "$TAG" == *-* ]]; then
             echo "prerelease=true" >> "$GITHUB_OUTPUT"

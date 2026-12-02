@@ -1,30 +1,52 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { SESSION_ENV_VARS } from "./process-ledger.ts";
 
-export type ResumeMode = "resume" | "restore";
+export const PANE_SPAWN_PLACEMENTS = [
+	"split-right",
+	"split-below",
+	"split-left",
+	"split-above",
+	"window",
+	"float",
+] as const;
 
-const KNOWN_SESSION_ENV_VARS = new Set<string>(SESSION_ENV_VARS);
+export type PaneSpawnPlacement = (typeof PANE_SPAWN_PLACEMENTS)[number];
+
+const VALID_PLACEMENTS: ReadonlySet<string> = new Set(PANE_SPAWN_PLACEMENTS);
 
 export interface OmpRexConfig {
-	resumeMode: ResumeMode;
-	sessionContext: boolean;
-	allowEnvVars: string[];
+	readonly sessionContext: boolean;
+	readonly closeOwnedOnExit: boolean;
+	readonly defaultPlacement: PaneSpawnPlacement;
+	readonly captureMaxLines: number;
+	readonly wakeCooldownMs: number;
 }
 
 export const DEFAULT_CONFIG: OmpRexConfig = {
-	resumeMode: "resume",
 	sessionContext: true,
-	allowEnvVars: [],
+	closeOwnedOnExit: false,
+	defaultPlacement: "split-right",
+	captureMaxLines: 200,
+	wakeCooldownMs: 3000,
 };
 
+export function isValidPaneSpawnPlacement(value: unknown): value is PaneSpawnPlacement {
+	return typeof value === "string" && VALID_PLACEMENTS.has(value);
+}
+
 export function resolveConfigPath(
-	env: NodeJS.ProcessEnv = process.env,
+	env: Readonly<NodeJS.ProcessEnv> = process.env,
 	homeDir: string = os.homedir(),
 ): string {
-	const agentDir = env.PI_CODING_AGENT_DIR || path.join(homeDir, ".omp", "agent");
+	const rawAgentDir = env.PI_CODING_AGENT_DIR?.trim();
+	const agentDir =
+		rawAgentDir && rawAgentDir.length > 0 ? rawAgentDir : path.join(homeDir, ".omp", "agent");
 	return path.join(agentDir, "omp-rex", "config.json");
+}
+
+export function clampInt(value: number, min: number, max: number): number {
+	return Math.max(min, Math.min(max, Math.trunc(value)));
 }
 
 export function loadConfig(configPath?: string): { config: OmpRexConfig; warning?: string } {
@@ -34,12 +56,15 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 	try {
 		rawText = fs.readFileSync(target, "utf8");
 	} catch (err) {
-		const code = (err as NodeJS.ErrnoException | null)?.code;
+		const code =
+			typeof err === "object" && err !== null && "code" in err && typeof err.code === "string"
+				? err.code
+				: undefined;
 		if (code === "ENOENT") {
-			return { config: { ...DEFAULT_CONFIG, allowEnvVars: [] } };
+			return { config: { ...DEFAULT_CONFIG } };
 		}
 		return {
-			config: { ...DEFAULT_CONFIG, allowEnvVars: [] },
+			config: { ...DEFAULT_CONFIG },
 			warning: `Failed to read config ${target}: ${err instanceof Error ? err.message : String(err)}`,
 		};
 	}
@@ -49,14 +74,14 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 		parsed = JSON.parse(rawText);
 	} catch (err) {
 		return {
-			config: { ...DEFAULT_CONFIG, allowEnvVars: [] },
+			config: { ...DEFAULT_CONFIG },
 			warning: `Invalid JSON in ${target}: ${err instanceof Error ? err.message : String(err)}`,
 		};
 	}
 
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
 		return {
-			config: { ...DEFAULT_CONFIG, allowEnvVars: [] },
+			config: { ...DEFAULT_CONFIG },
 			warning: `Config in ${target} must be a JSON object`,
 		};
 	}
@@ -64,12 +89,12 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 	const obj = parsed as Record<string, unknown>;
 	const warnings: string[] = [];
 
-	let resumeMode: ResumeMode = DEFAULT_CONFIG.resumeMode;
-	if (obj.resumeMode === "resume" || obj.resumeMode === "restore") {
-		resumeMode = obj.resumeMode;
-	} else if (obj.resumeMode !== undefined) {
+	const deprecatedFields: string[] = [];
+	if (obj.resumeMode !== undefined) deprecatedFields.push("resumeMode");
+	if (obj.allowEnvVars !== undefined) deprecatedFields.push("allowEnvVars");
+	if (deprecatedFields.length > 0) {
 		warnings.push(
-			`invalid resumeMode ${JSON.stringify(obj.resumeMode)} (expected "resume" or "restore")`,
+			`${deprecatedFields.join("/")} ${deprecatedFields.length === 1 ? "is" : "are"} no longer used; omp >= 19.3.0 manages Program Resume natively`,
 		);
 	}
 
@@ -80,25 +105,42 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 		warnings.push("sessionContext must be a boolean");
 	}
 
-	const allowEnvVars: string[] = [];
-	if (obj.allowEnvVars !== undefined) {
-		if (!Array.isArray(obj.allowEnvVars)) {
-			warnings.push("allowEnvVars must be an array of env var names");
-		} else {
-			for (const entry of obj.allowEnvVars) {
-				if (typeof entry !== "string" || entry.length === 0) {
-					warnings.push(`ignored invalid allowEnvVars entry ${JSON.stringify(entry)}`);
-					continue;
-				}
-				if (!KNOWN_SESSION_ENV_VARS.has(entry)) {
-					warnings.push(`unrecognized allowEnvVars entry ${JSON.stringify(entry)}`);
-				}
-				allowEnvVars.push(entry);
-			}
-		}
+	let closeOwnedOnExit = DEFAULT_CONFIG.closeOwnedOnExit;
+	if (typeof obj.closeOwnedOnExit === "boolean") {
+		closeOwnedOnExit = obj.closeOwnedOnExit;
+	} else if (obj.closeOwnedOnExit !== undefined) {
+		warnings.push("closeOwnedOnExit must be a boolean");
 	}
 
-	return warnings.length > 0
-		? { config: { resumeMode, sessionContext, allowEnvVars }, warning: warnings.join("; ") }
-		: { config: { resumeMode, sessionContext, allowEnvVars } };
+	let defaultPlacement: PaneSpawnPlacement = DEFAULT_CONFIG.defaultPlacement;
+	if (isValidPaneSpawnPlacement(obj.defaultPlacement)) {
+		defaultPlacement = obj.defaultPlacement;
+	} else if (obj.defaultPlacement !== undefined) {
+		warnings.push(
+			`invalid defaultPlacement ${JSON.stringify(obj.defaultPlacement)} (expected ${PANE_SPAWN_PLACEMENTS.join(", ")})`,
+		);
+	}
+
+	let captureMaxLines = DEFAULT_CONFIG.captureMaxLines;
+	if (typeof obj.captureMaxLines === "number" && Number.isFinite(obj.captureMaxLines)) {
+		captureMaxLines = clampInt(obj.captureMaxLines, 1, 2000);
+	} else if (obj.captureMaxLines !== undefined) {
+		warnings.push("captureMaxLines must be a finite number");
+	}
+
+	let wakeCooldownMs = DEFAULT_CONFIG.wakeCooldownMs;
+	if (typeof obj.wakeCooldownMs === "number" && Number.isFinite(obj.wakeCooldownMs)) {
+		wakeCooldownMs = clampInt(obj.wakeCooldownMs, 0, 300_000);
+	} else if (obj.wakeCooldownMs !== undefined) {
+		warnings.push("wakeCooldownMs must be a finite number");
+	}
+
+	const config: OmpRexConfig = {
+		sessionContext,
+		closeOwnedOnExit,
+		defaultPlacement,
+		captureMaxLines,
+		wakeCooldownMs,
+	};
+	return warnings.length > 0 ? { config, warning: warnings.join("; ") } : { config };
 }
