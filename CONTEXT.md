@@ -1,8 +1,6 @@
 # omp-rex
 
-An OMP (`oh-my-pi >= 19.3.0`) extension integrating interactive sessions with the Rex terminal multiplexer via managed companion panes (`rex_pane`), event-driven `/rex watch`, session-persisted pane state, enriched Rex context injection, and `omp >= 19.3.0` trust-rule management.
-
-> Note: `omp >= 19.3.0` handles OSC 7577 Program Resume and OSC 7501 Program Status natively. `omp-rex` does not emit terminal escape sequences or read `OSC7577_TOKEN`.
+An OMP (`oh-my-pi >= 19.3.0`) extension integrating interactive sessions with the Rex terminal multiplexer via managed companion panes (`rex_pane`), event-driven `/rex watch`, session-persisted pane state, enriched Rex context injection, and Rex trust-rule management.
 
 ## Language
 
@@ -27,7 +25,7 @@ The boundary client (`RexClient` in `src/rex.ts`) wrapping the `rex` CLI behind 
 _Avoid_: Rex CLI wrapper, Rex helper
 
 **Rex Trust Rule**:
-A `resume.trust.omp` rule (`RexTrustRule` in `src/rex.ts`) in Rex's Lua configuration matching `omp >= 19.3.0`'s native `<abs-omp-path> --restore <session-jsonl>` OSC 7577 reports and launch flags.
+A `resume.trust.omp` rule (`RexTrustRule` in `src/rex.ts`) in Rex's Lua configuration matching OMP's `<abs-omp-path> --restore <session-jsonl>` OSC 7577 Program Resume reports and launch flags.
 _Avoid_: Resume config, Lua snippet
 
 **Rex Context**:
