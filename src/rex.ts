@@ -136,6 +136,15 @@ export type RexSessionInspectResult =
 	  }
 	| { readonly ok: false; readonly error: string };
 
+export interface RexSessionSummary {
+	readonly sessionId: string;
+	readonly label: string;
+}
+
+export type RexSessionListResult =
+	| { readonly ok: true; readonly sessions: readonly RexSessionSummary[] }
+	| { readonly ok: false; readonly error: string };
+
 export interface RexServerStatus {
 	readonly rexVersion: string;
 	readonly apiRevision: number;
@@ -176,11 +185,30 @@ export type RexBlockPortsResult =
 	| { readonly ok: true; readonly ports: readonly RexListeningPort[] }
 	| { readonly ok: false; readonly error: string };
 
+export interface RexProgramStatusOwner {
+	readonly pid: number;
+	readonly name: string;
+}
+
 export interface RexProgramStatus {
 	readonly state: string;
+	readonly id?: string;
 	readonly app?: string;
+	readonly kind?: string;
+	readonly title?: string;
 	readonly message?: string;
+	readonly progress?: number;
+	readonly updatedAt?: string;
+	readonly owner?: RexProgramStatusOwner;
 }
+
+export type RexBlockProgramStatusResult =
+	| {
+			readonly ok: true;
+			readonly records: readonly RexProgramStatus[];
+			readonly root: RexProgramStatus | null;
+	  }
+	| { readonly ok: false; readonly error: string };
 
 export type RexSessionEvent =
 	| { readonly kind: "block_closed"; readonly blockId: string }
@@ -198,9 +226,14 @@ export type RexSessionEvent =
 	| {
 			readonly kind: "program_status_changed";
 			readonly blockId: string;
+			readonly recordId: string;
 			readonly status: RexProgramStatus | null;
 	  }
-	| { readonly kind: "program_status_removed"; readonly blockId: string }
+	| {
+			readonly kind: "program_status_removed";
+			readonly blockId: string;
+			readonly recordId: string;
+	  }
 	| {
 			readonly kind: "ports_changed";
 			readonly blockId: string;
@@ -1106,21 +1139,52 @@ export function parseListeningPorts(raw: unknown): RexListeningPort[] {
 export function parseProgramStatus(raw: unknown): RexProgramStatus | null {
 	const rec = asRecord(raw);
 	if (!rec || typeof rec.state !== "string") return null;
-	const msg =
+	const id = typeof rec.id === "string" && rec.id.length > 0 ? rec.id : undefined;
+	const app =
+		typeof rec.effective_app === "string" && rec.effective_app.length > 0
+			? rec.effective_app
+			: typeof rec.app === "string" && rec.app.length > 0
+				? rec.app
+				: undefined;
+	const kind = typeof rec.kind === "string" && rec.kind.length > 0 ? rec.kind : undefined;
+	const title = typeof rec.title === "string" && rec.title.length > 0 ? rec.title : undefined;
+	const message =
 		typeof rec.msg === "string"
 			? rec.msg
 			: typeof rec.message === "string"
 				? rec.message
 				: undefined;
+	const progress =
+		typeof rec.progress === "number" &&
+		Number.isFinite(rec.progress) &&
+		rec.progress >= 0 &&
+		rec.progress <= 100
+			? rec.progress
+			: undefined;
+	const updatedAt =
+		typeof rec.updated_at === "string" && rec.updated_at.length > 0
+			? rec.updated_at
+			: typeof rec.updatedAt === "string" && rec.updatedAt.length > 0
+				? rec.updatedAt
+				: undefined;
+	const ownerRec = asRecord(rec.owner);
+	const owner: RexProgramStatusOwner | undefined =
+		ownerRec &&
+		typeof ownerRec.pid === "number" &&
+		Number.isFinite(ownerRec.pid) &&
+		typeof ownerRec.name === "string"
+			? { pid: ownerRec.pid, name: ownerRec.name }
+			: undefined;
 	return {
 		state: rec.state,
-		app:
-			typeof rec.effective_app === "string"
-				? rec.effective_app
-				: typeof rec.app === "string"
-					? rec.app
-					: undefined,
-		message: msg,
+		...(id !== undefined ? { id } : {}),
+		...(app !== undefined ? { app } : {}),
+		...(kind !== undefined ? { kind } : {}),
+		...(title !== undefined ? { title } : {}),
+		...(message !== undefined ? { message } : {}),
+		...(progress !== undefined ? { progress } : {}),
+		...(updatedAt !== undefined ? { updatedAt } : {}),
+		...(owner !== undefined ? { owner } : {}),
 	};
 }
 
@@ -1187,10 +1251,15 @@ export function parseSessionEventLine(line: string): RexSessionEvent | null {
 			return {
 				kind: "program_status_changed",
 				blockId,
+				recordId: typeof payload.id === "string" ? payload.id : "",
 				status: parseProgramStatus(payload.record),
 			};
 		case "program_status_removed":
-			return { kind: "program_status_removed", blockId };
+			return {
+				kind: "program_status_removed",
+				blockId,
+				recordId: typeof payload.id === "string" ? payload.id : "",
+			};
 		case "ports_changed":
 			return {
 				kind: "ports_changed",
@@ -1285,6 +1354,7 @@ export interface RexClient {
 	): { readonly path: string; readonly initLuaPath: string };
 	inspectBlock(blockId: string, signal?: AbortSignal): Promise<RexBlockInspectResult>;
 	inspectSession(sessionId: string, signal?: AbortSignal): Promise<RexSessionInspectResult>;
+	listSessions(signal?: AbortSignal): Promise<RexSessionListResult>;
 	queryServerStatus(signal?: AbortSignal): Promise<RexServerStatusResult>;
 	listBlocks(sessionId: string, signal?: AbortSignal): Promise<RexBlockListResult>;
 	spawnBlock(options: RexSpawnOptions, signal?: AbortSignal): Promise<RexSpawnResult>;
@@ -1302,6 +1372,11 @@ export interface RexClient {
 	): Promise<RexSimpleResult>;
 	queryBlockProcess(blockId: string, signal?: AbortSignal): Promise<RexBlockProcessResult>;
 	queryBlockPorts(blockId: string, signal?: AbortSignal): Promise<RexBlockPortsResult>;
+	queryBlockProgramStatus(
+		sessionId: string,
+		blockId: string,
+		signal?: AbortSignal,
+	): Promise<RexBlockProgramStatusResult>;
 	subscribeSessionEvents(sessionId: string): RexEventStreamHandle;
 }
 
@@ -1445,6 +1520,25 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				windowCount: windows.length,
 				...(activeWindowId ? { activeWindowId } : {}),
 			};
+		},
+
+		async listSessions(signal?: AbortSignal): Promise<RexSessionListResult> {
+			const res = await runRex(["ls", "--json"], DEFAULT_REX_TIMEOUT_MS, signal);
+			if (!res.ok) return { ok: false, error: res.error };
+			const obj = parseJsonObject(res.stdout);
+			if (!obj || !Array.isArray(obj.sessions)) {
+				return { ok: false, error: "invalid_rex_session_list" };
+			}
+			const sessions: RexSessionSummary[] = [];
+			for (const entry of obj.sessions) {
+				const rec = asRecord(entry);
+				if (!rec || typeof rec.session_id !== "string" || rec.session_id.length === 0) continue;
+				sessions.push({
+					sessionId: rec.session_id,
+					label: typeof rec.label === "string" ? rec.label : "",
+				});
+			}
+			return { ok: true, sessions };
 		},
 
 		async queryServerStatus(signal?: AbortSignal): Promise<RexServerStatusResult> {
@@ -1714,6 +1808,37 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			const res = await callBlockJson(blockId, "ports", signal);
 			if (!res.ok) return res;
 			return { ok: true, ports: parseListeningPorts(res.data.ports) };
+		},
+
+		async queryBlockProgramStatus(
+			sessionId: string,
+			blockId: string,
+			signal?: AbortSignal,
+		): Promise<RexBlockProgramStatusResult> {
+			if (!isValidRexBlock(sessionId)) {
+				return { ok: false, error: "invalid_rex_session" };
+			}
+			if (!isValidRexBlock(blockId)) {
+				return { ok: false, error: "invalid_rex_block" };
+			}
+			const payload = JSON.stringify({ session_id: sessionId, block_id: blockId, args: {} });
+			const res = await runRex(
+				["api", "call", `${REX_TERMINAL_CREATOR}.program_status`, payload],
+				DEFAULT_REX_TIMEOUT_MS,
+				signal,
+			);
+			if (!res.ok) return { ok: false, error: res.error };
+			const obj = parseJsonObject(res.stdout);
+			if (!obj || !Array.isArray(obj.records)) {
+				return { ok: false, error: "invalid_program_status_response" };
+			}
+			const records: RexProgramStatus[] = [];
+			for (const entry of obj.records) {
+				const parsed = parseProgramStatus(entry);
+				if (parsed) records.push(parsed);
+			}
+			const root = records.find((r) => !r.id) ?? null;
+			return { ok: true, records, root };
 		},
 
 		subscribeSessionEvents(sessionId: string): RexEventStreamHandle {

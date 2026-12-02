@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { MAC_APP_REX_BIN, createRexClient, nodeRexProcessAdapter, sanitizeRexLabel } from "../src/rex.ts";
+import {
+	MAC_APP_REX_BIN,
+	createRexClient,
+	nodeRexProcessAdapter,
+	parseProgramStatus,
+	parseSessionEventLine,
+	sanitizeRexLabel,
+} from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
 
 describe("RexClient pane and event operations", () => {
@@ -750,5 +757,334 @@ describe("RexClient pane and event operations", () => {
 			expect(res.exitCode).toBe(3);
 			expect(res.stdout).toBe("{\"exit_code\":3}\n");
 		}
+	});
+
+	test("parseProgramStatus parses enriched fields, fallbacks, progress bounds, and omits undefined fields", () => {
+		expect(parseProgramStatus(null)).toBeNull();
+		expect(parseProgramStatus([])).toBeNull();
+		expect(parseProgramStatus({ app: "omp" })).toBeNull();
+		expect(parseProgramStatus({ state: 42 })).toBeNull();
+
+		expect(
+			parseProgramStatus({
+				state: "working",
+				id: "task-1",
+				effective_app: "omp",
+				app: "node",
+				kind: "agent",
+				title: "Building",
+				msg: "Running tests",
+				message: "fallback msg",
+				progress: 50,
+				updated_at: "2026-12-02T15:00:00Z",
+				updatedAt: "2026-12-02T14:00:00Z",
+				owner: { pid: 1234, name: "omp" },
+			}),
+		).toEqual({
+			state: "working",
+			id: "task-1",
+			app: "omp",
+			kind: "agent",
+			title: "Building",
+			message: "Running tests",
+			progress: 50,
+			updatedAt: "2026-12-02T15:00:00Z",
+			owner: { pid: 1234, name: "omp" },
+		});
+
+		// Fallback fields when preferred fields are empty/omitted
+		expect(
+			parseProgramStatus({
+				state: "idle",
+				effective_app: "",
+				app: "claude",
+				message: "Waiting for input",
+				progress: 0,
+				updated_at: "",
+				updatedAt: "2026-12-02T15:01:00Z",
+			}),
+		).toEqual({
+			state: "idle",
+			app: "claude",
+			message: "Waiting for input",
+			progress: 0,
+			updatedAt: "2026-12-02T15:01:00Z",
+		});
+
+		expect(parseProgramStatus({ state: "done", progress: 100 })).toEqual({
+			state: "done",
+			progress: 100,
+		});
+
+		// Invalid/out-of-range progress, empty strings, and malformed owner are omitted cleanly
+		for (const badProgress of [-1, 101, Number.NaN, Number.POSITIVE_INFINITY, "50"]) {
+			expect(
+				parseProgramStatus({
+					state: "working",
+					id: "",
+					effective_app: "",
+					app: "",
+					kind: "",
+					title: "",
+					progress: badProgress,
+					updated_at: "",
+					updatedAt: "",
+					owner: { pid: "bad", name: "omp" },
+				}),
+			).toEqual({ state: "working" });
+		}
+		expect(parseProgramStatus({ state: "working", owner: { pid: 12 } })).toEqual({
+			state: "working",
+		});
+		expect(parseProgramStatus({ state: "working", owner: { pid: Number.NaN, name: "omp" } })).toEqual({
+			state: "working",
+		});
+	});
+
+	test("parseSessionEventLine preserves recordId on program_status_changed and program_status_removed", () => {
+		const wrap = (name: string, payload: Record<string, unknown>) =>
+			JSON.stringify({
+				type: "session_event",
+				payload: {
+					event: {
+						type: "block_event",
+						payload: {
+							block_id: "block:b1",
+							creator_name: "com.superlogical.terminal",
+							name,
+							payload,
+						},
+					},
+				},
+			});
+
+		expect(
+			parseSessionEventLine(
+				wrap("program_status_changed", {
+					id: "sub-1",
+					record: { state: "working", id: "sub-1", effective_app: "omp", title: "Lint" },
+				}),
+			),
+		).toEqual({
+			kind: "program_status_changed",
+			blockId: "block:b1",
+			recordId: "sub-1",
+			status: { state: "working", id: "sub-1", app: "omp", title: "Lint" },
+		});
+
+		expect(
+			parseSessionEventLine(
+				wrap("program_status_changed", {
+					record: { state: "idle" },
+				}),
+			),
+		).toEqual({
+			kind: "program_status_changed",
+			blockId: "block:b1",
+			recordId: "",
+			status: { state: "idle" },
+		});
+
+		expect(
+			parseSessionEventLine(
+				wrap("program_status_removed", {
+					id: "sub-1",
+				}),
+			),
+		).toEqual({
+			kind: "program_status_removed",
+			blockId: "block:b1",
+			recordId: "sub-1",
+		});
+
+		expect(
+			parseSessionEventLine(
+				wrap("program_status_removed", {
+					ids: [""],
+					reason: "clear",
+				}),
+			),
+		).toEqual({
+			kind: "program_status_removed",
+			blockId: "block:b1",
+			recordId: "",
+		});
+	});
+
+	test("listSessions parses valid session lists and rejects malformed payloads", async () => {
+		let mode: "valid" | "missingArray" | "badJson" | "error" = "valid";
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => {
+				if (mode === "valid") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							sessions: [
+								{ session_id: "session:s1", label: "main" },
+								{ session_id: "session:s2" },
+								{ label: "missing-id" },
+							],
+						}),
+					};
+				}
+				if (mode === "missingArray") {
+					return { ok: true, stdout: JSON.stringify({ sessions: "nope" }) };
+				}
+				if (mode === "badJson") {
+					return { ok: true, stdout: "not-json" };
+				}
+				return { ok: false, error: "rex_timeout" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+
+		expect(await rex.listSessions()).toEqual({
+			ok: true,
+			sessions: [
+				{ sessionId: "session:s1", label: "main" },
+				{ sessionId: "session:s2", label: "" },
+			],
+		});
+		expect(proc.calls[0].args).toEqual(["ls", "--json"]);
+
+		mode = "missingArray";
+		expect(await rex.listSessions()).toEqual({ ok: false, error: "invalid_rex_session_list" });
+
+		mode = "badJson";
+		expect(await rex.listSessions()).toEqual({ ok: false, error: "invalid_rex_session_list" });
+
+		mode = "error";
+		expect(await rex.listSessions()).toEqual({ ok: false, error: "rex_timeout" });
+	});
+
+	test("queryBlockProgramStatus parses root and child records, validates IDs, and rejects malformed responses", async () => {
+		let mode: "rootAndChild" | "empty" | "childOnly" | "malformed" | "badJson" | "error" =
+			"rootAndChild";
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => {
+				if (mode === "rootAndChild") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							records: [
+								{
+									id: "worker-1",
+									state: "working",
+									effective_app: "omp",
+									kind: "subagent",
+									title: "Worker 1",
+									progress: 40,
+								},
+								{
+									id: "",
+									state: "waiting",
+									app: "omp",
+									msg: "Waiting for worker",
+									updated_at: "2026-12-02T15:05:00Z",
+									owner: { pid: 99, name: "omp" },
+								},
+								{ invalid: true },
+							],
+						}),
+					};
+				}
+				if (mode === "empty") {
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				if (mode === "childOnly") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							records: [{ id: "worker-1", state: "working" }],
+						}),
+					};
+				}
+				if (mode === "malformed") {
+					return { ok: true, stdout: JSON.stringify({ records: null }) };
+				}
+				if (mode === "badJson") {
+					return { ok: true, stdout: "{oops" };
+				}
+				return { ok: false, error: "rex_not_found" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+
+		expect(await rex.queryBlockProgramStatus("-bad", "block:b1")).toEqual({
+			ok: false,
+			error: "invalid_rex_session",
+		});
+		expect(await rex.queryBlockProgramStatus("session:s1", "-bad")).toEqual({
+			ok: false,
+			error: "invalid_rex_block",
+		});
+		expect(proc.calls).toHaveLength(0);
+
+		const res = await rex.queryBlockProgramStatus("session:s1", "block:b1");
+		expect(res).toEqual({
+			ok: true,
+			records: [
+				{
+					state: "working",
+					id: "worker-1",
+					app: "omp",
+					kind: "subagent",
+					title: "Worker 1",
+					progress: 40,
+				},
+				{
+					state: "waiting",
+					app: "omp",
+					message: "Waiting for worker",
+					updatedAt: "2026-12-02T15:05:00Z",
+					owner: { pid: 99, name: "omp" },
+				},
+			],
+			root: {
+				state: "waiting",
+				app: "omp",
+				message: "Waiting for worker",
+				updatedAt: "2026-12-02T15:05:00Z",
+				owner: { pid: 99, name: "omp" },
+			},
+		});
+		expect(proc.calls[0].args).toEqual([
+			"api",
+			"call",
+			"com.superlogical.terminal.program_status",
+			JSON.stringify({ session_id: "session:s1", block_id: "block:b1", args: {} }),
+		]);
+
+		mode = "empty";
+		expect(await rex.queryBlockProgramStatus("session:s1", "block:b1")).toEqual({
+			ok: true,
+			records: [],
+			root: null,
+		});
+
+		mode = "childOnly";
+		expect(await rex.queryBlockProgramStatus("session:s1", "block:b1")).toEqual({
+			ok: true,
+			records: [{ state: "working", id: "worker-1" }],
+			root: null,
+		});
+
+		mode = "malformed";
+		expect(await rex.queryBlockProgramStatus("session:s1", "block:b1")).toEqual({
+			ok: false,
+			error: "invalid_program_status_response",
+		});
+
+		mode = "badJson";
+		expect(await rex.queryBlockProgramStatus("session:s1", "block:b1")).toEqual({
+			ok: false,
+			error: "invalid_program_status_response",
+		});
+
+		mode = "error";
+		expect(await rex.queryBlockProgramStatus("session:s1", "block:b1")).toEqual({
+			ok: false,
+			error: "rex_not_found",
+		});
 	});
 });
