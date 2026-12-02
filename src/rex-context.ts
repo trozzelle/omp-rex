@@ -1,18 +1,36 @@
-import { formatPaneSummary, type DrainedPaneEvent, type PaneEntry } from "./pane-registry.ts";
+import {
+	formatPaneSummary,
+	shortBlockId,
+	type DrainedPaneEvent,
+	type PaneEntry,
+} from "./pane-registry.ts";
 import { sanitizeSingleLine } from "./text.ts";
 
 export const REX_CONTEXT_MARKER = "<!-- omp-rex:context -->";
 export const REX_CONTEXT_END_MARKER = "<!-- /omp-rex:context -->";
 
 const MAX_CONTEXT_LINE_CHARS = 240;
+const MAX_SIBLING_CONTEXT_PANES = 10;
 const START_LINE_RE = /^<!-- omp-rex:context -->\r?$/gm;
 const END_LINE_RE = /^<!-- \/omp-rex:context -->\r?$/gm;
+
+export interface RexSiblingPaneSummary {
+	readonly blockId: string;
+	readonly label: string;
+}
+
+export interface RexWorkspaceTopology {
+	readonly sessionLabel?: string;
+	readonly windowCount?: number;
+	readonly siblingPanes?: readonly RexSiblingPaneSummary[];
+}
 
 export interface RexContextData {
 	readonly rexBlock: string;
 	readonly sessionId?: string | null;
 	readonly panes?: readonly PaneEntry[];
 	readonly recentEvents?: readonly DrainedPaneEvent[];
+	readonly topology?: RexWorkspaceTopology;
 }
 
 function sanitizeContextLine(raw: string, maxChars = MAX_CONTEXT_LINE_CHARS): string {
@@ -28,20 +46,63 @@ function sanitizeContextLine(raw: string, maxChars = MAX_CONTEXT_LINE_CHARS): st
 	return sanitizeSingleLine(cleaned, maxChars);
 }
 
+function formatSessionPart(data: RexContextData): string {
+	const rawLabel = data.topology?.sessionLabel?.trim();
+	const safeLabel = rawLabel ? sanitizeContextLine(rawLabel, 64) : "";
+	const safeId = data.sessionId ? sanitizeContextLine(data.sessionId, 128) : "";
+	const winCount = data.topology?.windowCount;
+	const winPart =
+		typeof winCount === "number" && Number.isFinite(winCount) && winCount >= 0
+			? `, ${winCount} ${winCount === 1 ? "window" : "windows"}`
+			: "";
+
+	if (safeLabel && safeId) {
+		return `, session=${JSON.stringify(safeLabel)} [${safeId}]${winPart}`;
+	}
+	if (safeId) {
+		return `, session=${safeId}${winPart}`;
+	}
+	if (safeLabel) {
+		return `, session=${JSON.stringify(safeLabel)}${winPart}`;
+	}
+	return "";
+}
+
 export function buildRexContextBlock(input: string | RexContextData): string {
 	const data: RexContextData = typeof input === "string" ? { rexBlock: input } : input;
-	const sessionPart = data.sessionId ? `, session=${sanitizeContextLine(data.sessionId, 128)}` : "";
+	const sessionPart = formatSessionPart(data);
 	const lines: string[] = [
 		REX_CONTEXT_MARKER,
 		`This OMP session is running inside a Rex terminal pane (REX_BLOCK=${sanitizeContextLine(data.rexBlock, 128)}${sessionPart}).`,
 		"When using the `rex` CLI, commands default to this Rex session and pane unless you target another one explicitly.",
 	];
 
+	const trackedIds = new Set<string>();
 	if (data.panes && data.panes.length > 0) {
 		lines.push("Tracked Rex panes (use `rex_pane` tool to read/interact):");
 		for (const entry of data.panes) {
+			trackedIds.add(entry.blockId);
 			lines.push(sanitizeContextLine(formatPaneSummary(entry)));
 		}
+	}
+
+	const rawSiblings = data.topology?.siblingPanes ?? [];
+	const untrackedSiblings = rawSiblings.filter(
+		(s) => s.blockId !== data.rexBlock && !trackedIds.has(s.blockId),
+	);
+	if (untrackedSiblings.length > 0) {
+		const shown = untrackedSiblings.slice(0, MAX_SIBLING_CONTEXT_PANES).map((s) => {
+			const safeLabel = sanitizeContextLine(s.label || "(unlabeled)", 48) || "(unlabeled)";
+			return `${safeLabel} [${shortBlockId(s.blockId)}]`;
+		});
+		const extra = untrackedSiblings.length - shown.length;
+		const suffix = extra > 0 ? `, (+${extra} more)` : "";
+		lines.push(
+			sanitizeContextLine(
+				`Other panes in session (attach via /rex watch <id>): ${shown.join(", ")}${suffix}`,
+				512,
+			),
+		);
 	}
 
 	if (data.recentEvents && data.recentEvents.length > 0) {
