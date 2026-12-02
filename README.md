@@ -60,7 +60,7 @@ All `/rex` commands notify the UI only and are never written to the conversation
 | --- | --- |
 | `/rex` or `/rex status` | Shows `REX_BLOCK`, Rex session ID, Rex server version, watcher state, tracked pane counts, config summary, `resume.trust.omp` rule + kept env + drift check, and live Rex server resume trust status. |
 | `/rex panes` | Lists tracked owned/watched panes and untracked sibling terminal blocks in the current Rex session. |
-| `/rex watch <target> [--writable\|--readonly] [--wake\|--no-wake]` | Attaches a sibling terminal block (or updates flags on an already-watched pane). Omitted flags preserve existing settings. |
+| `/rex watch <target> [--writable\|--readonly] [--wake\|--no-wake]` | Attaches a sibling terminal block, updates flags on an already-watched pane, or toggles `--wake`/`--no-wake` on an owned pane. Omitted flags preserve existing settings. |
 | `/rex unwatch <target>` | Detaches a watched pane without closing it. |
 | `/rex clean` | Closes all live **owned** companion panes while leaving watched panes untouched. |
 | `/rex rule [full\|minimal] [--write] [--env\|--no-env]` | Prints or atomically writes (`0600`) `~/.config/rex/omp-resume.lua` for `omp >= 19.3.0`. Automatically includes `PI_CODING_AGENT_DIR` / `OMP_PROFILE` env keep rules on Rex Server `>= 0.1.0-preview.27` (or override with `--env` / `--no-env`). |

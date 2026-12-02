@@ -158,12 +158,17 @@ describe("RexClient pane and event operations", () => {
 		expect(proc.calls.some((c) => c.args[0] === "block" && c.args[1] === "focus")).toBe(true);
 	});
 
-	test("falls back to split-right cleanly when session.float_block fails", async () => {
+	test("falls back to split-right cleanly when session.float_block fails and preserves focus: true", async () => {
+		const focused: string[] = [];
 		const proc = createMemoryRexProcessAdapter({
 			exec: (_bin, args) => {
 				if (args[0] === "split")
 					return { ok: true, stdout: JSON.stringify({ block_ids: ["block:new2"] }) };
 				if (args[0] === "api") return { ok: false, error: "bad_request" };
+				if (args[0] === "block" && args[1] === "focus") {
+					focused.push(args[2]);
+					return { ok: true, stdout: "" };
+				}
 				return { ok: true, stdout: "" };
 			},
 		});
@@ -175,6 +180,7 @@ describe("RexClient pane and event operations", () => {
 			cwd: "/repo",
 			label: "htop",
 			placement: "float",
+			focus: true,
 		});
 		expect(res.ok).toBe(true);
 		if (res.ok) {
@@ -182,6 +188,7 @@ describe("RexClient pane and event operations", () => {
 			expect(res.placement).toBe("split-right");
 			expect(res.warning).toContain("float");
 		}
+		expect(focused).toEqual(["block:new2"]);
 	});
 
 	test("captures output, sends text/keys, closes blocks, and queries process/last_exit/ports", async () => {
@@ -544,6 +551,41 @@ describe("RexClient pane and event operations", () => {
 
 		mode = "aborted";
 		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: false, error: "aborted" });
+	});
+
+	test("waitBlock does not misclassify error or child_exited payloads without exit_code as closed", async () => {
+		let mode = "errorPayload";
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => {
+				if (mode === "errorPayload") {
+					return {
+						ok: false,
+						error: "exec failed",
+						exitCode: 1,
+						stdout: JSON.stringify({ block_id: "block:b1", error: "exec failed" }),
+					};
+				}
+				if (mode === "childExitedNoCode") {
+					return {
+						ok: false,
+						error: "spawn error",
+						exitCode: 1,
+						stdout: JSON.stringify({
+							type: "child_exited",
+							payload: { block_id: "block:b1" },
+						}),
+					};
+				}
+				return { ok: true, stdout: JSON.stringify({ block_id: "block:b1" }) };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: false, error: "exec failed" });
+		mode = "childExitedNoCode";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: false, error: "spawn error" });
+		mode = "bareClosed";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: true, outcome: "closed" });
 	});
 
 	test("focusBlock, renameBlock, renameSession, inspectSession, and queryServerStatus work and validate inputs", async () => {

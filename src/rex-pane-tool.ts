@@ -16,7 +16,7 @@ import {
 	type PaneEntry,
 	type PaneRegistry,
 } from "./pane-registry.ts";
-import { asRecord, type RexBlockInfo, type RexClient } from "./rex.ts";
+import { asRecord, type RexBlockInfo, type RexClient, type RexWaitResult } from "./rex.ts";
 import { tailBoundedOutput } from "./text.ts";
 
 const SHELL_MODES = ["login", "interactive", "none"] as const;
@@ -91,6 +91,7 @@ export interface RexPaneToolDeps {
 	readonly onRegistryChanged: () => void;
 	readonly notify?: (message: string, level: "info" | "warning" | "error") => void;
 	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
+	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
 	readonly nowMs?: () => number;
 }
 
@@ -129,6 +130,45 @@ function isValidShellMode(value: unknown): value is ShellMode {
 
 function isStringArray(value: unknown): value is readonly string[] {
 	return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isOptionalFiniteNumber(value: unknown): value is number | undefined {
+	return value === undefined || (typeof value === "number" && Number.isFinite(value));
+}
+
+function formatBoundedCapture(
+	captured: { readonly text: string; readonly truncated?: boolean },
+	maxLines: number,
+): { readonly banner?: string; readonly text: string } {
+	const bounded = tailBoundedOutput(captured.text, maxLines, MAX_READ_OUTPUT_CHARS);
+	let banner: string | undefined;
+	if (bounded.charTruncated) {
+		banner = `[output truncated to last ${MAX_READ_OUTPUT_CHARS} chars; showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`;
+	} else if (captured.truncated) {
+		banner = `[output truncated from large scrollback; showing last ${bounded.shownLines} lines]`;
+	} else if (bounded.truncated) {
+		banner = `[showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`;
+	}
+	return { banner, text: bounded.text };
+}
+
+function applyWaitOutcomeToRegistry(
+	deps: Pick<RexPaneToolDeps, "registry" | "onBlocksClosed" | "onRegistryChanged">,
+	blockId: string,
+	waited: Extract<RexWaitResult, { readonly ok: true }>,
+	nowMs: () => number,
+): void {
+	if (waited.outcome === "exited") {
+		deps.registry.hydrateExit(blockId, {
+			exitCode: waited.exitCode,
+			...(waited.error ? { error: waited.error } : {}),
+			at: nowMs(),
+		});
+	} else if (waited.outcome === "closed") {
+		deps.registry.remove(blockId);
+		deps.onBlocksClosed?.([blockId]);
+		deps.onRegistryChanged();
+	}
 }
 
 function resolveTrackedTarget(
@@ -172,7 +212,7 @@ async function handleSpawn(
 			`Invalid spawn placement "${String(raw.placement)}". Expected one of: ${PANE_SPAWN_PLACEMENTS.join(", ")}.`,
 		);
 	}
-	if (raw.ratio !== undefined && (typeof raw.ratio !== "number" || !Number.isFinite(raw.ratio))) {
+	if (!isOptionalFiniteNumber(raw.ratio)) {
 		return errorResult("spawn ratio must be a finite number between 10 and 90.");
 	}
 	if (raw.focus !== undefined && typeof raw.focus !== "boolean") {
@@ -305,7 +345,7 @@ async function handleRead(
 	nowMs: () => number,
 	signal?: AbortSignal,
 ): Promise<RexPaneToolResult> {
-	if (raw.lines !== undefined && (typeof raw.lines !== "number" || !Number.isFinite(raw.lines))) {
+	if (!isOptionalFiniteNumber(raw.lines)) {
 		return errorResult("read lines must be a finite number.");
 	}
 	if (raw.includeMeta !== undefined && typeof raw.includeMeta !== "boolean") {
@@ -327,7 +367,7 @@ async function handleRead(
 	}
 
 	const maxLines = clampInt(raw.lines ?? deps.config.captureMaxLines, 1, 2000);
-	const bounded = tailBoundedOutput(captured.text, maxLines, MAX_READ_OUTPUT_CHARS);
+	const formatted = formatBoundedCapture(captured, maxLines);
 
 	const parts: string[] = [];
 	if (raw.includeMeta !== false) {
@@ -339,16 +379,8 @@ async function handleRead(
 		parts.push(formatPaneSummary(fresh));
 		if (fresh.cwd) parts.push(`cwd: ${fresh.cwd}`);
 	}
-	if (bounded.charTruncated) {
-		parts.push(
-			`[output truncated to last ${MAX_READ_OUTPUT_CHARS} chars; showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`,
-		);
-	} else if (captured.truncated) {
-		parts.push(`[output truncated from large scrollback; showing last ${bounded.shownLines} lines]`);
-	} else if (bounded.truncated) {
-		parts.push(`[showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`);
-	}
-	parts.push(bounded.text);
+	if (formatted.banner) parts.push(formatted.banner);
+	parts.push(formatted.text);
 	return okResult(parts.join("\n"));
 }
 
@@ -416,6 +448,7 @@ async function handleClose(
 		);
 	}
 	deps.registry.remove(entry.blockId);
+	deps.onBlocksClosed?.([entry.blockId]);
 	deps.onRegistryChanged();
 	return okResult(`Closed owned Rex pane ${formatPaneRef(entry.label, entry.blockId)}.`);
 }
@@ -428,18 +461,10 @@ async function captureBoundedTail(
 ): Promise<string> {
 	const captured = await rex.captureBlock(blockId, signal);
 	if (!captured.ok) return "";
-	const bounded = tailBoundedOutput(captured.text, maxLines, MAX_READ_OUTPUT_CHARS);
+	const formatted = formatBoundedCapture(captured, maxLines);
 	const parts: string[] = [];
-	if (bounded.charTruncated) {
-		parts.push(
-			`[output truncated to last ${MAX_READ_OUTPUT_CHARS} chars; showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`,
-		);
-	} else if (captured.truncated) {
-		parts.push(`[output truncated from large scrollback; showing last ${bounded.shownLines} lines]`);
-	} else if (bounded.truncated) {
-		parts.push(`[showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`);
-	}
-	if (bounded.text.length > 0) parts.push(bounded.text);
+	if (formatted.banner) parts.push(formatted.banner);
+	if (formatted.text.length > 0) parts.push(formatted.text);
 	return parts.join("\n");
 }
 
@@ -465,16 +490,13 @@ async function handleHandoff(
 	if (raw.shell !== undefined && !isValidShellMode(raw.shell)) {
 		return errorResult('handoff shell must be "login", "interactive", or "none".');
 	}
-	if (
-		raw.timeoutSeconds !== undefined &&
-		(typeof raw.timeoutSeconds !== "number" || !Number.isFinite(raw.timeoutSeconds))
-	) {
+	if (!isOptionalFiniteNumber(raw.timeoutSeconds)) {
 		return errorResult("handoff timeoutSeconds must be a finite number.");
 	}
 	if (raw.closeOnExit !== undefined && typeof raw.closeOnExit !== "boolean") {
 		return errorResult("handoff closeOnExit must be a boolean.");
 	}
-	if (raw.lines !== undefined && (typeof raw.lines !== "number" || !Number.isFinite(raw.lines))) {
+	if (!isOptionalFiniteNumber(raw.lines)) {
 		return errorResult("handoff lines must be a finite number.");
 	}
 
@@ -541,24 +563,17 @@ async function handleHandoff(
 			? await captureBoundedTail(deps.rex, entry.blockId, maxLines, signal)
 			: "";
 
-	if (waited.outcome === "exited") {
-		deps.registry.recordExit(entry.blockId, {
-			exitCode: waited.exitCode,
-			...(waited.error ? { error: waited.error } : {}),
-			at: nowMs(),
-		});
-	} else if (waited.outcome === "closed") {
-		deps.registry.remove(entry.blockId);
-		deps.onRegistryChanged();
-	}
+	applyWaitOutcomeToRegistry(deps, entry.blockId, waited, nowMs);
 
 	let closed = waited.outcome === "closed";
 	const shouldClose =
-		waited.outcome === "exited" && (raw.closeOnExit !== undefined ? raw.closeOnExit : waited.exitCode === 0);
+		waited.outcome === "exited" &&
+		(raw.closeOnExit !== undefined ? raw.closeOnExit : waited.exitCode === 0);
 	if (shouldClose) {
 		const closeRes = await deps.rex.closeBlocks([entry.blockId]);
 		if (closeRes.ok) {
 			deps.registry.remove(entry.blockId);
+			deps.onBlocksClosed?.([entry.blockId]);
 			deps.onRegistryChanged();
 			closed = true;
 		}
@@ -600,13 +615,10 @@ async function handleWait(
 	nowMs: () => number,
 	signal?: AbortSignal,
 ): Promise<RexPaneToolResult> {
-	if (
-		raw.timeoutSeconds !== undefined &&
-		(typeof raw.timeoutSeconds !== "number" || !Number.isFinite(raw.timeoutSeconds))
-	) {
+	if (!isOptionalFiniteNumber(raw.timeoutSeconds)) {
 		return errorResult("wait timeoutSeconds must be a finite number.");
 	}
-	if (raw.lines !== undefined && (typeof raw.lines !== "number" || !Number.isFinite(raw.lines))) {
+	if (!isOptionalFiniteNumber(raw.lines)) {
 		return errorResult("wait lines must be a finite number.");
 	}
 	if (raw.includeOutput !== undefined && typeof raw.includeOutput !== "boolean") {
@@ -627,6 +639,9 @@ async function handleWait(
 		const output = includeOutput
 			? await captureBoundedTail(deps.rex, entry.blockId, maxLines, signal)
 			: "";
+		if (signal?.aborted) {
+			return errorResult("rex_pane wait aborted.");
+		}
 		const errPart = entry.lastExit.error ? ` (${entry.lastExit.error})` : "";
 		const header = `Pane ${formatPaneRef(entry.label, entry.blockId)} already exited with code ${entry.lastExit.exitCode}${errPart}.`;
 		return okResult(output.length > 0 ? `${header}\n\n${output}` : header, {
@@ -652,22 +667,15 @@ async function handleWait(
 		return errorResult(`Failed waiting for pane ${formatPaneRef(entry.label, entry.blockId)}: ${waited.error}`);
 	}
 
-	if (waited.outcome === "exited") {
-		deps.registry.recordExit(entry.blockId, {
-			exitCode: waited.exitCode,
-			...(waited.error ? { error: waited.error } : {}),
-			at: nowMs(),
-		});
-	} else if (waited.outcome === "closed") {
-		deps.registry.remove(entry.blockId);
-		deps.onRegistryChanged();
-	}
+	applyWaitOutcomeToRegistry(deps, entry.blockId, waited, nowMs);
 
 	const output =
 		includeOutput && waited.outcome !== "closed"
 			? await captureBoundedTail(deps.rex, entry.blockId, maxLines, signal)
 			: "";
-
+	if (signal?.aborted) {
+		return errorResult("rex_pane wait aborted.");
+	}
 	let header: string;
 	if (waited.outcome === "exited") {
 		const errPart = waited.error ? ` (${waited.error})` : "";
@@ -714,11 +722,11 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				},
 				label: {
 					type: "string",
-					description: "For spawn: short human-readable label for the pane.",
+					description: "For spawn/handoff: short human-readable label for the pane.",
 				},
 				cwd: {
 					type: "string",
-					description: "For spawn: working directory (defaults to OMP session cwd).",
+					description: "For spawn/handoff: working directory (defaults to OMP session cwd).",
 				},
 				placement: {
 					type: "string",
@@ -740,7 +748,7 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				shell: {
 					type: "string",
 					enum: [...SHELL_MODES],
-					description: "For spawn: login (default), interactive, or none.",
+					description: "For spawn/handoff: login (default), interactive, or none.",
 				},
 				wakeOnFail: {
 					type: "boolean",
@@ -764,11 +772,11 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				},
 				target: {
 					type: "string",
-					description: "For read/send/close: full block ID, short ID suffix, or unique pane label.",
+					description: "For read/send/close/wait: full block ID, short ID suffix, or unique pane label.",
 				},
 				lines: {
 					type: "number",
-					description: "For read: maximum trailing lines to return (default from config, max 2000).",
+					description: "For read/handoff/wait: maximum trailing lines to return (default from config, max 2000).",
 				},
 				includeMeta: {
 					type: "boolean",

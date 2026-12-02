@@ -442,4 +442,213 @@ describe("rex_pane tool", () => {
 		expect(cachedWait.details).toMatchObject({ outcome: "exited", exitCode: 0, alreadyExited: true });
 		expect(proc.calls.length).toBe(callCountBefore);
 	});
+
+	test("handoff respects closeOnExit overrides, handles closed/aborted outcomes, and avoids duplicate unread exit events", async () => {
+		let mode: "ok" | "fail" | "closed" | "abort" = "ok";
+		let n = 0;
+		const closed: string[] = [];
+		const closedCallbacks: string[][] = [];
+		const focused: string[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args, _timeout, signal) => {
+				if (args[0] === "split") return { ok: true, stdout: JSON.stringify({ block_ids: [`block:01a2-hov00${++n}`] }) };
+				if (args[0] === "api") return { ok: true, stdout: JSON.stringify({ layer_id: "l1", revision: 1 }) };
+				if (args[0] === "block" && args[1] === "focus") {
+					focused.push(args[2]);
+					return { ok: true, stdout: "" };
+				}
+				if (args[0] === "wait") {
+					if (mode === "ok") return { ok: true, stdout: JSON.stringify({ exit_code: 0 }) };
+					if (mode === "fail") {
+						return {
+							ok: false,
+							error: "exit status 1",
+							exitCode: 1,
+							stdout: JSON.stringify({ exit_code: 1, error: "exit status 1" }),
+						};
+					}
+					if (mode === "closed") {
+						return { ok: true, stdout: JSON.stringify({ type: "block_closed", block_id: `block:01a2-hov00${n}` }) };
+					}
+					if (signal?.aborted) return { ok: false, error: "aborted" };
+					return { ok: false, error: "aborted" };
+				}
+				if (args[0] === "capture") return { ok: true, stdout: "tail output\n" };
+				if (args[0] === "block" && args[1] === "close") {
+					closed.push(...args.slice(2));
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			onBlocksClosed: (ids) => closedCallbacks.push([...ids]),
+		});
+
+		// 1. closeOnExit: false on exit 0 keeps pane open, refocuses, and hydrates exit without unread events
+		const keepZero = await tool.execute(
+			"ho1",
+			{ action: "handoff", command: ["gh", "auth", "login"], closeOnExit: false },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(keepZero.isError).toBeFalsy();
+		expect(keepZero.details).toMatchObject({ outcome: "exited", exitCode: 0, closed: false });
+		expect(registry.get("block:01a2-hov001")?.state).toBe("exited");
+		expect(registry.drainUnreadEvents()).toEqual([]);
+		expect(closed).toEqual([]);
+		expect(focused).toEqual(["block:01a2-hov001", "block:self"]);
+
+		// 2. closeOnExit: true on non-zero exit closes pane and invokes onBlocksClosed
+		mode = "fail";
+		focused.length = 0;
+		const closeNonZero = await tool.execute(
+			"ho2",
+			{ action: "handoff", command: ["false"], closeOnExit: true },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(closeNonZero.isError).toBeFalsy();
+		expect(closeNonZero.details).toMatchObject({ outcome: "exited", exitCode: 1, closed: true });
+		expect(registry.has("block:01a2-hov002")).toBe(false);
+		expect(closed).toEqual(["block:01a2-hov002"]);
+		expect(closedCallbacks).toEqual([["block:01a2-hov002"]]);
+		expect(focused).toEqual(["block:01a2-hov002", "block:self"]);
+
+		// 3. User closes handoff pane manually -> outcome: "closed", removed, onBlocksClosed called, refocused
+		mode = "closed";
+		focused.length = 0;
+		closedCallbacks.length = 0;
+		const userClosed = await tool.execute(
+			"ho3",
+			{ action: "handoff", command: ["vim"] },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(userClosed.isError).toBeFalsy();
+		expect(userClosed.details).toMatchObject({ outcome: "closed", closed: true });
+		expect(registry.has("block:01a2-hov003")).toBe(false);
+		expect(closedCallbacks).toEqual([["block:01a2-hov003"]]);
+		expect(focused).toEqual(["block:01a2-hov003", "block:self"]);
+
+		// 4. Aborted during wait -> returns error and keeps pane tracked
+		mode = "abort";
+		const ac = new AbortController();
+		const aborted = await tool.execute(
+			"ho4",
+			{ action: "handoff", command: ["sleep", "60"] },
+			ac.signal,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(aborted.isError).toBe(true);
+		expect(aborted.content[0].text).toContain("aborted");
+		expect(registry.has("block:01a2-hov004")).toBe(true);
+	});
+
+	test("wait handles non-zero exit (without unread event), closed, timed_out, abort during capture, and schema descriptions", async () => {
+		let waitMode: "nonzero" | "closed" | "timeout" = "nonzero";
+		let abortDuringCapture: AbortController | null = null;
+		const closedCallbacks: string[][] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "wait") {
+					if (waitMode === "nonzero") {
+						return {
+							ok: false,
+							error: "exit status 2",
+							exitCode: 2,
+							stdout: JSON.stringify({ exit_code: 2, error: "exit status 2" }),
+						};
+					}
+					if (waitMode === "closed") {
+						return { ok: true, stdout: JSON.stringify({ type: "block_closed", block_id: args[3] }) };
+					}
+					return { ok: false, error: "wait timed out" };
+				}
+				if (args[0] === "capture") {
+					if (abortDuringCapture) {
+						abortDuringCapture.abort();
+						return { ok: false, error: "aborted" };
+					}
+					return { ok: true, stdout: "failing test output\n" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({ blockId: "block:01a2-wt0001", label: "test1", placement: "split-below", createdAt: 1 });
+		registry.addOwned({ blockId: "block:01a2-wt0002", label: "test2", placement: "split-below", createdAt: 2 });
+		registry.addOwned({ blockId: "block:01a2-wt0003", label: "test3", placement: "split-below", createdAt: 3 });
+		registry.addOwned({ blockId: "block:01a2-wt0004", label: "test4", placement: "split-below", createdAt: 4 });
+
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			onBlocksClosed: (ids) => closedCallbacks.push([...ids]),
+		});
+
+		// Schema descriptions include handoff and wait where applicable
+		const props = (tool.parameters as { properties: Record<string, { description: string }> }).properties;
+		expect(props.target.description).toContain("wait");
+		expect(props.lines.description).toContain("handoff");
+		expect(props.lines.description).toContain("wait");
+		expect(props.label.description).toContain("handoff");
+		expect(props.cwd.description).toContain("handoff");
+		expect(props.shell.description).toContain("handoff");
+
+		// 1. Non-zero exit hydrates exit without emitting unread event
+		const nz = await tool.execute("wt1", { action: "wait", target: "test1" });
+		expect(nz.isError).toBeFalsy();
+		expect(nz.details).toMatchObject({ outcome: "exited", exitCode: 2, alreadyExited: false });
+		expect(nz.content[0].text).toContain("failing test output");
+		expect(registry.drainUnreadEvents()).toEqual([]);
+
+		// 2. Abort during capture on already-exited pane returns error
+		const acCached = new AbortController();
+		abortDuringCapture = acCached;
+		const abortedCached = await tool.execute("wt1-abort", { action: "wait", target: "test1" }, acCached.signal);
+		expect(abortedCached.isError).toBe(true);
+		expect(abortedCached.content[0].text).toContain("aborted");
+		abortDuringCapture = null;
+
+		// 3. Closed outcome removes pane and calls onBlocksClosed
+		waitMode = "closed";
+		const cl = await tool.execute("wt2", { action: "wait", target: "test2" });
+		expect(cl.isError).toBeFalsy();
+		expect(cl.details).toMatchObject({ outcome: "closed", alreadyExited: false });
+		expect(registry.has("block:01a2-wt0002")).toBe(false);
+		expect(closedCallbacks).toEqual([["block:01a2-wt0002"]]);
+
+		// 4. Timed out outcome keeps pane live
+		waitMode = "timeout";
+		const to = await tool.execute("wt3", { action: "wait", target: "test3", timeoutSeconds: 5 });
+		expect(to.isError).toBeFalsy();
+		expect(to.details).toMatchObject({ outcome: "timed_out", alreadyExited: false });
+		expect(registry.has("block:01a2-wt0003")).toBe(true);
+
+		// 5. Abort during capture after live wait returns aborted error
+		waitMode = "nonzero";
+		const acLive = new AbortController();
+		abortDuringCapture = acLive;
+		const abortedLive = await tool.execute("wt4", { action: "wait", target: "test4" }, acLive.signal);
+		expect(abortedLive.isError).toBe(true);
+		expect(abortedLive.content[0].text).toContain("aborted");
+	});
 });

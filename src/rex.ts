@@ -610,7 +610,8 @@ export function sanitizeRexLabel(raw: string): string | null {
 	return cleaned.length > 0 ? cleaned : null;
 }
 
-const REX_VERSION_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-preview\.(\d+))?(?:[+-].*)?$/;
+const REX_VERSION_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?(?:\+.*)?$/;
+const REX_PREVIEW_RE = /^preview\.(\d+)$/;
 
 export function supportsResumeEnvRules(
 	status: Pick<RexServerStatus, "rexVersion" | "apiRevision">,
@@ -623,13 +624,15 @@ export function supportsResumeEnvRules(
 	const major = Number(match[1]);
 	const minor = Number(match[2]);
 	const patch = Number(match[3]);
-	const preview = match[4] !== undefined ? Number(match[4]) : null;
+	const prerelease = match[4];
 	if (major > 0) return true;
 	if (minor > 1) return true;
 	if (minor < 1) return false;
 	if (patch > 0) return true;
-	if (preview === null) return true;
-	return preview >= 27;
+	if (prerelease === undefined) return true;
+	const previewMatch = REX_PREVIEW_RE.exec(prerelease);
+	if (!previewMatch) return false;
+	return Number(previewMatch[1]) >= 27;
 }
 
 export function resolveOmpBinPath(execPath: string | undefined = process.execPath): string {
@@ -1450,7 +1453,11 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			if (
 				parsed &&
 				(parsed.type === "block_closed" ||
-					(typeof payload?.block_id === "string" && payload.exit_code === undefined))
+					(typeof payload?.block_id === "string" &&
+						payload.exit_code === undefined &&
+						payload.error === undefined &&
+						parsed.error === undefined &&
+						parsed.type !== "child_exited"))
 			) {
 				return { ok: true, outcome: "closed" };
 			}
@@ -1607,6 +1614,10 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				DEFAULT_REX_TIMEOUT_MS,
 				signal,
 			);
+			if (opts.focus === true) {
+				await runRex(["block", "focus", blockId], DEFAULT_REX_TIMEOUT_MS, signal);
+			}
+
 			if (!floated.ok) {
 				return {
 					ok: true,
@@ -1614,10 +1625,6 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 					placement: "split-right",
 					warning: `Could not float pane (${floated.error}); kept as split-right.`,
 				};
-			}
-
-			if (opts.focus === true) {
-				await runRex(["block", "focus", blockId], DEFAULT_REX_TIMEOUT_MS, signal);
 			}
 
 			return { ok: true, blockId, placement: "float" };

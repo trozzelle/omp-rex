@@ -283,9 +283,16 @@ describe("rex trust rules for omp >= 19.3.0", () => {
 	test("detects Rex server env-rule support across versions and API revisions", () => {
 		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-preview.25", apiRevision: 24 })).toBe(false);
 		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-preview.26", apiRevision: 25 })).toBe(false);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-preview.26+sha", apiRevision: 25 })).toBe(false);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-e6592f7", apiRevision: 25 })).toBe(false);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-alpha.1", apiRevision: 25 })).toBe(false);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-rc.1", apiRevision: 25 })).toBe(false);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-preview.abc", apiRevision: 25 })).toBe(false);
 		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-preview.27", apiRevision: 30 })).toBe(true);
 		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-preview.27", apiRevision: 24 })).toBe(true);
+		expect(supportsResumeEnvRules({ rexVersion: "v0.1.0-preview.27+abc", apiRevision: 24 })).toBe(true);
 		expect(supportsResumeEnvRules({ rexVersion: "0.1.0", apiRevision: 24 })).toBe(true);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0+build123", apiRevision: 24 })).toBe(true);
 		expect(supportsResumeEnvRules({ rexVersion: "0.2.0-preview.1", apiRevision: 24 })).toBe(true);
 		expect(supportsResumeEnvRules({ rexVersion: "unknown", apiRevision: 30 })).toBe(true);
 		expect(supportsResumeEnvRules({ rexVersion: "unknown", apiRevision: 24 })).toBe(false);

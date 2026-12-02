@@ -6,6 +6,7 @@ import {
 } from "./pane-registry.ts";
 import {
 	parseSessionEventLine,
+	type RexBlockInfo,
 	type RexClient,
 	type RexEventStreamHandle,
 } from "./rex.ts";
@@ -28,6 +29,8 @@ export interface PaneWatcherDeps {
 	readonly notify: (message: string, level: WatcherNotifyLevel) => void;
 	readonly wake: (payload: PaneWakePayload) => void;
 	readonly persist: () => void;
+	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
+	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
 	readonly nowMs?: () => number;
 	readonly setTimer?: (fn: () => void, delayMs: number) => unknown;
 	readonly clearTimer?: (handle: unknown) => void;
@@ -154,6 +157,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		if (parsed.kind === "other") return;
 
 		if (parsed.kind === "block_closed") {
+			deps.onBlocksClosed?.([parsed.blockId]);
 			const removed = deps.registry.recordClosed(parsed.blockId, nowMs());
 			lastWakeAt.delete(parsed.blockId);
 			if (removed) {
@@ -239,6 +243,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			if (!listed.ok || stopped || sessionGeneration !== expectedGen || sessionId !== expectedSessionId) {
 				return;
 			}
+			deps.onSessionBlocksListed?.(listed.blocks);
 			const liveIds = new Set(listed.blocks.map((b) => b.blockId));
 			let changed = false;
 			for (const blockId of candidateIds) {

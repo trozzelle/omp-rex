@@ -46,6 +46,7 @@ export interface RexCommandDeps {
 	readonly resolveSessionId: () => Promise<string | null>;
 	readonly onRegistryChanged: () => void;
 	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
+	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
 	readonly nowMs?: () => number;
 }
 
@@ -285,6 +286,7 @@ async function handleWatch(
 	if (!listed.ok) {
 		return { level: "error", message: `Failed to list Rex blocks: ${listed.error}` };
 	}
+	deps.onSessionBlocksListed?.(listed.blocks);
 	const resolved = resolveBlockTarget(
 		target,
 		listed.blocks,
@@ -368,6 +370,7 @@ async function handleClean(deps: RexCommandDeps): Promise<RexCommandResult> {
 	for (const id of ownedIds) {
 		deps.registry.remove(id);
 	}
+	deps.onBlocksClosed?.(ownedIds);
 	deps.onRegistryChanged();
 	return {
 		level: "info",
