@@ -31,6 +31,32 @@ const INTERACTIVE_SHELLS: Readonly<Record<string, true>> = {
 
 export type PaneRole = "owned" | "watched";
 export type PanePlacement = PaneSpawnPlacement | "existing";
+
+export const WORKER_MODES = ["interactive", "print"] as const;
+export type WorkerMode = (typeof WORKER_MODES)[number];
+const VALID_WORKER_MODES: ReadonlySet<string> = new Set(WORKER_MODES);
+
+export function isValidWorkerMode(value: unknown): value is WorkerMode {
+	return typeof value === "string" && VALID_WORKER_MODES.has(value);
+}
+
+type NormalizedStatusState = "blocked" | "error" | "working" | "done" | "idle";
+
+function normalizeStatusState(state: string): NormalizedStatusState {
+	switch (state.trim().toLowerCase()) {
+		case "blocked":
+			return "blocked";
+		case "error":
+			return "error";
+		case "working":
+			return "working";
+		case "done":
+			return "done";
+		case "idle":
+		default:
+			return "idle";
+	}
+}
 export interface PaneExitInfo {
 	readonly exitCode: number;
 	readonly error?: string;
@@ -52,6 +78,7 @@ export interface PaneEntry {
 	readonly blockId: string;
 	readonly label: string;
 	readonly role: PaneRole;
+	readonly workerMode?: WorkerMode;
 	readonly writable: boolean;
 	readonly wakeOnFail: boolean;
 	readonly placement: PanePlacement;
@@ -62,6 +89,8 @@ export interface PaneEntry {
 	readonly lastExit?: PaneExitInfo;
 	readonly foreground?: RexForegroundProcess | null;
 	readonly programStatus?: RexProgramStatus | null;
+	readonly lastDispatchedAt?: number;
+	readonly lastDispatchedStatusAt?: string;
 	readonly ports: readonly RexListeningPort[];
 	readonly unreadEvents: readonly PaneEventRecord[];
 }
@@ -70,6 +99,7 @@ export interface PersistedPaneItemV1 {
 	readonly blockId: string;
 	readonly label: string;
 	readonly role: PaneRole;
+	readonly workerMode?: WorkerMode;
 	readonly writable: boolean;
 	readonly wakeOnFail: boolean;
 	readonly placement: PanePlacement;
@@ -92,6 +122,7 @@ export interface AddOwnedPaneInput {
 	readonly blockId: string;
 	readonly label: string;
 	readonly placement: PaneSpawnPlacement;
+	readonly workerMode?: WorkerMode;
 	readonly command?: readonly string[];
 	readonly cwd?: string;
 	readonly wakeOnFail?: boolean;
@@ -137,7 +168,9 @@ export interface PaneRegistry {
 		blockId: string,
 		status: RexProgramStatus | null,
 		at: number,
+		recordId?: string,
 	): PaneEventRecord | null;
+	recordDispatched(blockId: string, at: number): void;
 	recordPorts(blockId: string, ports: readonly RexListeningPort[]): void;
 	drainUnreadEvents(): readonly DrainedPaneEvent[];
 	toPersistedEntry(sessionId: string): PersistedPanesEntryV1;
@@ -157,6 +190,8 @@ export function formatPaneRef(label: string, blockId: string): string {
 }
 
 export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
+	const roleTag =
+		entry.role === "owned" && entry.workerMode ? `worker:${entry.workerMode}` : entry.role;
 	const mode = entry.writable ? "rw" : "ro";
 	const wake = entry.wakeOnFail ? ", wake" : "";
 	const state =
@@ -165,11 +200,18 @@ export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
 			: entry.foreground
 				? `running: ${entry.foreground.name}`
 				: entry.state;
+	const statusTag = entry.programStatus
+		? `, status=${
+				normalizeStatusState(entry.programStatus.state) === "blocked" && entry.programStatus.kind
+					? `blocked(${entry.programStatus.kind})`
+					: entry.programStatus.state
+			}`
+		: "";
 	const ports =
 		entry.ports.length > 0
 			? `, ports: ${entry.ports.map((p) => `${p.address}:${p.port}`).join(", ")}`
 			: "";
-	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${entry.role}, ${mode}${wake}, ${state}${ports})`;
+	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${roleTag}, ${mode}${wake}, ${state}${statusTag}${ports})`;
 }
 
 export function getUntrackedSiblingTerminals(
@@ -302,6 +344,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				blockId: input.blockId,
 				label: input.label,
 				role: "owned",
+				...(isValidWorkerMode(input.workerMode) ? { workerMode: input.workerMode } : {}),
 				writable: true,
 				wakeOnFail: input.wakeOnFail ?? false,
 				placement: input.placement,
@@ -469,22 +512,40 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			blockId: string,
 			status: RexProgramStatus | null,
 			at: number,
+			recordId = "",
 		): PaneEventRecord | null {
+			if (recordId.length > 0 || (status?.id !== undefined && status.id.length > 0)) {
+				return null;
+			}
 			const prev = entries.get(blockId);
 			if (!prev) return null;
-			const prevState = prev.programStatus?.state;
+			const prevState = prev.programStatus
+				? normalizeStatusState(prev.programStatus.state)
+				: null;
+			const normalized = status ? normalizeStatusState(status.state) : null;
 			let event: PaneEventRecord | null = null;
-			if (
-				status &&
-				(status.state === "error" || status.state === "blocked") &&
-				prevState !== status.state
-			) {
-				const msgSuffix = status.message ? `: ${status.message}` : "";
-				event = {
-					at,
-					kind: "status_changed",
-					summary: `${prev.label} [${shortBlockId(blockId)}] status=${status.state}${msgSuffix}`,
-				};
+			if (status && normalized !== null && prevState !== normalized) {
+				const msgPart = status.message ? `: ${status.message}` : "";
+				if (normalized === "blocked") {
+					const kindPart = status.kind ? `(${status.kind})` : "";
+					event = {
+						at,
+						kind: "status_changed",
+						summary: `${prev.label} [${shortBlockId(blockId)}] status=blocked${kindPart}${msgPart}`,
+					};
+				} else if (normalized === "error") {
+					event = {
+						at,
+						kind: "status_changed",
+						summary: `${prev.label} [${shortBlockId(blockId)}] status=error${msgPart}`,
+					};
+				} else if (prev.workerMode !== undefined && normalized === "done") {
+					event = {
+						at,
+						kind: "status_changed",
+						summary: `${prev.label} [${shortBlockId(blockId)}] status=done${msgPart}`,
+					};
+				}
 			}
 			entries.set(blockId, {
 				...prev,
@@ -492,6 +553,16 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				unreadEvents: event ? appendBoundedEvent(prev.unreadEvents, event) : prev.unreadEvents,
 			});
 			return event;
+		},
+
+		recordDispatched(blockId: string, at: number): void {
+			const prev = entries.get(blockId);
+			if (!prev) return;
+			entries.set(blockId, {
+				...prev,
+				lastDispatchedAt: at,
+				lastDispatchedStatusAt: prev.programStatus?.updatedAt,
+			});
 		},
 
 		recordPorts(blockId: string, ports: readonly RexListeningPort[]): void {
@@ -521,6 +592,9 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 					blockId: entry.blockId,
 					label: entry.label,
 					role: entry.role,
+					...(entry.role === "owned" && isValidWorkerMode(entry.workerMode)
+						? { workerMode: entry.workerMode }
+						: {}),
 					writable: entry.writable,
 					wakeOnFail: entry.wakeOnFail,
 					placement: entry.placement,
@@ -562,6 +636,9 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 					blockId: item.blockId,
 					label: live.label || item.label || shortBlockId(item.blockId),
 					role: item.role,
+					...(item.role === "owned" && isValidWorkerMode(item.workerMode)
+						? { workerMode: item.workerMode }
+						: {}),
 					writable: item.role === "owned" ? true : item.writable,
 					wakeOnFail: item.wakeOnFail,
 					placement: item.placement,
@@ -592,6 +669,9 @@ function parsePersistedPaneItem(raw: unknown): PersistedPaneItemV1 | null {
 		blockId: rec.blockId,
 		label: typeof rec.label === "string" ? rec.label : shortBlockId(rec.blockId),
 		role: rec.role,
+		...(rec.role === "owned" && isValidWorkerMode(rec.workerMode)
+			? { workerMode: rec.workerMode }
+			: {}),
 		writable: rec.role === "owned" ? true : rec.writable === true,
 		wakeOnFail: rec.wakeOnFail === true,
 		placement,

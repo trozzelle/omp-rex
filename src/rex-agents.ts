@@ -1,9 +1,13 @@
 import {
+	WORKER_MODES,
 	formatPaneRef,
+	isValidWorkerMode,
 	shortBlockId,
 	type PaneRegistry,
 	type PaneRole,
+	type WorkerMode,
 } from "./pane-registry.ts";
+export { WORKER_MODES, isValidWorkerMode, type WorkerMode };
 import {
 	REX_TERMINAL_CREATOR,
 	type RexBlockInfo,
@@ -17,9 +21,6 @@ export type AgentRadarScope = (typeof AGENT_RADAR_SCOPES)[number];
 
 export const AGENT_RADAR_STATES = ["all", "blocked", "working", "done", "error", "idle"] as const;
 export type AgentRadarStateFilter = (typeof AGENT_RADAR_STATES)[number];
-
-export const WORKER_MODES = ["interactive", "print"] as const;
-export type WorkerMode = (typeof WORKER_MODES)[number];
 
 export const WORKER_THINKING_LEVELS = [
 	"off",
@@ -49,7 +50,6 @@ const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 const VALID_AGENT_RADAR_SCOPES: ReadonlySet<string> = new Set(AGENT_RADAR_SCOPES);
 const VALID_AGENT_RADAR_STATES: ReadonlySet<string> = new Set(AGENT_RADAR_STATES);
-const VALID_WORKER_MODES: ReadonlySet<string> = new Set(WORKER_MODES);
 const VALID_WORKER_THINKING_LEVELS: ReadonlySet<string> = new Set(WORKER_THINKING_LEVELS);
 const VALID_WORKER_APPROVAL_MODES: ReadonlySet<string> = new Set(WORKER_APPROVAL_MODES);
 
@@ -69,10 +69,6 @@ export function isValidAgentRadarScope(v: unknown): v is AgentRadarScope {
 
 export function isValidAgentRadarStateFilter(v: unknown): v is AgentRadarStateFilter {
 	return typeof v === "string" && VALID_AGENT_RADAR_STATES.has(v);
-}
-
-export function isValidWorkerMode(v: unknown): v is WorkerMode {
-	return typeof v === "string" && VALID_WORKER_MODES.has(v);
 }
 
 export function normalizeProgramState(state: string): NormalizedProgramState {
@@ -366,8 +362,7 @@ export async function scanAgents(
 		const { candidate } = item;
 		const tracked = deps.registry?.get(candidate.block.blockId);
 		const trackedRole: PaneRole | null = tracked ? tracked.role : null;
-		const rawWorkerMode = (tracked as { readonly workerMode?: unknown } | undefined)?.workerMode;
-		const workerMode = isValidWorkerMode(rawWorkerMode) ? rawWorkerMode : undefined;
+		const workerMode = tracked?.workerMode;
 
 		agents.push({
 			sessionId: candidate.sessionId,
