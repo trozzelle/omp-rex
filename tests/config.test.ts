@@ -53,6 +53,7 @@ describe("config v2", () => {
 			defaultPlacement: "float",
 			captureMaxLines: 2000,
 			wakeCooldownMs: 0,
+			autoRename: "block",
 		});
 		expect(res.warning).toBeUndefined();
 	});
@@ -101,5 +102,21 @@ describe("config v2", () => {
 		const res2 = loadConfig(arrayJson);
 		expect(res2.config).toEqual(DEFAULT_CONFIG);
 		expect(res2.warning).toContain("JSON object");
+	});
+
+	test("loads valid autoRename modes and warns on invalid values", () => {
+		expect(DEFAULT_CONFIG.autoRename).toBe("block");
+		for (const mode of ["block", "session", "off"] as const) {
+			const file = path.join(mkTmpDir(), `cfg-${mode}.json`);
+			fs.writeFileSync(file, JSON.stringify({ autoRename: mode }));
+			const res = loadConfig(file);
+			expect(res.config.autoRename).toBe(mode);
+			expect(res.warning).toBeUndefined();
+		}
+		const bad = path.join(mkTmpDir(), "cfg-bad-rename.json");
+		fs.writeFileSync(bad, JSON.stringify({ autoRename: "window" }));
+		const badRes = loadConfig(bad);
+		expect(badRes.config.autoRename).toBe("block");
+		expect(badRes.warning).toContain("autoRename");
 	});
 });

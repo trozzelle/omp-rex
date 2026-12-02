@@ -13,7 +13,11 @@ export const PANE_SPAWN_PLACEMENTS = [
 
 export type PaneSpawnPlacement = (typeof PANE_SPAWN_PLACEMENTS)[number];
 
+export const AUTO_RENAME_MODES = ["block", "session", "off"] as const;
+export type AutoRenameMode = (typeof AUTO_RENAME_MODES)[number];
+
 const VALID_PLACEMENTS: ReadonlySet<string> = new Set(PANE_SPAWN_PLACEMENTS);
+const VALID_AUTO_RENAME_MODES: ReadonlySet<string> = new Set(AUTO_RENAME_MODES);
 
 export interface OmpRexConfig {
 	readonly sessionContext: boolean;
@@ -21,6 +25,7 @@ export interface OmpRexConfig {
 	readonly defaultPlacement: PaneSpawnPlacement;
 	readonly captureMaxLines: number;
 	readonly wakeCooldownMs: number;
+	readonly autoRename: AutoRenameMode;
 }
 
 export const DEFAULT_CONFIG: OmpRexConfig = {
@@ -29,10 +34,15 @@ export const DEFAULT_CONFIG: OmpRexConfig = {
 	defaultPlacement: "split-right",
 	captureMaxLines: 200,
 	wakeCooldownMs: 3000,
+	autoRename: "block",
 };
 
 export function isValidPaneSpawnPlacement(value: unknown): value is PaneSpawnPlacement {
 	return typeof value === "string" && VALID_PLACEMENTS.has(value);
+}
+
+export function isValidAutoRenameMode(value: unknown): value is AutoRenameMode {
+	return typeof value === "string" && VALID_AUTO_RENAME_MODES.has(value);
 }
 
 export function resolveConfigPath(
@@ -135,12 +145,22 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 		warnings.push("wakeCooldownMs must be a finite number");
 	}
 
+	let autoRename: AutoRenameMode = DEFAULT_CONFIG.autoRename;
+	if (isValidAutoRenameMode(obj.autoRename)) {
+		autoRename = obj.autoRename;
+	} else if (obj.autoRename !== undefined) {
+		warnings.push(
+			`invalid autoRename ${JSON.stringify(obj.autoRename)} (expected ${AUTO_RENAME_MODES.join(", ")})`,
+		);
+	}
+
 	const config: OmpRexConfig = {
 		sessionContext,
 		closeOwnedOnExit,
 		defaultPlacement,
 		captureMaxLines,
 		wakeCooldownMs,
+		autoRename,
 	};
 	return warnings.length > 0 ? { config, warning: warnings.join("; ") } : { config };
 }

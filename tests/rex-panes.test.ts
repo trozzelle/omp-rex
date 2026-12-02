@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { MAC_APP_REX_BIN, createRexClient, nodeRexProcessAdapter } from "../src/rex.ts";
+import { MAC_APP_REX_BIN, createRexClient, nodeRexProcessAdapter, sanitizeRexLabel } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
 
 describe("RexClient pane and event operations", () => {
@@ -487,5 +487,125 @@ describe("RexClient pane and event operations", () => {
 		expect(proc.eventStreams[0].args).toEqual(["events", "-s", "session:s1", "--json"]);
 		stream.kill();
 		expect(proc.eventStreams[0].killed).toBe(true);
+	});
+
+	test("sanitizeRexLabel trims, strips control chars and leading dashes, and caps length", () => {
+		expect(sanitizeRexLabel("  Fix\nbuild\tloop  ")).toBe("Fix build loop");
+		expect(sanitizeRexLabel("--flag-like")).toBe("flag-like");
+		expect(sanitizeRexLabel("   ---   ")).toBeNull();
+		expect(sanitizeRexLabel("a".repeat(80))?.length).toBe(64);
+	});
+
+	test("waitBlock handles exit 0, non-zero exit with stdout JSON, closed, timeout, and abort", async () => {
+		let mode = "zero";
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				expect(args[0]).toBe("wait");
+				if (mode === "zero") return { ok: true, stdout: JSON.stringify({ exit_code: 0 }) + "\n" };
+				if (mode === "nonzero") {
+					return {
+						ok: false,
+						error: "exit status 2",
+						exitCode: 2,
+						stdout: JSON.stringify({ exit_code: 2, error: "exit status 2" }) + "\n",
+					};
+				}
+				if (mode === "closed") {
+					return { ok: true, stdout: JSON.stringify({ type: "block_closed", block_id: "block:b1" }) };
+				}
+				if (mode === "timeout") {
+					return { ok: false, error: "wait timed out" };
+				}
+				return { ok: false, error: "aborted" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+
+		expect(await rex.waitBlock("session:s1", "block:b1", { timeoutSeconds: 30 })).toEqual({
+			ok: true,
+			outcome: "exited",
+			exitCode: 0,
+		});
+		expect(proc.calls[0].args).toEqual(["wait", "-s", "session:s1", "block:b1", "--for", "30s", "--json"]);
+
+		mode = "nonzero";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({
+			ok: true,
+			outcome: "exited",
+			exitCode: 2,
+			error: "exit status 2",
+		});
+
+		mode = "closed";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: true, outcome: "closed" });
+
+		mode = "timeout";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: true, outcome: "timed_out" });
+
+		mode = "aborted";
+		expect(await rex.waitBlock("session:s1", "block:b1")).toEqual({ ok: false, error: "aborted" });
+	});
+
+	test("focusBlock, renameBlock, renameSession, inspectSession, and queryServerStatus work and validate inputs", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "session" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							label: "omp-rex",
+							active_window_id: "window:w1",
+							windows: [{ window_id: "window:w1" }, { window_id: "window:w2" }],
+						}),
+					};
+				}
+				if (args[0] === "server" && args[1] === "status") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							rex_version: "0.1.0-preview.27",
+							api_revision: 30,
+							host_id: "host-1",
+						}),
+					};
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+
+		expect(await rex.focusBlock("block:b1")).toEqual({ ok: true });
+		expect(await rex.renameBlock("block:b1", "  --My Task  ")).toEqual({ ok: true });
+		expect(proc.calls[1].args).toEqual(["block", "rename", "block:b1", "My Task"]);
+		expect(await rex.renameSession("session:s1", "Work Session")).toEqual({ ok: true });
+		expect(proc.calls[2].args).toEqual(["session", "rename", "session:s1", "Work Session"]);
+		expect(await rex.renameBlock("block:b1", "---")).toEqual({ ok: false, error: "invalid_label" });
+
+		expect(await rex.inspectSession("session:s1")).toEqual({
+			ok: true,
+			sessionId: "session:s1",
+			label: "omp-rex",
+			windowCount: 2,
+			activeWindowId: "window:w1",
+		});
+
+		expect(await rex.queryServerStatus()).toEqual({
+			ok: true,
+			status: { rexVersion: "0.1.0-preview.27", apiRevision: 30, hostId: "host-1" },
+		});
+	});
+
+	test("nodeRexProcessAdapter preserves stdout and exitCode on non-zero exit", async () => {
+		const res = await nodeRexProcessAdapter.exec(
+			process.execPath,
+			["-e", "process.stdout.write(JSON.stringify({ exit_code: 3 }) + String.fromCharCode(10)); process.exit(3);"],
+			2000,
+		);
+		expect(res.ok).toBe(false);
+		if (!res.ok) {
+			expect(res.exitCode).toBe(3);
+			expect(res.stdout).toBe("{\"exit_code\":3}\n");
+		}
 	});
 });
