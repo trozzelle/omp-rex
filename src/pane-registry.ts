@@ -1,53 +1,45 @@
-import type { PaneSpawnPlacement } from "./config.ts";
-import type { RexBlockInfo } from "./rex.ts";
+import { isValidPaneSpawnPlacement, type PaneSpawnPlacement } from "./config.ts";
+import {
+	asRecord,
+	type RexBlockInfo,
+	type RexClient,
+	type RexForegroundProcess,
+	type RexListeningPort,
+	type RexProgramStatus,
+} from "./rex.ts";
 
 export const PANES_ENTRY_TYPE = "omp-rex:panes";
 export const MAX_UNREAD_EVENTS_PER_PANE = 10;
-
-const INTERACTIVE_SHELLS: ReadonlySet<string> = new Set([
-	"zsh",
-	"bash",
-	"fish",
-	"nu",
-	"nushell",
-	"sh",
-	"dash",
-	"ash",
-	"ksh",
-	"csh",
-	"tcsh",
-	"pwsh",
-	"login",
-]);
+const MAX_ORPHANED_EVENTS = 30;
+const MIN_SUFFIX_TARGET_LEN = 4;
+const INTERACTIVE_SHELLS: Readonly<Record<string, true>> = {
+	zsh: true,
+	bash: true,
+	fish: true,
+	nu: true,
+	nushell: true,
+	sh: true,
+	dash: true,
+	ash: true,
+	ksh: true,
+	csh: true,
+	tcsh: true,
+	pwsh: true,
+	login: true,
+};
 
 export type PaneRole = "owned" | "watched";
 export type PanePlacement = PaneSpawnPlacement | "existing";
 
-export interface PanePortInfo {
-	readonly address: string;
-	readonly port: number;
-	readonly protocol: string;
-	readonly pid?: number;
-}
-
-export interface PaneForegroundInfo {
-	readonly pid: number;
-	readonly name: string;
-	readonly cwd?: string;
-}
+export type PanePortInfo = RexListeningPort;
+export type PaneForegroundInfo = RexForegroundProcess;
+export type PaneProgramStatusInfo = RexProgramStatus;
 
 export interface PaneExitInfo {
 	readonly exitCode: number;
 	readonly error?: string;
 	readonly at: number;
 }
-
-export interface PaneProgramStatusInfo {
-	readonly state: string;
-	readonly app?: string;
-	readonly message?: string;
-}
-
 export interface PaneEventRecord {
 	readonly at: number;
 	readonly kind: "exited" | "process_finished" | "status_changed" | "closed";
@@ -70,7 +62,7 @@ export interface PaneEntry {
 	readonly command?: readonly string[];
 	readonly cwd?: string;
 	readonly createdAt: number;
-	readonly state: "running" | "exited" | "closed";
+	readonly state: "running" | "exited";
 	readonly lastExit?: PaneExitInfo;
 	readonly foreground?: PaneForegroundInfo | null;
 	readonly programStatus?: PaneProgramStatusInfo | null;
@@ -131,8 +123,9 @@ export interface PaneRegistry {
 	liveCount(): number;
 	addOwned(input: AddOwnedPaneInput): PaneEntry;
 	upsertWatched(input: UpsertWatchedPaneInput): PaneEntry;
-	updateOwnedWake(blockId: string, wakeOnFail: boolean): PaneEntry | undefined;
 	remove(blockId: string): PaneEntry | undefined;
+	recordClosed(blockId: string, at: number): PaneEntry | undefined;
+	clear(): void;
 	clearOwned(): readonly PaneEntry[];
 	resolveTarget(target: string): TargetResolution;
 	canRead(blockId: string): boolean;
@@ -157,15 +150,84 @@ export interface PaneRegistry {
 		liveBlocks: readonly RexBlockInfo[],
 	): ReconcileResult;
 }
-
 export function shortBlockId(blockId: string): string {
 	const cleaned = blockId.replace(/^block:/, "");
 	return cleaned.length <= 6 ? cleaned : cleaned.slice(-6);
 }
+export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
+	const mode = entry.writable ? "rw" : "ro";
+	const wake = entry.wakeOnFail ? ", wake" : "";
+	const state =
+		entry.state === "exited" && entry.lastExit
+			? `exited(${entry.lastExit.exitCode})`
+			: entry.foreground
+				? `running: ${entry.foreground.name}`
+				: entry.state;
+	const ports =
+		entry.ports.length > 0
+			? `, ports: ${entry.ports.map((p) => `${p.address}:${p.port}`).join(", ")}`
+			: "";
+	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${entry.role}, ${mode}${wake}, ${state}${ports})`;
+}
+
+export function resolveBlockTarget<T extends { readonly blockId: string; readonly label: string }>(
+	target: string,
+	items: readonly T[],
+	notFoundError: (trimmed: string) => string,
+): { readonly ok: true; readonly item: T } | { readonly ok: false; readonly error: string } {
+	const trimmed = target.trim();
+	if (trimmed.length === 0) {
+		return { ok: false, error: "Target pane identifier is required." };
+	}
+
+	const exact = items.find((item) => item.blockId === trimmed);
+	if (exact) return { ok: true, item: exact };
+
+	const lower = trimmed.toLowerCase();
+	const labelMatches = items.filter((item) => item.label.toLowerCase() === lower);
+	const suffixMatches =
+		trimmed.length >= MIN_SUFFIX_TARGET_LEN
+			? items.filter((item) => item.blockId.toLowerCase().endsWith(lower))
+			: [];
+
+	const combined = new Map<string, T>();
+	for (const item of labelMatches) combined.set(item.blockId, item);
+	for (const item of suffixMatches) combined.set(item.blockId, item);
+
+	if (combined.size === 1) {
+		return { ok: true, item: combined.values().next().value! };
+	}
+	if (combined.size > 1) {
+		const desc = [...combined.values()]
+			.map((item) => `${item.label || "(unlabeled)"} [${shortBlockId(item.blockId)}]`)
+			.join(", ");
+		return {
+			ok: false,
+			error: `Target "${trimmed}" is ambiguous (matches: ${desc}). Use full block ID or short ID.`,
+		};
+	}
+
+	return { ok: false, error: notFoundError(trimmed) };
+}
+
+export async function refreshPaneMetadata(
+	rex: Pick<RexClient, "queryBlockProcess" | "queryBlockPorts">,
+	registry: PaneRegistry,
+	blockId: string,
+	at: number,
+	signal?: AbortSignal,
+): Promise<void> {
+	const [procRes, portsRes] = await Promise.all([
+		rex.queryBlockProcess(blockId, signal),
+		rex.queryBlockPorts(blockId, signal),
+	]);
+	if (procRes.ok) registry.recordForeground(blockId, procRes.foreground, at);
+	if (portsRes.ok) registry.recordPorts(blockId, portsRes.ports);
+}
 
 function isInteractiveShellName(name: string): boolean {
 	const normalized = name.replace(/^-/, "").toLowerCase();
-	return INTERACTIVE_SHELLS.has(normalized);
+	return Object.hasOwn(INTERACTIVE_SHELLS, normalized);
 }
 
 function appendBoundedEvent(
@@ -179,6 +241,7 @@ function appendBoundedEvent(
 
 export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 	const entries = new Map<string, PaneEntry>();
+	let orphanedEvents: DrainedPaneEvent[] = [];
 
 	function assertNotSelf(blockId: string): void {
 		if (selfBlockId && blockId === selfBlockId) {
@@ -186,6 +249,13 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		}
 	}
 
+	function pushOrphaned(items: readonly DrainedPaneEvent[]): void {
+		if (items.length === 0) return;
+		orphanedEvents.push(...items);
+		if (orphanedEvents.length > MAX_ORPHANED_EVENTS) {
+			orphanedEvents = orphanedEvents.slice(orphanedEvents.length - MAX_ORPHANED_EVENTS);
+		}
+	}
 	return {
 		list(): readonly PaneEntry[] {
 			return [...entries.values()];
@@ -200,11 +270,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		},
 
 		liveCount(): number {
-			let count = 0;
-			for (const entry of entries.values()) {
-				if (entry.state !== "closed") count++;
-			}
-			return count;
+			return entries.size;
 		},
 
 		addOwned(input: AddOwnedPaneInput): PaneEntry {
@@ -259,20 +325,38 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			return entry;
 		},
 
-		updateOwnedWake(blockId: string, wakeOnFail: boolean): PaneEntry | undefined {
-			const prev = entries.get(blockId);
-			if (!prev || prev.role !== "owned") return undefined;
-			const updated: PaneEntry = { ...prev, wakeOnFail };
-			entries.set(blockId, updated);
-			return updated;
-		},
-
 		remove(blockId: string): PaneEntry | undefined {
 			const prev = entries.get(blockId);
 			entries.delete(blockId);
 			return prev;
 		},
 
+		recordClosed(blockId: string, at: number): PaneEntry | undefined {
+			const prev = entries.get(blockId);
+			if (!prev) return undefined;
+			entries.delete(blockId);
+			const carried: DrainedPaneEvent[] = prev.unreadEvents.map((event) => ({
+				blockId,
+				label: prev.label,
+				event,
+			}));
+			carried.push({
+				blockId,
+				label: prev.label,
+				event: {
+					at,
+					kind: "closed",
+					summary: `${prev.label} [${shortBlockId(blockId)}] closed`,
+				},
+			});
+			pushOrphaned(carried);
+			return prev;
+		},
+
+		clear(): void {
+			entries.clear();
+			orphanedEvents = [];
+		},
 		clearOwned(): readonly PaneEntry[] {
 			const removed: PaneEntry[] = [];
 			for (const [id, entry] of entries.entries()) {
@@ -285,56 +369,13 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		},
 
 		resolveTarget(target: string): TargetResolution {
-			const trimmed = target.trim();
-			if (trimmed.length === 0) {
-				return { ok: false, error: "Target pane identifier is required." };
-			}
-			const exact = entries.get(trimmed);
-			if (exact) return { ok: true, entry: exact };
-
-			const lower = trimmed.toLowerCase();
-			const suffixMatches: PaneEntry[] = [];
-			for (const entry of entries.values()) {
-				if (entry.blockId.toLowerCase().endsWith(lower)) {
-					suffixMatches.push(entry);
-				}
-			}
-			if (suffixMatches.length === 1) {
-				return { ok: true, entry: suffixMatches[0] };
-			}
-			if (suffixMatches.length > 1) {
-				const desc = suffixMatches
-					.map((e) => `${e.label} (${shortBlockId(e.blockId)})`)
-					.join(", ");
-				return {
-					ok: false,
-					error: `Target "${trimmed}" is ambiguous (matches: ${desc}). Use full block ID.`,
-				};
-			}
-
-			const labelMatches: PaneEntry[] = [];
-			for (const entry of entries.values()) {
-				if (entry.label.toLowerCase() === lower) {
-					labelMatches.push(entry);
-				}
-			}
-			if (labelMatches.length === 1) {
-				return { ok: true, entry: labelMatches[0] };
-			}
-			if (labelMatches.length > 1) {
-				const desc = labelMatches
-					.map((e) => `${e.label} (${shortBlockId(e.blockId)})`)
-					.join(", ");
-				return {
-					ok: false,
-					error: `Label "${trimmed}" is ambiguous (matches: ${desc}). Use block ID or short ID.`,
-				};
-			}
-
-			return {
-				ok: false,
-				error: `Pane "${trimmed}" is not tracked. Use rex_pane list or /rex watch <block>.`,
-			};
+			const res = resolveBlockTarget(
+				target,
+				[...entries.values()],
+				(trimmed) =>
+					`Pane "${trimmed}" is not tracked. Use rex_pane list or /rex watch <block>.`,
+			);
+			return res.ok ? { ok: true, entry: res.item } : res;
 		},
 
 		canRead(blockId: string): boolean {
@@ -361,12 +402,13 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			const event: PaneEventRecord = {
 				at: exit.at,
 				kind: "exited",
-				summary: `${prev.label} [${shortBlockId(blockId)}] exited with exit ${exit.exitCode}${detail}`,
+				summary: `${prev.label} [${shortBlockId(blockId)}] exited with code ${exit.exitCode}${detail}`,
 			};
 			entries.set(blockId, {
 				...prev,
 				state: "exited",
 				lastExit: exit,
+				programStatus: null,
 				unreadEvents: appendBoundedEvent(prev.unreadEvents, event),
 			});
 			return event;
@@ -410,7 +452,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			let event: PaneEventRecord | null = null;
 			if (
 				status &&
-				(status.state === "failed" || status.state === "blocked") &&
+				(status.state === "error" || status.state === "blocked") &&
 				prevState !== status.state
 			) {
 				const msgSuffix = status.message ? `: ${status.message}` : "";
@@ -435,7 +477,8 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		},
 
 		drainUnreadEvents(): readonly DrainedPaneEvent[] {
-			const drained: DrainedPaneEvent[] = [];
+			const drained: DrainedPaneEvent[] = orphanedEvents;
+			orphanedEvents = [];
 			for (const [id, entry] of entries.entries()) {
 				if (entry.unreadEvents.length === 0) continue;
 				for (const event of entry.unreadEvents) {
@@ -450,7 +493,6 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		toPersistedEntry(sessionId: string): PersistedPanesEntryV1 {
 			const panes: PersistedPaneItemV1[] = [];
 			for (const entry of entries.values()) {
-				if (entry.state === "closed") continue;
 				panes.push({
 					blockId: entry.blockId,
 					label: entry.label,
@@ -472,6 +514,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		): ReconcileResult {
 			const liveMap = new Map<string, RexBlockInfo>(liveBlocks.map((b) => [b.blockId, b]));
 			entries.clear();
+			orphanedEvents = [];
 			const restored: string[] = [];
 			const pruned: string[] = [];
 
@@ -506,24 +549,14 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 	};
 }
 
-const VALID_PLACEMENTS: ReadonlySet<string> = new Set([
-	"split-right",
-	"split-below",
-	"split-left",
-	"split-above",
-	"window",
-	"float",
-	"existing",
-]);
-
 function parsePersistedPaneItem(raw: unknown): PersistedPaneItemV1 | null {
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-	const rec = raw as Record<string, unknown>;
+	const rec = asRecord(raw);
+	if (!rec) return null;
 	if (typeof rec.blockId !== "string" || rec.blockId.length === 0) return null;
 	if (rec.role !== "owned" && rec.role !== "watched") return null;
-	const placement =
-		typeof rec.placement === "string" && VALID_PLACEMENTS.has(rec.placement)
-			? (rec.placement as PanePlacement)
+	const placement: PanePlacement =
+		rec.placement === "existing" || isValidPaneSpawnPlacement(rec.placement)
+			? rec.placement
 			: "existing";
 	return {
 		blockId: rec.blockId,
@@ -543,13 +576,10 @@ export function extractLatestPersistedPanes(
 	sessionId?: string,
 ): PersistedPanesEntryV1 | null {
 	for (let i = entries.length - 1; i >= 0; i--) {
-		const raw = entries[i];
-		if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-		const rec = raw as Record<string, unknown>;
-		if (rec.customType !== PANES_ENTRY_TYPE) continue;
-		const data = rec.data;
-		if (!data || typeof data !== "object" || Array.isArray(data)) continue;
-		const payload = data as Record<string, unknown>;
+		const rec = asRecord(entries[i]);
+		if (!rec || rec.customType !== PANES_ENTRY_TYPE) continue;
+		const payload = asRecord(rec.data);
+		if (!payload) continue;
 		if (payload.version !== 1 || typeof payload.sessionId !== "string") continue;
 		if (sessionId && payload.sessionId !== sessionId) continue;
 		if (!Array.isArray(payload.panes)) continue;

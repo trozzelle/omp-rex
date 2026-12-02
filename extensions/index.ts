@@ -4,12 +4,13 @@ import {
 	PANES_ENTRY_TYPE,
 	createPaneRegistry,
 	extractLatestPersistedPanes,
+	refreshPaneMetadata,
 } from "../src/pane-registry.ts";
 import { createPaneWatcher } from "../src/pane-watcher.ts";
 import { getRexArgumentCompletions, runRexCommand } from "../src/rex-commands.ts";
 import { appendRexContext } from "../src/rex-context.ts";
 import { createRexPaneTool, type RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
-import { createRexClient, isValidRexBlock, type RexProcessPort } from "../src/rex.ts";
+import { asRecord, createRexClient, isValidRexBlock, type RexProcessPort } from "../src/rex.ts";
 
 export interface OmpExtensionContext {
 	hasUI?: boolean;
@@ -91,6 +92,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 	return function extension(pi: OmpExtensionApi): void {
 		let cachedSessionId: string | null = null;
 		let resolvingSession: Promise<string | null> | null = null;
+		let reconcileGeneration = 0;
 		let latestNotify: ((message: string, level: "info" | "warning" | "error") => void) | null =
 			null;
 
@@ -162,33 +164,33 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		}
 
 		async function reconcileSession(ctx: OmpExtensionContext): Promise<void> {
+			const generation = ++reconcileGeneration;
 			rememberUi(ctx);
 			if (!rexBlock) return;
 			const sessionId = await resolveSessionId();
-			if (!sessionId) return;
+			if (generation !== reconcileGeneration || !sessionId) return;
 
 			const entries =
 				ctx?.sessionManager?.getBranch?.() ?? ctx?.sessionManager?.getEntries?.() ?? [];
 			const persisted = extractLatestPersistedPanes(entries, sessionId);
 			if (!persisted) {
+				registry.clear();
+				watcher.clearCooldowns();
 				watcher.sync();
 				return;
 			}
 
 			const listed = await rex.listBlocks(sessionId);
-			if (!listed.ok) return;
+			if (generation !== reconcileGeneration || !listed.ok) return;
 
 			const result = registry.reconcileFromPersisted(persisted, listed.blocks);
+			watcher.clearCooldowns();
 			await Promise.all(
-				result.restored.map(async (blockId) => {
-					const [procRes, portsRes] = await Promise.all([
-						rex.queryBlockProcess(blockId),
-						rex.queryBlockPorts(blockId),
-					]);
-					if (procRes.ok) registry.recordForeground(blockId, procRes.foreground, nowMs());
-					if (portsRes.ok) registry.recordPorts(blockId, portsRes.ports);
-				}),
+				result.restored.map((blockId) =>
+					refreshPaneMetadata(rex, registry, blockId, nowMs()),
+				),
 			);
+			if (generation !== reconcileGeneration) return;
 
 			if (result.pruned.length > 0) {
 				persistPanes();
@@ -209,20 +211,27 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			if (!ctx?.hasUI || !loaded.config.sessionContext || !rexBlock || noTools) {
 				return;
 			}
-			const promptEvent = event as OmpBeforeAgentStartEvent | undefined;
+			const eventRec = asRecord(event);
+			const rawPrompt = eventRec?.systemPrompt;
+			const currentPrompt =
+				typeof rawPrompt === "string" ||
+				(Array.isArray(rawPrompt) && rawPrompt.every((s): s is string => typeof s === "string"))
+					? rawPrompt
+					: undefined;
 			const recentEvents = registry.drainUnreadEvents();
-			const next = appendRexContext(promptEvent?.systemPrompt, {
+			const next = appendRexContext(currentPrompt, {
 				rexBlock,
 				sessionId: cachedSessionId,
 				panes: registry.list(),
 				recentEvents,
 			});
-			if (next !== undefined && next !== promptEvent?.systemPrompt) {
+			if (next !== undefined && next !== currentPrompt) {
 				return { systemPrompt: next };
 			}
 		});
 
 		pi.on("session_shutdown", async (_event, ctx) => {
+			reconcileGeneration++;
 			rememberUi(ctx);
 			watcher.stop();
 			if (loaded.config.closeOwnedOnExit) {
@@ -231,8 +240,10 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					.filter((e) => e.role === "owned")
 					.map((e) => e.blockId);
 				if (ownedIds.length > 0) {
-					await rex.closeBlocks(ownedIds);
-					registry.clearOwned();
+					const closed = await rex.closeBlocks(ownedIds);
+					if (closed.ok) {
+						registry.clearOwned();
+					}
 				}
 			}
 		});

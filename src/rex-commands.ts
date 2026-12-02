@@ -1,7 +1,13 @@
 import type { OmpRexConfig } from "./config.ts";
-import { shortBlockId, type PaneEntry, type PaneRegistry } from "./pane-registry.ts";
+import {
+	formatPaneSummary,
+	refreshPaneMetadata,
+	resolveBlockTarget,
+	shortBlockId,
+	type PaneRegistry,
+} from "./pane-registry.ts";
 import type { WatcherStatus } from "./pane-watcher.ts";
-import type { RexBlockInfo, RexClient, RuleVariant } from "./rex.ts";
+import { REX_TERMINAL_CREATOR, type RexClient, type RuleVariant } from "./rex.ts";
 
 export interface RexCommandResult {
 	readonly message: string;
@@ -34,7 +40,18 @@ export interface RexCommandDeps {
 
 const SUBCOMMANDS = ["status", "panes", "watch", "unwatch", "clean", "rule"] as const;
 const WATCH_FLAGS = ["--writable", "--readonly", "--wake", "--no-wake"] as const;
+const WATCH_FLAG_LOOKUP: Readonly<Record<string, true>> = {
+	"--writable": true,
+	"--readonly": true,
+	"--wake": true,
+	"--no-wake": true,
+};
 const RULE_ARGS = ["full", "minimal", "--write"] as const;
+const RULE_ARG_LOOKUP: Readonly<Record<string, true>> = {
+	full: true,
+	minimal: true,
+	"--write": true,
+};
 
 export function getRexArgumentCompletions(
 	prefix: string,
@@ -54,12 +71,15 @@ export function getRexArgumentCompletions(
 
 	const sub = tokens[0].toLowerCase();
 	const current = hasTrailingSpace ? "" : (tokens[tokens.length - 1] ?? "").toLowerCase();
+	const leadingTokens = hasTrailingSpace ? tokens : tokens.slice(0, -1);
+	const leadingPrefix = leadingTokens.join(" ");
+	const withPrefix = (candidate: string): string => `${leadingPrefix} ${candidate}`;
 
 	if (sub === "watch") {
 		if (tokens.length >= 2 && (hasTrailingSpace || current.startsWith("-"))) {
-			const used = new Set(tokens.slice(2));
+			const used = new Set(leadingTokens.slice(2));
 			const matches = WATCH_FLAGS.filter((f) => !used.has(f) && f.startsWith(current)).map((f) => ({
-				value: f,
+				value: withPrefix(f),
 				label: f,
 			}));
 			return matches.length > 0 ? matches : null;
@@ -68,6 +88,7 @@ export function getRexArgumentCompletions(
 	}
 
 	if (sub === "unwatch" && registry) {
+		if (leadingTokens.length > 1) return null;
 		const watched = registry.list().filter((e) => e.role === "watched");
 		const matches = watched
 			.filter(
@@ -76,14 +97,17 @@ export function getRexArgumentCompletions(
 					shortBlockId(e.blockId).toLowerCase().startsWith(current) ||
 					e.blockId.toLowerCase().startsWith(current),
 			)
-			.map((e) => ({ value: shortBlockId(e.blockId), label: `${e.label} [${shortBlockId(e.blockId)}]` }));
+			.map((e) => ({
+				value: withPrefix(shortBlockId(e.blockId)),
+				label: `${e.label} [${shortBlockId(e.blockId)}]`,
+			}));
 		return matches.length > 0 ? matches : null;
 	}
 
 	if (sub === "rule") {
-		const used = new Set(tokens.slice(1));
+		const used = new Set(leadingTokens.slice(1));
 		const matches = RULE_ARGS.filter((a) => !used.has(a) && a.startsWith(current)).map((a) => ({
-			value: a,
+			value: withPrefix(a),
 			label: a,
 		}));
 		return matches.length > 0 ? matches : null;
@@ -92,249 +116,231 @@ export function getRexArgumentCompletions(
 	return null;
 }
 
-function resolveLiveBlockTarget(
-	target: string,
-	blocks: readonly RexBlockInfo[],
-): { ok: true; block: RexBlockInfo } | { ok: false; error: string } {
-	const trimmed = target.trim();
-	const exact = blocks.find((b) => b.blockId === trimmed);
-	if (exact) return { ok: true, block: exact };
-
-	const lower = trimmed.toLowerCase();
-	const suffixMatches = blocks.filter((b) => b.blockId.toLowerCase().endsWith(lower));
-	if (suffixMatches.length === 1) return { ok: true, block: suffixMatches[0] };
-	if (suffixMatches.length > 1) {
+function handleRule(tokens: readonly string[], deps: RexCommandDeps): RexCommandResult {
+	const extraArgs = tokens.slice(1);
+	const unknown = extraArgs.filter((a) => !Object.hasOwn(RULE_ARG_LOOKUP, a));
+	if (unknown.length > 0) {
 		return {
-			ok: false,
-			error: `Target "${trimmed}" is ambiguous (${suffixMatches.map((b) => `${b.label} [${shortBlockId(b.blockId)}]`).join(", ")}).`,
+			level: "warning",
+			message: `Unknown /rex rule argument(s): ${unknown.join(", ")}. Usage: /rex rule [full|minimal] [--write]`,
 		};
 	}
-
-	const labelMatches = blocks.filter((b) => b.label.toLowerCase() === lower);
-	if (labelMatches.length === 1) return { ok: true, block: labelMatches[0] };
-	if (labelMatches.length > 1) {
+	if (extraArgs.includes("full") && extraArgs.includes("minimal")) {
 		return {
-			ok: false,
-			error: `Label "${trimmed}" is ambiguous (${labelMatches.map((b) => `${b.label} [${shortBlockId(b.blockId)}]`).join(", ")}). Use block ID or short ID.`,
+			level: "warning",
+			message: "Specify either `full` or `minimal`, not both.",
 		};
 	}
-
+	const writeFlag = extraArgs.includes("--write");
+	const variant: RuleVariant = extraArgs.includes("minimal") ? "minimal" : "full";
+	if (writeFlag) {
+		try {
+			const written = deps.rex.writeRuleFile(variant);
+			return {
+				level: "info",
+				message: [
+					`Wrote Rex ${variant} rule for omp >= 19.3.0 to ${written.path} (mode 0600).`,
+					`Add \`require("omp-resume")\` to ${written.initLuaPath}, then run:`,
+					"  rex config check && rex config reload",
+				].join("\n"),
+			};
+		} catch (err) {
+			return {
+				level: "error",
+				message: `Failed to write Rex rule: ${err instanceof Error ? err.message : String(err)}`,
+			};
+		}
+	}
+	const rendered = deps.rex.renderRule(variant);
 	return {
-		ok: false,
-		error: `Block "${trimmed}" not found in current Rex session. Run /rex panes to see available blocks.`,
+		level: "info",
+		message: [
+			rendered.lua.trimEnd(),
+			"",
+			`After adding to ${rendered.initLuaHint}, run: rex config check && rex config reload`,
+		].join("\n"),
 	};
 }
 
-function formatPaneRow(entry: PaneEntry): string {
-	const mode = entry.writable ? "rw" : "ro";
-	const wake = entry.wakeOnFail ? ", wake" : "";
-	const state =
-		entry.state === "exited" && entry.lastExit
-			? `exited(${entry.lastExit.exitCode})`
-			: entry.foreground
-				? `running: ${entry.foreground.name}`
-				: entry.state;
-	const ports =
-		entry.ports.length > 0
-			? `, ports: ${entry.ports.map((p) => `${p.address}:${p.port}`).join(", ")}`
-			: "";
-	return `  - ${entry.label} [${shortBlockId(entry.blockId)}] (${entry.role}, ${mode}${wake}, ${state}${ports})`;
+async function handlePanes(deps: RexCommandDeps): Promise<RexCommandResult> {
+	if (!deps.rexBlock) {
+		return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
+	}
+	const sessionId = await deps.resolveSessionId();
+	const tracked = deps.registry.list();
+	const lines: string[] = [];
+
+	if (tracked.length === 0) {
+		lines.push("Tracked panes: none");
+	} else {
+		lines.push(`Tracked panes (${tracked.length}):`);
+		for (const entry of tracked) {
+			lines.push(formatPaneSummary(entry, "  "));
+		}
+	}
+
+	if (sessionId) {
+		const listed = await deps.rex.listBlocks(sessionId);
+		if (listed.ok) {
+			const siblings = listed.blocks.filter(
+				(b) =>
+					b.blockId !== deps.rexBlock &&
+					!deps.registry.has(b.blockId) &&
+					b.creatorName === REX_TERMINAL_CREATOR,
+			);
+			if (siblings.length > 0) {
+				lines.push(`Untracked sibling terminal blocks (${siblings.length}):`);
+				for (const b of siblings) {
+					lines.push(`  - ${b.label || "(unlabeled)"} [${shortBlockId(b.blockId)}] (${b.blockId})`);
+				}
+				lines.push("Run `/rex watch <id> [--writable] [--wake]` to attach one.");
+			}
+		}
+	}
+	return { level: "info", message: lines.join("\n") };
 }
 
-export async function runRexCommand(
-	rawArgs: string,
+async function handleWatch(
+	tokens: readonly string[],
 	deps: RexCommandDeps,
+	nowMs: () => number,
 ): Promise<RexCommandResult> {
-	const nowMs = deps.nowMs ?? (() => Date.now());
-	const tokens = (rawArgs ?? "").trim().split(/\s+/).filter(Boolean);
-	const sub = (tokens[0] ?? "status").toLowerCase();
-
-	if (sub === "rule") {
-		const writeFlag = tokens.includes("--write");
-		const variant: RuleVariant = tokens.includes("minimal") ? "minimal" : "full";
-		if (writeFlag) {
-			try {
-				const written = deps.rex.writeRuleFile(variant);
-				return {
-					level: "info",
-					message: [
-						`Wrote Rex ${variant} rule for omp >= 19.3.0 to ${written.path} (mode 0600).`,
-						`Add \`require("omp-resume")\` to ${written.initLuaPath}, then run:`,
-						"  rex config check && rex config reload",
-					].join("\n"),
-				};
-			} catch (err) {
-				return {
-					level: "error",
-					message: `Failed to write Rex rule: ${err instanceof Error ? err.message : String(err)}`,
-				};
-			}
-		}
-		const rendered = deps.rex.renderRule(variant);
-		return {
-			level: "info",
-			message: [
-				rendered.lua.trimEnd(),
-				"",
-				`After adding to ${rendered.initLuaHint}, run: rex config check && rex config reload`,
-			].join("\n"),
-		};
+	if (!deps.rexBlock) {
+		return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
 	}
-
-	if (sub === "panes") {
-		if (!deps.rexBlock) {
-			return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
-		}
-		const sessionId = await deps.resolveSessionId();
-		const tracked = deps.registry.list();
-		const lines: string[] = [];
-
-		if (tracked.length === 0) {
-			lines.push("Tracked panes: none");
-		} else {
-			lines.push(`Tracked panes (${tracked.length}):`);
-			for (const entry of tracked) {
-				lines.push(formatPaneRow(entry));
-			}
-		}
-
-		if (sessionId) {
-			const listed = await deps.rex.listBlocks(sessionId);
-			if (listed.ok) {
-				const siblings = listed.blocks.filter(
-					(b) =>
-						b.blockId !== deps.rexBlock &&
-						!deps.registry.has(b.blockId) &&
-						b.creatorName === "com.superlogical.terminal",
-				);
-				if (siblings.length > 0) {
-					lines.push(`Untracked sibling terminal blocks (${siblings.length}):`);
-					for (const b of siblings) {
-						lines.push(`  - ${b.label || "(unlabeled)"} [${shortBlockId(b.blockId)}] (${b.blockId})`);
-					}
-					lines.push("Run `/rex watch <id> [--writable] [--wake]` to attach one.");
-				}
-			}
-		}
-		return { level: "info", message: lines.join("\n") };
-	}
-
-	if (sub === "watch") {
-		if (!deps.rexBlock) {
-			return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
-		}
-		const target = tokens[1];
-		if (!target || target.startsWith("-")) {
-			return {
-				level: "warning",
-				message: "Usage: /rex watch <target> [--writable|--readonly] [--wake|--no-wake]",
-			};
-		}
-		const sessionId = await deps.resolveSessionId();
-		if (!sessionId) {
-			return { level: "error", message: "Could not resolve current Rex session ID." };
-		}
-
-		const flags = new Set(tokens.slice(2));
-		let writable: boolean | undefined;
-		if (flags.has("--writable")) writable = true;
-		else if (flags.has("--readonly")) writable = false;
-
-		let wakeOnFail: boolean | undefined;
-		if (flags.has("--wake")) wakeOnFail = true;
-		else if (flags.has("--no-wake")) wakeOnFail = false;
-
-		const listed = await deps.rex.listBlocks(sessionId);
-		if (!listed.ok) {
-			return { level: "error", message: `Failed to list Rex blocks: ${listed.error}` };
-		}
-		const resolved = resolveLiveBlockTarget(target, listed.blocks);
-		if (!resolved.ok) {
-			return { level: "warning", message: resolved.error };
-		}
-		const block = resolved.block;
-		if (block.blockId === deps.rexBlock) {
-			return { level: "warning", message: "Refusing to watch the current OMP pane itself." };
-		}
-		if (block.creatorName !== "com.superlogical.terminal") {
-			return {
-				level: "warning",
-				message: `Block ${shortBlockId(block.blockId)} is not a terminal block (${block.creatorName}).`,
-			};
-		}
-
-		const existing = deps.registry.get(block.blockId);
-		const entry = deps.registry.upsertWatched({
-			blockId: block.blockId,
-			label: block.label || shortBlockId(block.blockId),
-			...(writable !== undefined ? { writable } : {}),
-			...(wakeOnFail !== undefined ? { wakeOnFail } : {}),
-			createdAt: nowMs(),
-		});
-
-		const [procRes, portsRes] = await Promise.all([
-			deps.rex.queryBlockProcess(block.blockId),
-			deps.rex.queryBlockPorts(block.blockId),
-		]);
-		if (procRes.ok) deps.registry.recordForeground(block.blockId, procRes.foreground, nowMs());
-		if (portsRes.ok) deps.registry.recordPorts(block.blockId, portsRes.ports);
-
-		deps.onRegistryChanged();
-
-		const note =
-			existing?.role === "owned"
-				? `Updated owned pane "${entry.label}" [${shortBlockId(entry.blockId)}] (wake=${entry.wakeOnFail}).`
-				: `Watching "${entry.label}" [${shortBlockId(entry.blockId)}] (${entry.writable ? "rw" : "ro"}, wake=${entry.wakeOnFail}).`;
-		return { level: "info", message: note };
-	}
-
-	if (sub === "unwatch") {
-		const target = tokens[1];
-		if (!target) {
-			return { level: "warning", message: "Usage: /rex unwatch <target>" };
-		}
-		const resolved = deps.registry.resolveTarget(target);
-		if (!resolved.ok) {
-			return { level: "warning", message: resolved.error };
-		}
-		if (resolved.entry.role === "owned") {
-			return {
-				level: "warning",
-				message: `"${resolved.entry.label}" is an owned companion pane. Use /rex clean or rex_pane close instead.`,
-			};
-		}
-		deps.registry.remove(resolved.entry.blockId);
-		deps.onRegistryChanged();
-		return {
-			level: "info",
-			message: `Stopped watching "${resolved.entry.label}" [${shortBlockId(resolved.entry.blockId)}] (pane left open).`,
-		};
-	}
-
-	if (sub === "clean") {
-		const owned = deps.registry.list().filter((e) => e.role === "owned");
-		if (owned.length === 0) {
-			return { level: "info", message: "No owned companion panes to close." };
-		}
-		const closed = await deps.rex.closeBlocks(owned.map((e) => e.blockId));
-		if (!closed.ok) {
-			return { level: "error", message: `Failed to close owned panes: ${closed.error}` };
-		}
-		deps.registry.clearOwned();
-		deps.onRegistryChanged();
-		return {
-			level: "info",
-			message: `Closed ${owned.length} owned companion ${owned.length === 1 ? "pane" : "panes"} (watched panes untouched).`,
-		};
-	}
-
-	if (sub !== "status") {
+	const target = tokens[1];
+	if (!target || target.startsWith("-")) {
 		return {
 			level: "warning",
-			message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | panes | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | rule [full|minimal] [--write]]`,
+			message: "Usage: /rex watch <target> [--writable|--readonly] [--wake|--no-wake]",
 		};
 	}
 
+	const rawFlags = tokens.slice(2);
+	const unknownFlags = rawFlags.filter((f) => !Object.hasOwn(WATCH_FLAG_LOOKUP, f));
+	if (unknownFlags.length > 0) {
+		return {
+			level: "warning",
+			message: `Unknown /rex watch flag(s): ${unknownFlags.join(", ")}. Expected --writable, --readonly, --wake, or --no-wake.`,
+		};
+	}
+	const flags = new Set(rawFlags);
+	if (flags.has("--writable") && flags.has("--readonly")) {
+		return {
+			level: "warning",
+			message: "Conflicting flags: cannot pass both --writable and --readonly.",
+		};
+	}
+	if (flags.has("--wake") && flags.has("--no-wake")) {
+		return {
+			level: "warning",
+			message: "Conflicting flags: cannot pass both --wake and --no-wake.",
+		};
+	}
+
+	const sessionId = await deps.resolveSessionId();
+	if (!sessionId) {
+		return { level: "error", message: "Could not resolve current Rex session ID." };
+	}
+
+	const writable = flags.has("--writable") ? true : flags.has("--readonly") ? false : undefined;
+	const wakeOnFail = flags.has("--wake") ? true : flags.has("--no-wake") ? false : undefined;
+
+	const listed = await deps.rex.listBlocks(sessionId);
+	if (!listed.ok) {
+		return { level: "error", message: `Failed to list Rex blocks: ${listed.error}` };
+	}
+	const resolved = resolveBlockTarget(
+		target,
+		listed.blocks,
+		(trimmed) =>
+			`Block "${trimmed}" not found in current Rex session. Run /rex panes to see available blocks.`,
+	);
+	if (!resolved.ok) {
+		return { level: "warning", message: resolved.error };
+	}
+	const block = resolved.item;
+	if (block.blockId === deps.rexBlock) {
+		return { level: "warning", message: "Refusing to watch the current OMP pane itself." };
+	}
+	if (block.creatorName !== REX_TERMINAL_CREATOR) {
+		return {
+			level: "warning",
+			message: `Block ${shortBlockId(block.blockId)} is not a terminal block (${block.creatorName}).`,
+		};
+	}
+
+	const existing = deps.registry.get(block.blockId);
+	if (existing?.role === "owned" && writable === false) {
+		return {
+			level: "warning",
+			message: `"${existing.label}" [${shortBlockId(block.blockId)}] is an owned companion pane and cannot be set --readonly.`,
+		};
+	}
+	const entry = deps.registry.upsertWatched({
+		blockId: block.blockId,
+		label: block.label || shortBlockId(block.blockId),
+		...(writable !== undefined ? { writable } : {}),
+		...(wakeOnFail !== undefined ? { wakeOnFail } : {}),
+		createdAt: nowMs(),
+	});
+
+	await refreshPaneMetadata(deps.rex, deps.registry, block.blockId, nowMs());
+	deps.onRegistryChanged();
+
+	const note =
+		existing?.role === "owned"
+			? `Updated owned pane "${entry.label}" [${shortBlockId(entry.blockId)}] (wake=${entry.wakeOnFail}).`
+			: `Watching "${entry.label}" [${shortBlockId(entry.blockId)}] (${entry.writable ? "rw" : "ro"}, wake=${entry.wakeOnFail}).`;
+	return { level: "info", message: note };
+}
+
+function handleUnwatch(tokens: readonly string[], deps: RexCommandDeps): RexCommandResult {
+	const target = tokens[1];
+	if (!target) {
+		return { level: "warning", message: "Usage: /rex unwatch <target>" };
+	}
+	const resolved = deps.registry.resolveTarget(target);
+	if (!resolved.ok) {
+		return { level: "warning", message: resolved.error };
+	}
+	if (resolved.entry.role === "owned") {
+		return {
+			level: "warning",
+			message: `"${resolved.entry.label}" is an owned companion pane. Use /rex clean or rex_pane close instead.`,
+		};
+	}
+	deps.registry.remove(resolved.entry.blockId);
+	deps.onRegistryChanged();
+	return {
+		level: "info",
+		message: `Stopped watching "${resolved.entry.label}" [${shortBlockId(resolved.entry.blockId)}] (pane left open).`,
+	};
+}
+
+async function handleClean(deps: RexCommandDeps): Promise<RexCommandResult> {
+	const ownedIds = deps.registry
+		.list()
+		.filter((e) => e.role === "owned")
+		.map((e) => e.blockId);
+	if (ownedIds.length === 0) {
+		return { level: "info", message: "No owned companion panes to close." };
+	}
+	const closed = await deps.rex.closeBlocks(ownedIds);
+	if (!closed.ok) {
+		return { level: "error", message: `Failed to close owned panes: ${closed.error}` };
+	}
+	for (const id of ownedIds) {
+		deps.registry.remove(id);
+	}
+	deps.onRegistryChanged();
+	return {
+		level: "info",
+		message: `Closed ${ownedIds.length} owned companion ${ownedIds.length === 1 ? "pane" : "panes"} (watched panes untouched).`,
+	};
+}
+
+async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 	const sessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
 	const allPanes = deps.registry.list();
 	const ownedCount = allPanes.filter((e) => e.role === "owned").length;
@@ -380,8 +386,7 @@ export async function runRexCommand(
 			if (serverRecords.records.length === 0) {
 				lines.push("  Rex server record: none for this PID");
 			} else {
-				const r =
-					serverRecords.records.find((rec) => rec.chosen) ?? serverRecords.records[0];
+				const r = serverRecords.records.find((rec) => rec.chosen) ?? serverRecords.records[0];
 				const sourceSuffix = r.source === "detected" ? ", source=detected" : "";
 				lines.push(
 					r.trusted
@@ -395,4 +400,33 @@ export async function runRexCommand(
 	}
 
 	return { level: "info", message: lines.join("\n") };
+}
+
+export async function runRexCommand(
+	rawArgs: string,
+	deps: RexCommandDeps,
+): Promise<RexCommandResult> {
+	const nowMs = deps.nowMs ?? Date.now;
+	const tokens = (rawArgs ?? "").trim().split(/\s+/).filter(Boolean);
+	const sub = (tokens[0] ?? "status").toLowerCase();
+
+	switch (sub) {
+		case "rule":
+			return handleRule(tokens, deps);
+		case "panes":
+			return handlePanes(deps);
+		case "watch":
+			return handleWatch(tokens, deps, nowMs);
+		case "unwatch":
+			return handleUnwatch(tokens, deps);
+		case "clean":
+			return handleClean(deps);
+		case "status":
+			return handleStatus(deps);
+		default:
+			return {
+				level: "warning",
+				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | panes | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | rule [full|minimal] [--write]]`,
+			};
+	}
 }

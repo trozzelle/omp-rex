@@ -3,6 +3,7 @@ import {
 	PANES_ENTRY_TYPE,
 	createPaneRegistry,
 	extractLatestPersistedPanes,
+	formatPaneSummary,
 	shortBlockId,
 } from "../src/pane-registry.ts";
 
@@ -104,9 +105,19 @@ describe("PaneRegistry", () => {
 		expect(finished?.kind).toBe("process_finished");
 		expect(finished?.summary).toContain("bun finished");
 
-		const statusEv = reg.recordProgramStatus("block:o1", { state: "failed", app: "dev" }, 4);
+		const statusEv = reg.recordProgramStatus(
+			"block:o1",
+			{ state: "error", app: "dev", message: "compile error" },
+			4,
+		);
 		expect(statusEv?.kind).toBe("status_changed");
-
+		expect(statusEv?.summary).toContain("status=error: compile error");
+		// Repeated identical error is deduplicated until cleared
+		expect(reg.recordProgramStatus("block:o1", { state: "error", app: "dev" }, 5)).toBeNull();
+		reg.recordProgramStatus("block:o1", null, 6);
+		expect(reg.recordProgramStatus("block:o1", { state: "error", app: "dev" }, 7)?.kind).toBe(
+			"status_changed",
+		);
 		reg.recordPorts("block:o1", [{ address: "127.0.0.1", port: 3000, protocol: "tcp" }]);
 		expect(reg.get("block:o1")?.ports).toHaveLength(1);
 
@@ -115,8 +126,8 @@ describe("PaneRegistry", () => {
 		}
 		const drained = reg.drainUnreadEvents();
 		expect(drained).toHaveLength(10);
-		expect(drained[0].event.summary).toContain("exit 5");
-		expect(drained[9].event.summary).toContain("exit 14");
+		expect(drained[0].event.summary).toContain("code 5");
+		expect(drained[9].event.summary).toContain("code 14");
 		expect(reg.drainUnreadEvents()).toEqual([]);
 	});
 
@@ -164,5 +175,82 @@ describe("PaneRegistry", () => {
 		expect(restored.get("block:w1")?.label).toBe("tests-renamed");
 		expect(restored.get("block:w1")?.writable).toBe(true);
 		expect(restored.get("block:o1")).toBeUndefined();
+	});
+
+	test("prioritizes exact short labels over suffix collisions and fails closed on 4+ char label/suffix ambiguity", () => {
+		const reg = createPaneRegistry("block:self");
+		reg.addOwned({
+			blockId: "block:01a2-0000db",
+			label: "web",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		reg.addOwned({
+			blockId: "block:01a2-111111",
+			label: "db",
+			placement: "split-below",
+			createdAt: 2,
+		});
+
+		// Short label "db" must resolve to the pane labeled "db", not the UUID ending in "db"
+		const resolvedDb = reg.resolveTarget("db");
+		expect(resolvedDb.ok).toBe(true);
+		if (resolvedDb.ok) expect(resolvedDb.entry.blockId).toBe("block:01a2-111111");
+
+		// Suffix shorter than 4 chars must not match arbitrarily
+		expect(reg.resolveTarget("11").ok).toBe(false);
+
+		// 4+ char target matching one pane's label and another pane's suffix must fail closed
+		reg.addOwned({
+			blockId: "block:01a2-00cafe",
+			label: "other",
+			placement: "split-right",
+			createdAt: 3,
+		});
+		reg.addOwned({
+			blockId: "block:01a2-222222",
+			label: "cafe",
+			placement: "split-below",
+			createdAt: 4,
+		});
+		const crossAmbig = reg.resolveTarget("cafe");
+		expect(crossAmbig.ok).toBe(false);
+		if (!crossAmbig.ok) expect(crossAmbig.error).toContain("ambiguous");
+	});
+
+	test("preserves unread exit events across recordClosed and clears all state on clear()", () => {
+		const reg = createPaneRegistry("block:self");
+		const entry = reg.addOwned({
+			blockId: "block:01a2-fast01",
+			label: "oneshot",
+			placement: "split-below",
+			createdAt: 1,
+		});
+		expect(formatPaneSummary(entry)).toContain("oneshot [fast01] (owned, rw, running)");
+
+		reg.recordExit("block:01a2-fast01", { exitCode: 2, error: "exit status 2", at: 10 });
+		const closed = reg.recordClosed("block:01a2-fast01", 11);
+		expect(closed?.blockId).toBe("block:01a2-fast01");
+		expect(reg.has("block:01a2-fast01")).toBe(false);
+		expect(reg.liveCount()).toBe(0);
+
+		const drained = reg.drainUnreadEvents();
+		expect(drained.some((d) => d.event.kind === "exited" && d.event.summary.includes("code 2"))).toBe(
+			true,
+		);
+		expect(drained.some((d) => d.event.kind === "closed")).toBe(true);
+		expect(reg.drainUnreadEvents()).toEqual([]);
+
+		reg.addOwned({
+			blockId: "block:01a2-fast02",
+			label: "temp",
+			placement: "split-right",
+			createdAt: 20,
+		});
+		reg.recordExit("block:01a2-fast02", { exitCode: 1, at: 21 });
+		reg.recordClosed("block:01a2-fast02", 22);
+		reg.clear();
+		expect(reg.list()).toEqual([]);
+		expect(reg.drainUnreadEvents()).toEqual([]);
 	});
 });

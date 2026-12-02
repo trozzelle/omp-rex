@@ -2,22 +2,25 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export type PaneSpawnPlacement =
-	| "split-right"
-	| "split-below"
-	| "split-left"
-	| "split-above"
-	| "window"
-	| "float";
-
-const VALID_PLACEMENTS: ReadonlySet<string> = new Set<PaneSpawnPlacement>([
+export const PANE_SPAWN_PLACEMENTS = [
 	"split-right",
 	"split-below",
 	"split-left",
 	"split-above",
 	"window",
 	"float",
-]);
+] as const;
+
+export type PaneSpawnPlacement = (typeof PANE_SPAWN_PLACEMENTS)[number];
+
+const VALID_PLACEMENTS: Readonly<Record<PaneSpawnPlacement, true>> = {
+	"split-right": true,
+	"split-below": true,
+	"split-left": true,
+	"split-above": true,
+	window: true,
+	float: true,
+};
 
 export interface OmpRexConfig {
 	readonly sessionContext: boolean;
@@ -36,7 +39,7 @@ export const DEFAULT_CONFIG: OmpRexConfig = {
 };
 
 export function isValidPaneSpawnPlacement(value: unknown): value is PaneSpawnPlacement {
-	return typeof value === "string" && VALID_PLACEMENTS.has(value);
+	return typeof value === "string" && Object.hasOwn(VALID_PLACEMENTS, value);
 }
 
 export function resolveConfigPath(
@@ -47,7 +50,7 @@ export function resolveConfigPath(
 	return path.join(agentDir, "omp-rex", "config.json");
 }
 
-function clampInt(value: number, min: number, max: number): number {
+export function clampInt(value: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, Math.trunc(value)));
 }
 
@@ -58,7 +61,10 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 	try {
 		rawText = fs.readFileSync(target, "utf8");
 	} catch (err) {
-		const code = (err as NodeJS.ErrnoException | null)?.code;
+		const code =
+			typeof err === "object" && err !== null && "code" in err && typeof err.code === "string"
+				? err.code
+				: undefined;
 		if (code === "ENOENT") {
 			return { config: { ...DEFAULT_CONFIG } };
 		}
@@ -116,7 +122,7 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 		defaultPlacement = obj.defaultPlacement;
 	} else if (obj.defaultPlacement !== undefined) {
 		warnings.push(
-			`invalid defaultPlacement ${JSON.stringify(obj.defaultPlacement)} (expected split-right, split-below, split-left, split-above, window, or float)`,
+			`invalid defaultPlacement ${JSON.stringify(obj.defaultPlacement)} (expected ${PANE_SPAWN_PLACEMENTS.join(", ")})`,
 		);
 	}
 

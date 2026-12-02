@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createRexClient } from "../src/rex.ts";
+import { MAC_APP_REX_BIN, createRexClient, nodeRexProcessAdapter } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
 
 describe("RexClient pane and event operations", () => {
@@ -106,10 +106,8 @@ describe("RexClient pane and event operations", () => {
 			"block:self",
 			"--split=below",
 			"--ratio=35",
-			"-c",
-			"/repo",
-			"--label",
-			"dev",
+			"--cwd=/repo",
+			"--label=dev",
 			"--focus=false",
 			"--keep-open",
 			"--json",
@@ -135,10 +133,8 @@ describe("RexClient pane and event operations", () => {
 			"run",
 			"-s",
 			"session:s1",
-			"-c",
-			"/repo",
-			"--label",
-			"top",
+			"--cwd=/repo",
+			"--label=top",
 			"--focus=false",
 			"--shell=none",
 			"--json",
@@ -210,7 +206,9 @@ describe("RexClient pane and event operations", () => {
 				if (args[0] === "block" && args[1] === "call" && args[4] === "program_status") {
 					return {
 						ok: true,
-						stdout: JSON.stringify({ records: [{ state: "working", app: "omp" }] }),
+						stdout: JSON.stringify({
+							records: [{ state: "error", app: "omp", msg: "build failed" }],
+						}),
 					};
 				}
 				return { ok: true, stdout: "" };
@@ -231,8 +229,22 @@ describe("RexClient pane and event operations", () => {
 		});
 		expect(await rex.queryBlockProgramStatus("block:b2")).toEqual({
 			ok: true,
-			status: { state: "working", app: "omp", message: undefined },
+			status: { state: "error", app: "omp", message: "build failed" },
 		});
+		expect(proc.calls.find((c) => c.args[0] === "send")?.args).toEqual([
+			"send",
+			"-b",
+			"block:b2",
+			"--",
+			"hello\n",
+		]);
+		expect(proc.calls.find((c) => c.args[0] === "send-key")?.args).toEqual([
+			"send-key",
+			"-b",
+			"block:b2",
+			"--",
+			"ctrl+c",
+		]);
 	});
 
 	test("rejects invalid block/session IDs and empty inputs", async () => {
@@ -244,6 +256,78 @@ describe("RexClient pane and event operations", () => {
 		expect(await rex.closeBlocks([])).toEqual({ ok: true });
 		expect(await rex.closeBlocks(["-bad"])).toEqual({ ok: false, error: "invalid_rex_block" });
 		expect(proc.calls).toHaveLength(0);
+	});
+
+	test("rejects NUL bytes in cwd, label, text, and keys and rejects invalid sessionId in subscribeSessionEvents", async () => {
+		const proc = createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout: "" }) });
+		const rex = createRexClient({ processPort: proc });
+		expect(
+			await rex.spawnBlock({
+				sessionId: "session:s1",
+				anchorBlockId: "block:self",
+				command: ["bun", "dev"],
+				cwd: "/repo\0bad",
+				label: "dev",
+				placement: "split-right",
+			}),
+		).toEqual({ ok: false, error: "invalid_input" });
+		expect(
+			await rex.spawnBlock({
+				sessionId: "session:s1",
+				anchorBlockId: "block:self",
+				command: ["bun", "dev"],
+				cwd: "/repo",
+				label: "dev\0bad",
+				placement: "split-right",
+			}),
+		).toEqual({ ok: false, error: "invalid_input" });
+		expect(await rex.sendText("block:b1", "hi\0there")).toEqual({
+			ok: false,
+			error: "invalid_input",
+		});
+		expect(await rex.sendKeys("block:b1", ["ctrl+c\0"])).toEqual({
+			ok: false,
+			error: "invalid_input",
+		});
+		expect(proc.calls).toHaveLength(0);
+
+		const closedErrors: Array<string | undefined> = [];
+		const badStream = rex.subscribeSessionEvents("-bad");
+		badStream.onClose((_code, err) => closedErrors.push(err));
+		expect(proc.eventStreams).toHaveLength(0);
+		expect(closedErrors).toEqual(["invalid_rex_session"]);
+	});
+
+	test("subscribeSessionEvents switches to MAC_APP_REX_BIN after ENOENT on macOS", () => {
+		const proc = createMemoryRexProcessAdapter({
+			platform: "darwin",
+			binaries: [MAC_APP_REX_BIN],
+			exec: () => ({ ok: true, stdout: "" }),
+		});
+		const rex = createRexClient({ processPort: proc });
+		const s1 = rex.subscribeSessionEvents("session:s1");
+		expect(proc.eventStreams[0].bin).toBe("rex");
+		proc.eventStreams[0].emitClose(null, "spawn rex ENOENT");
+		s1.kill();
+		const s2 = rex.subscribeSessionEvents("session:s1");
+		expect(proc.eventStreams[1].bin).toBe(MAC_APP_REX_BIN);
+		s2.kill();
+	});
+
+	test("nodeRexProcessAdapter catches synchronous NUL throws and suppresses lines after kill()", async () => {
+		const nulRes = await nodeRexProcessAdapter.exec(process.execPath, ["\0bad"], 1000);
+		expect(nulRes.ok).toBe(false);
+
+		const lines: string[] = [];
+		const stream = nodeRexProcessAdapter.spawnEvents(process.execPath, [
+			"-e",
+			'process.stdout.write("partial-without-newline"); setTimeout(() => {}, 5000);',
+		]);
+		stream.onLine((l) => lines.push(l));
+		await new Promise((r) => setTimeout(r, 80));
+		stream.kill();
+		await new Promise((r) => setTimeout(r, 80));
+		expect(lines).toEqual([]);
 	});
 
 	test("subscribes to session events via spawnEvents", () => {

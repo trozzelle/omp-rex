@@ -1,11 +1,13 @@
+import { shortBlockId, type PaneRegistry, type PaneRole } from "./pane-registry.ts";
 import {
-	shortBlockId,
-	type PaneForegroundInfo,
-	type PanePortInfo,
-	type PaneProgramStatusInfo,
-	type PaneRegistry,
-} from "./pane-registry.ts";
-import type { RexClient, RexEventStreamHandle } from "./rex.ts";
+	REX_TERMINAL_CREATOR,
+	asRecord,
+	parseForegroundProcess,
+	parseListeningPorts,
+	parseProgramStatus,
+	type RexClient,
+	type RexEventStreamHandle,
+} from "./rex.ts";
 
 export type WatcherStatus = "idle" | "running" | "reconnecting";
 export type WatcherNotifyLevel = "info" | "warning" | "error";
@@ -34,71 +36,68 @@ export interface PaneWatcher {
 	stop(): void;
 	status(): WatcherStatus;
 	setSessionId(sessionId: string | null): void;
+	clearCooldowns(): void;
 }
 
 const INITIAL_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 10_000;
 const WAKE_TAIL_LINES = 40;
+const MAX_WAKE_TAIL_CHARS = 8192;
 
-function tailLines(text: string, maxLines: number): string {
-	const cleaned = text.replace(/\r?\n$/, "");
-	if (cleaned.length === 0) return "";
-	const lines = cleaned.split(/\r?\n/);
-	return lines.length <= maxLines ? cleaned : lines.slice(-maxLines).join("\n");
-}
-
-function parseForeground(raw: unknown): PaneForegroundInfo | null {
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-	const rec = raw as Record<string, unknown>;
-	if (typeof rec.pid !== "number" || typeof rec.name !== "string") return null;
+export function tailBoundedOutput(
+	text: string,
+	maxLines: number,
+	maxChars: number,
+): {
+	readonly text: string;
+	readonly totalLines: number;
+	readonly shownLines: number;
+	readonly truncated: boolean;
+	readonly charTruncated: boolean;
+} {
+	const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n$/, "");
+	if (normalized.length === 0) {
+		return { text: "", totalLines: 0, shownLines: 0, truncated: false, charTruncated: false };
+	}
+	const allLines = normalized.split("\n");
+	let sliced = allLines.length <= maxLines ? allLines : allLines.slice(-maxLines);
+	let truncated = allLines.length > maxLines;
+	let charTruncated = false;
+	let joined = sliced.join("\n");
+	if (joined.length > maxChars) {
+		joined = joined.slice(joined.length - maxChars);
+		sliced = joined.split("\n");
+		truncated = true;
+		charTruncated = true;
+	}
 	return {
-		pid: rec.pid,
-		name: rec.name,
-		...(typeof rec.cwd === "string" ? { cwd: rec.cwd } : {}),
+		text: joined,
+		totalLines: allLines.length,
+		shownLines: sliced.length,
+		truncated,
+		charTruncated,
 	};
 }
 
-function parsePorts(raw: unknown): PanePortInfo[] {
-	if (!Array.isArray(raw)) return [];
-	const out: PanePortInfo[] = [];
-	for (const item of raw) {
-		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-		const rec = item as Record<string, unknown>;
-		if (
-			typeof rec.address === "string" &&
-			typeof rec.port === "number" &&
-			typeof rec.protocol === "string"
-		) {
-			out.push({
-				address: rec.address,
-				port: rec.port,
-				protocol: rec.protocol,
-				...(typeof rec.pid === "number" ? { pid: rec.pid } : {}),
-			});
+function safeMarkdownFence(content: string): string {
+	let maxRun = 2;
+	const matches = content.match(/`+/g);
+	if (matches) {
+		for (const run of matches) {
+			if (run.length > maxRun) maxRun = run.length;
 		}
 	}
-	return out;
+	return "`".repeat(maxRun + 1);
 }
-
-function parseProgramStatus(raw: unknown): PaneProgramStatusInfo | null {
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-	const rec = raw as Record<string, unknown>;
-	if (typeof rec.state !== "string") return null;
-	return {
-		state: rec.state,
-		app:
-			typeof rec.effective_app === "string"
-				? rec.effective_app
-				: typeof rec.app === "string"
-					? rec.app
-					: undefined,
-		message: typeof rec.message === "string" ? rec.message : undefined,
-	};
-}
-
 export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
-	const nowMs = deps.nowMs ?? (() => Date.now());
-	const setTimer = deps.setTimer ?? ((fn, delay) => setTimeout(fn, delay));
+	const nowMs = deps.nowMs ?? Date.now;
+	const setTimer =
+		deps.setTimer ??
+		((fn, delay) => {
+			const handle = setTimeout(fn, delay);
+			handle.unref?.();
+			return handle;
+		});
 	const clearTimer =
 		deps.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
 
@@ -109,6 +108,10 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	let backoffMs = INITIAL_BACKOFF_MS;
 	let reconnectTimer: unknown = null;
 	const lastWakeAt = new Map<string, number>();
+
+	function shouldRun(): boolean {
+		return !stopped && Boolean(sessionId) && deps.registry.liveCount() > 0;
+	}
 
 	function clearReconnectTimer(): void {
 		if (reconnectTimer !== null) {
@@ -126,7 +129,14 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		}
 	}
 
-	async function triggerWake(blockId: string, label: string, reason: string): Promise<void> {
+	async function triggerWake(
+		blockId: string,
+		label: string,
+		role: PaneRole,
+		reason: string,
+		requireStillTracked: boolean,
+	): Promise<void> {
+		const expectedSessionId = sessionId;
 		const now = nowMs();
 		const prev = lastWakeAt.get(blockId);
 		if (prev !== undefined && now - prev < deps.wakeCooldownMs) {
@@ -138,14 +148,22 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		try {
 			const captured = await deps.rex.captureBlock(blockId);
 			if (captured.ok) {
-				tail = tailLines(captured.text, WAKE_TAIL_LINES);
+				tail = tailBoundedOutput(captured.text, WAKE_TAIL_LINES, MAX_WAKE_TAIL_CHARS).text;
 			}
 		} catch {
 			// Still wake with the event reason even if capture fails.
 		}
 
-		const header = `Rex watched pane "${label}" [${shortBlockId(blockId)}] ${reason}.`;
-		const content = tail.length > 0 ? `${header}\n\nRecent output (last ${WAKE_TAIL_LINES} lines):\n\`\`\`\n${tail}\n\`\`\`` : header;
+		if (stopped || sessionId !== expectedSessionId) return;
+		if (requireStillTracked && !deps.registry.has(blockId)) return;
+
+		const kindLabel = role === "owned" ? "Rex companion pane" : "Rex watched pane";
+		const header = `${kindLabel} "${label}" [${shortBlockId(blockId)}] ${reason}.`;
+		let content = header;
+		if (tail.length > 0) {
+			const fence = safeMarkdownFence(tail);
+			content = `${header}\n\nRecent output (last ${WAKE_TAIL_LINES} lines):\n${fence}\n${tail}\n${fence}`;
+		}
 		deps.wake({ blockId, label, reason, content });
 	}
 
@@ -156,24 +174,21 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		} catch {
 			return;
 		}
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-		const outer = parsed as Record<string, unknown>;
-		if (outer.type !== "session_event") return;
-		const outerPayload = outer.payload;
-		if (!outerPayload || typeof outerPayload !== "object" || Array.isArray(outerPayload)) return;
-		const sessionPayload = outerPayload as Record<string, unknown>;
-		const inner = sessionPayload.event;
-		if (!inner || typeof inner !== "object" || Array.isArray(inner)) return;
-		const innerRec = inner as Record<string, unknown>;
+		const outer = asRecord(parsed);
+		if (!outer || outer.type !== "session_event") return;
+		const sessionPayload = asRecord(outer.payload);
+		const innerRec = asRecord(sessionPayload?.event);
+		if (!innerRec) return;
 
 		// Receiving a valid session event indicates healthy stream; reset backoff.
 		backoffMs = INITIAL_BACKOFF_MS;
 
 		if (innerRec.type === "block_closed") {
-			const payload = innerRec.payload as Record<string, unknown> | undefined;
+			const payload = asRecord(innerRec.payload);
 			const blockId = typeof payload?.block_id === "string" ? payload.block_id : null;
 			if (!blockId) return;
-			const removed = deps.registry.remove(blockId);
+			const removed = deps.registry.recordClosed(blockId, nowMs());
+			lastWakeAt.delete(blockId);
 			if (removed) {
 				deps.persist();
 				deps.notify(`Rex pane "${removed.label}" [${shortBlockId(blockId)}] closed.`, "info");
@@ -183,10 +198,8 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		}
 
 		if (innerRec.type !== "block_event") return;
-		const blockEvent = innerRec.payload;
-		if (!blockEvent || typeof blockEvent !== "object" || Array.isArray(blockEvent)) return;
-		const ev = blockEvent as Record<string, unknown>;
-		if (ev.creator_name !== "com.superlogical.terminal") return;
+		const ev = asRecord(innerRec.payload);
+		if (!ev || ev.creator_name !== REX_TERMINAL_CREATOR) return;
 		const blockId = typeof ev.block_id === "string" ? ev.block_id : null;
 		const name = typeof ev.name === "string" ? ev.name : null;
 		if (!blockId || !name) return;
@@ -194,10 +207,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		const entry = deps.registry.get(blockId);
 		if (!entry) return;
 
-		const payload =
-			ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload)
-				? (ev.payload as Record<string, unknown>)
-				: {};
+		const payload = asRecord(ev.payload) ?? {};
 
 		switch (name) {
 			case "child_exited": {
@@ -210,12 +220,12 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 					exitCode === 0 ? "info" : "warning",
 				);
 				if (exitCode !== 0 && entry.wakeOnFail) {
-					void triggerWake(blockId, entry.label, `exited with code ${exitCode}${detail}`);
+					void triggerWake(blockId, entry.label, entry.role, `exited with code ${exitCode}${detail}`, false);
 				}
 				break;
 			}
 			case "process_changed": {
-				const foreground = parseForeground(payload.foreground);
+				const foreground = parseForegroundProcess(payload.foreground);
 				deps.registry.recordForeground(blockId, foreground, nowMs());
 				break;
 			}
@@ -227,17 +237,21 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 						`Rex pane "${entry.label}" [${shortBlockId(blockId)}] status: ${status.state}${status.message ? ` (${status.message})` : ""}.`,
 						"warning",
 					);
-					if (status.state === "failed" && entry.wakeOnFail) {
+					if (status.state === "error" && entry.wakeOnFail) {
 						const reason = status.message
-							? `reported failed status (${status.message})`
-							: "reported failed status";
-						void triggerWake(blockId, entry.label, reason);
+							? `reported error status (${status.message})`
+							: "reported error status";
+						void triggerWake(blockId, entry.label, entry.role, reason, true);
 					}
 				}
 				break;
 			}
+			case "program_status_removed": {
+				deps.registry.recordProgramStatus(blockId, null, nowMs());
+				break;
+			}
 			case "ports_changed": {
-				deps.registry.recordPorts(blockId, parsePorts(payload.ports));
+				deps.registry.recordPorts(blockId, parseListeningPorts(payload.ports));
 				break;
 			}
 			default:
@@ -246,36 +260,48 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	}
 
 	async function reconcileAfterReconnect(): Promise<void> {
-		if (!sessionId || stopped) return;
-		const listed = await deps.rex.listBlocks(sessionId);
-		if (!listed.ok || stopped) return;
-		const liveIds = new Set(listed.blocks.map((b) => b.blockId));
-		let changed = false;
-		for (const entry of deps.registry.list()) {
-			if (!liveIds.has(entry.blockId)) {
-				deps.registry.remove(entry.blockId);
-				changed = true;
+		const expectedSessionId = sessionId;
+		if (!expectedSessionId || stopped) return;
+		const candidateIds = new Set(deps.registry.list().map((e) => e.blockId));
+		if (candidateIds.size === 0) return;
+		try {
+			const listed = await deps.rex.listBlocks(expectedSessionId);
+			if (!listed.ok || stopped || sessionId !== expectedSessionId) return;
+			const liveIds = new Set(listed.blocks.map((b) => b.blockId));
+			let changed = false;
+			for (const blockId of candidateIds) {
+				if (!liveIds.has(blockId) && deps.registry.has(blockId)) {
+					deps.registry.recordClosed(blockId, nowMs());
+					lastWakeAt.delete(blockId);
+					changed = true;
+				}
 			}
-		}
-		if (changed) {
-			deps.persist();
-			sync();
+			if (changed) {
+				deps.persist();
+				sync();
+			}
+		} catch {
+			// Best-effort reconciliation after reconnect.
 		}
 	}
 
 	function openStream(reconcile: boolean): void {
-		if (!sessionId || stopped || deps.registry.liveCount() === 0) return;
+		if (!shouldRun() || !sessionId) return;
 		closeStreamOnly();
 		const active = deps.rex.subscribeSessionEvents(sessionId);
 		stream = active;
 		currentStatus = "running";
 
-		active.onLine(handleLine);
+		active.onLine((line) => {
+			if (stopped || stream !== active) return;
+			handleLine(line);
+		});
 		active.onClose(() => {
 			if (stream !== active) return;
 			stream = null;
-			if (stopped || !sessionId || deps.registry.liveCount() === 0) {
+			if (!shouldRun()) {
 				currentStatus = "idle";
+				backoffMs = INITIAL_BACKOFF_MS;
 				return;
 			}
 			currentStatus = "reconnecting";
@@ -284,8 +310,9 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			clearReconnectTimer();
 			reconnectTimer = setTimer(() => {
 				reconnectTimer = null;
-				if (stopped || !sessionId || deps.registry.liveCount() === 0) {
+				if (!shouldRun()) {
 					currentStatus = "idle";
+					backoffMs = INITIAL_BACKOFF_MS;
 					return;
 				}
 				openStream(true);
@@ -299,9 +326,10 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 
 	function sync(): void {
 		if (stopped) return;
-		if (!sessionId || deps.registry.liveCount() === 0) {
+		if (!shouldRun()) {
 			closeStreamOnly();
 			currentStatus = "idle";
+			backoffMs = INITIAL_BACKOFF_MS;
 			return;
 		}
 		if (stream === null && reconnectTimer === null) {
@@ -314,6 +342,8 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		stop() {
 			stopped = true;
 			closeStreamOnly();
+			lastWakeAt.clear();
+			backoffMs = INITIAL_BACKOFF_MS;
 			currentStatus = "idle";
 		},
 		status() {
@@ -322,11 +352,16 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		setSessionId(nextSessionId: string | null) {
 			if (nextSessionId === sessionId) return;
 			sessionId = nextSessionId;
+			lastWakeAt.clear();
+			backoffMs = INITIAL_BACKOFF_MS;
 			if (stream !== null || reconnectTimer !== null) {
 				closeStreamOnly();
 				currentStatus = "idle";
 				if (!stopped) sync();
 			}
+		},
+		clearCooldowns() {
+			lastWakeAt.clear();
 		},
 	};
 }

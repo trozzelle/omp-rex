@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+	MAC_APP_REX_BIN,
 	createRexClient,
 	detectRuleDrift,
 	generateRexRuleLua,
@@ -43,6 +44,15 @@ describe("rex trust rules for omp >= 19.3.0", () => {
 		expect(resolveOmpSessionsDir({ PI_CODING_AGENT_DIR: "/data/omp" })).toBe("/data/omp/sessions");
 	});
 
+	test("trims PI_CODING_AGENT_DIR and rejects path traversal in OMP_PROFILE/PI_PROFILE", () => {
+		expect(resolveOmpSessionsDir({ PI_CODING_AGENT_DIR: "  /data/omp  " })).toBe(
+			"/data/omp/sessions",
+		);
+		expect(resolveOmpSessionsDir({ OMP_PROFILE: "../../etc" })).toBe("~/.omp/agent/sessions");
+		expect(resolveOmpSessionsDir({ PI_PROFILE: "a/b" })).toBe("~/.omp/agent/sessions");
+		expect(resolveOmpSessionsDir({ OMP_PROFILE: ".." })).toBe("~/.omp/agent/sessions");
+	});
+
 	test("generates full and minimal Lua rules matching omp 19.3+ native reports", () => {
 		const full = generateRexRuleLua("full", {
 			ompBinPath: "/Users/u/.local/bin/omp",
@@ -61,6 +71,15 @@ describe("rex trust rules for omp >= 19.3.0", () => {
 			sessionsDir: "~/.omp/agent/sessions",
 		});
 		expect(minimal).not.toContain("flags = {");
+	});
+
+	test("escapes control characters using valid Lua decimal escapes", () => {
+		const lua = generateRexRuleLua("minimal", {
+			ompBinPath: "/opt/bin\x1b/omp",
+			sessionsDir: "~/.omp/agent/sessions",
+		});
+		expect(lua).not.toContain("\\u001b");
+		expect(lua).toContain("\\027");
 	});
 
 	test("parses rex.match.under and flags from rex config check --json", () => {
@@ -113,6 +132,56 @@ describe("rex trust rules for omp >= 19.3.0", () => {
 		});
 		expect(diffs.some((d) => d.includes("/Users/u/.local/bin/omp"))).toBe(true);
 		expect(diffs.some((d) => d.includes("rex.match.under"))).toBe(true);
+	});
+
+	test("flags truncated command arrays and flag-level catalog mismatches as drift", () => {
+		const truncated = parseRexConfigCheck(
+			JSON.stringify({
+				resume_rules: [{ name: "omp", rule: { command: ["/Users/u/.local/bin/omp"] } }],
+			}),
+		);
+		expect(truncated.ok).toBe(true);
+		if (!truncated.ok || !truncated.rule) throw new Error("expected rule");
+		const truncDiffs = detectRuleDrift(truncated.rule, {
+			ompBinPath: "/Users/u/.local/bin/omp",
+			sessionsDir: "~/.omp/agent/sessions",
+		});
+		expect(truncDiffs.some((d) => d.includes("--restore"))).toBe(true);
+		expect(truncDiffs.some((d) => d.includes("rex.match.under"))).toBe(true);
+
+		const badFlags = parseRexConfigCheck(
+			JSON.stringify({
+				resume_rules: [
+					{
+						name: "omp",
+						rule: {
+							command: [
+								"/Users/u/.local/bin/omp",
+								"--restore",
+								{ match: "under", dir: "~/.omp/agent/sessions" },
+							],
+							flags: {
+								"--model": "keep",
+								"--continue": "keep",
+								"--api-key": { "1": "keep", values: 1 },
+								"--mystery-flag": "keep",
+							},
+						},
+					},
+				],
+			}),
+		);
+		expect(badFlags.ok).toBe(true);
+		if (!badFlags.ok || !badFlags.rule) throw new Error("expected rule");
+		const flagDiffs = detectRuleDrift(badFlags.rule, {
+			ompBinPath: "/Users/u/.local/bin/omp",
+			sessionsDir: "~/.omp/agent/sessions",
+		});
+		expect(flagDiffs.some((d) => d.includes("--model") && d.includes("arity"))).toBe(true);
+		expect(flagDiffs.some((d) => d.includes("--continue") && d.includes("action"))).toBe(true);
+		expect(flagDiffs.some((d) => d.includes("--api-key"))).toBe(true);
+		expect(flagDiffs.some((d) => d.includes("--mystery-flag"))).toBe(true);
+		expect(flagDiffs.some((d) => d.includes("missing --preset"))).toBe(true);
 	});
 
 	test("reports zero drift when rule matches omp 19.3+ format and catalog", () => {
@@ -193,5 +262,19 @@ describe("rex trust rules for omp >= 19.3.0", () => {
 		const client = createRexClient({ processPort: proc, execPath: "/Users/u/.local/bin/omp" });
 		expect(await client.queryTrustRule()).toEqual({ ok: true, rule: null });
 		expect(await client.queryResumeRecords("block:abc123", 42)).toEqual({ ok: true, records: [] });
+	});
+
+	test("falls back to MAC_APP_REX_BIN on macOS ENOENT", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			platform: "darwin",
+			binaries: [MAC_APP_REX_BIN],
+			exec: (bin) => {
+				if (bin === "rex") return { ok: false, error: "rex_not_found", enoent: true };
+				return { ok: true, stdout: JSON.stringify({ resume_rules: [] }) };
+			},
+		});
+		const client = createRexClient({ processPort: proc });
+		expect(await client.queryTrustRule()).toEqual({ ok: true, rule: null });
+		expect(proc.calls.map((c) => c.bin)).toEqual(["rex", MAC_APP_REX_BIN]);
 	});
 });

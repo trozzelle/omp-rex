@@ -20,6 +20,7 @@ export function createMemoryRexProcessAdapter(opts: {
 		bin: string,
 		args: readonly string[],
 		timeoutMs: number,
+		signal?: AbortSignal,
 	) => Promise<ProcessExecResult> | ProcessExecResult;
 }): MemoryRexProcessAdapter {
 	const bins = new Set<string>(opts.binaries ?? []);
@@ -30,9 +31,10 @@ export function createMemoryRexProcessAdapter(opts: {
 		platform: opts.platform ?? "darwin",
 		calls,
 		eventStreams,
-		async exec(bin, args, timeoutMs) {
+		async exec(bin, args, timeoutMs, signal) {
 			calls.push({ bin, args: [...args], timeoutMs });
-			return opts.exec(bin, args, timeoutMs);
+			if (signal?.aborted) return { ok: false, error: "aborted" };
+			return opts.exec(bin, args, timeoutMs, signal);
 		},
 		spawnEvents(bin, args) {
 			const lineCbs: Array<(line: string) => void> = [];

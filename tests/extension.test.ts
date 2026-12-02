@@ -317,4 +317,103 @@ describe("omp-rex v2 extension integration", () => {
 		expect(closedBlocks).toEqual([]);
 		expect(proc.eventStreams[0].killed).toBe(true);
 	});
+
+	test("clears tracked panes and stops watcher when switching to a session with no persisted panes", async () => {
+		const fake = createFakePi();
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:self",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:self",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-live01",
+									label: "dev",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		const ext = createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		});
+		ext(fake.pi);
+
+		await fake.handlers.get("session_start")?.(
+			{},
+			{
+				hasUI: true,
+				sessionManager: {
+					getBranch: () => [
+						{
+							type: "custom",
+							customType: PANES_ENTRY_TYPE,
+							data: {
+								version: 1,
+								sessionId: "session:s1",
+								panes: [
+									{
+										blockId: "block:01a2-live01",
+										label: "dev",
+										role: "owned",
+										writable: true,
+										wakeOnFail: false,
+										placement: "split-right",
+										createdAt: 1,
+									},
+								],
+							},
+						},
+					],
+				},
+			},
+		);
+		expect(proc.eventStreams).toHaveLength(1);
+		expect(proc.eventStreams[0].killed).toBe(false);
+
+		await fake.handlers.get("session_switch")?.(
+			{},
+			{
+				hasUI: true,
+				sessionManager: { getBranch: () => [] },
+			},
+		);
+		expect(proc.eventStreams[0].killed).toBe(true);
+
+		const listAfter = await fake.tools.get("rex_pane")!.execute("l1", { action: "list" });
+		expect(listAfter.content[0].text).toContain("No tracked Rex panes.");
+	});
 });

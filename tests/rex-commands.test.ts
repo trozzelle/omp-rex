@@ -133,10 +133,94 @@ describe("/rex commands", () => {
 		expect(res.message).toContain("UNTRUSTED (no_rule)");
 	});
 
-	test("provides subcommand and flag completions", () => {
+	test("provides subcommand and multi-token completions preserving leading prefix", () => {
+		const reg = createPaneRegistry("block:self");
+		reg.upsertWatched({ blockId: "block:01a2-sib111", label: "tests", createdAt: 1 });
+
 		const subs = getRexArgumentCompletions("wa");
 		expect(subs?.map((s) => s.value)).toContain("watch");
+
 		const flags = getRexArgumentCompletions("watch abc --w");
-		expect(flags?.map((f) => f.value)).toEqual(["--writable", "--wake"]);
+		expect(flags?.map((f) => f.value)).toEqual(["watch abc --writable", "watch abc --wake"]);
+		expect(flags?.map((f) => f.label)).toEqual(["--writable", "--wake"]);
+
+		const unwatch = getRexArgumentCompletions("unwatch te", reg);
+		expect(unwatch?.map((u) => u.value)).toEqual(["unwatch sib111"]);
+
+		const rule = getRexArgumentCompletions("rule full --w");
+		expect(rule?.map((r) => r.value)).toEqual(["rule full --write"]);
+	});
+
+	test("fails closed on unknown/conflicting watch flags and preserves concurrently spawned panes during /rex clean", async () => {
+		let resolveClose!: (v: { ok: true; stdout: string }) => void;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:01a2-own111",
+									label: "dev",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "close") {
+					return new Promise((resolve) => {
+						resolveClose = resolve;
+					});
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-own111",
+			label: "dev",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		const deps = {
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		};
+
+		const unknownFlag = await runRexCommand("watch own111 --writeable", deps);
+		expect(unknownFlag.level).toBe("warning");
+		expect(unknownFlag.message).toContain("--writeable");
+
+		const conflictFlag = await runRexCommand("watch own111 --writable --readonly", deps);
+		expect(conflictFlag.level).toBe("warning");
+
+		const readonlyOwned = await runRexCommand("watch own111 --readonly", deps);
+		expect(readonlyOwned.level).toBe("warning");
+		expect(readonlyOwned.message).toContain("owned");
+
+		// Concurrent spawn during /rex clean must not be removed
+		const cleanPromise = runRexCommand("clean", deps);
+		await Promise.resolve();
+		registry.addOwned({
+			blockId: "block:01a2-new222",
+			label: "fresh",
+			placement: "split-below",
+			createdAt: 2,
+		});
+		resolveClose({ ok: true, stdout: "" });
+		const cleanRes = await cleanPromise;
+		expect(cleanRes.level).toBe("info");
+		expect(registry.has("block:01a2-own111")).toBe(false);
+		expect(registry.has("block:01a2-new222")).toBe(true);
 	});
 });

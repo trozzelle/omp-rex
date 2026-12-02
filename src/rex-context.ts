@@ -1,7 +1,9 @@
-import { shortBlockId, type DrainedPaneEvent, type PaneEntry } from "./pane-registry.ts";
+import { formatPaneSummary, type DrainedPaneEvent, type PaneEntry } from "./pane-registry.ts";
 
 export const REX_CONTEXT_MARKER = "<!-- omp-rex:context -->";
 export const REX_CONTEXT_END_MARKER = "<!-- /omp-rex:context -->";
+
+const MAX_CONTEXT_LINE_CHARS = 240;
 
 export interface RexContextData {
 	readonly rexBlock: string;
@@ -10,42 +12,37 @@ export interface RexContextData {
 	readonly recentEvents?: readonly DrainedPaneEvent[];
 }
 
-function formatTrackedPaneSummary(entry: PaneEntry): string {
-	const mode = entry.writable ? "rw" : "ro";
-	const wake = entry.wakeOnFail ? ", wake" : "";
-	const state =
-		entry.state === "exited" && entry.lastExit
-			? `exited(${entry.lastExit.exitCode})`
-			: entry.foreground
-				? `running: ${entry.foreground.name}`
-				: entry.state;
-	const ports =
-		entry.ports.length > 0
-			? `, ports: ${entry.ports.map((p) => `${p.address}:${p.port}`).join(", ")}`
-			: "";
-	return `- ${entry.label} [${shortBlockId(entry.blockId)}] (${entry.role}, ${mode}${wake}, ${state}${ports})`;
+function sanitizeContextLine(raw: string, maxChars = MAX_CONTEXT_LINE_CHARS): string {
+	const cleaned = raw
+		.replaceAll(REX_CONTEXT_MARKER, "")
+		.replaceAll(REX_CONTEXT_END_MARKER, "")
+		.replace(/<!--|-->/g, "")
+		.replace(/[\x00-\x1f\x7f]+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1)}…`;
 }
 
 export function buildRexContextBlock(input: string | RexContextData): string {
 	const data: RexContextData = typeof input === "string" ? { rexBlock: input } : input;
-	const sessionPart = data.sessionId ? `, session=${data.sessionId}` : "";
+	const sessionPart = data.sessionId ? `, session=${sanitizeContextLine(data.sessionId, 128)}` : "";
 	const lines: string[] = [
 		REX_CONTEXT_MARKER,
-		`This OMP session is running inside a Rex terminal pane (REX_BLOCK=${data.rexBlock}${sessionPart}).`,
+		`This OMP session is running inside a Rex terminal pane (REX_BLOCK=${sanitizeContextLine(data.rexBlock, 128)}${sessionPart}).`,
 		"When using the `rex` CLI, commands default to this Rex session and pane unless you target another one explicitly.",
 	];
 
 	if (data.panes && data.panes.length > 0) {
 		lines.push("Tracked Rex panes (use `rex_pane` tool to read/interact):");
 		for (const entry of data.panes) {
-			lines.push(formatTrackedPaneSummary(entry));
+			lines.push(sanitizeContextLine(formatPaneSummary(entry)));
 		}
 	}
 
 	if (data.recentEvents && data.recentEvents.length > 0) {
 		lines.push("Recent Rex pane events:");
 		for (const item of data.recentEvents.slice(-15)) {
-			lines.push(`- ${item.event.summary}`);
+			lines.push(`- ${sanitizeContextLine(item.event.summary)}`);
 		}
 	}
 
@@ -56,8 +53,8 @@ export function buildRexContextBlock(input: string | RexContextData): string {
 function replaceExistingBlockInString(prompt: string, block: string): string | null {
 	const startIdx = prompt.indexOf(REX_CONTEXT_MARKER);
 	if (startIdx === -1) return null;
-	const endIdx = prompt.indexOf(REX_CONTEXT_END_MARKER, startIdx);
-	if (endIdx !== -1) {
+	const endIdx = prompt.lastIndexOf(REX_CONTEXT_END_MARKER);
+	if (endIdx !== -1 && endIdx >= startIdx) {
 		const afterEnd = endIdx + REX_CONTEXT_END_MARKER.length;
 		return `${prompt.slice(0, startIdx)}${block}${prompt.slice(afterEnd)}`;
 	}
@@ -77,7 +74,7 @@ export function appendRexContext(
 		);
 		if (existingIdx !== -1) {
 			const replaced = [...systemPrompt];
-			replaced[existingIdx] = block;
+			replaced[existingIdx] = replaceExistingBlockInString(systemPrompt[existingIdx], block) ?? block;
 			return replaced;
 		}
 		return [...systemPrompt, block];

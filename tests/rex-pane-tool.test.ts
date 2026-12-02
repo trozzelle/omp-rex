@@ -180,4 +180,78 @@ describe("rex_pane tool", () => {
 		);
 		expect(readUntracked.isError).toBe(true);
 	});
+
+	test("validates runtime parameter types, rejects unknown actions/placements, caps huge read output, and honors AbortSignal", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "capture") return { ok: true, stdout: "Z".repeat(100_000) };
+				if (args[0] === "split") return { ok: true, stdout: JSON.stringify({ block_ids: ["block:n1"] }) };
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-big001",
+			label: "noisy",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		});
+
+		// Unknown action returns structured error rather than undefined
+		const badAction = await tool.execute(
+			"e1",
+			{ action: "explode" } as unknown as Parameters<typeof tool.execute>[1],
+		);
+		expect(badAction.isError).toBe(true);
+
+		// Invalid placement and non-string command elements return structured error
+		const badPlace = await tool.execute("e2", {
+			action: "spawn",
+			command: ["bun", "dev"],
+			placement: "sideways" as unknown as "split-right",
+		});
+		expect(badPlace.isError).toBe(true);
+
+		const badCmd = await tool.execute("e3", {
+			action: "spawn",
+			command: [123] as unknown as string[],
+		});
+		expect(badCmd.isError).toBe(true);
+
+		const badTarget = await tool.execute("e4", {
+			action: "read",
+			target: 42 as unknown as string,
+		});
+		expect(badTarget.isError).toBe(true);
+
+		// Huge single-line read output is byte-capped with truncation marker
+		const bigRead = await tool.execute("e5", {
+			action: "read",
+			target: "noisy",
+			includeMeta: false,
+		});
+		expect(bigRead.isError).toBeFalsy();
+		expect(bigRead.content[0].text.length).toBeLessThan(70_000);
+		expect(bigRead.content[0].text).toContain("truncated");
+
+		// Aborted signal cancels spawn without mutating registry
+		const ac = new AbortController();
+		ac.abort();
+		const aborted = await tool.execute(
+			"e6",
+			{ action: "spawn", command: ["bun", "dev"], label: "aborted" },
+			ac.signal,
+		);
+		expect(aborted.isError).toBe(true);
+		expect(registry.list()).toHaveLength(1);
+	});
 });
