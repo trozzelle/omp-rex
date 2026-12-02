@@ -541,6 +541,55 @@ describe("scanAgents", () => {
 		expect(res2).toEqual({ ok: false, error: "aborted" });
 		expect(probedCount).toBeLessThanOrEqual(6);
 	});
+
+	test("deduplicates duplicate blockIds and supports includeSelf in server scope when currentSessionId is null", async () => {
+		const probed: string[] = [];
+		const rex = createMockRex({
+			listSessions: async () => ({
+				ok: true,
+				sessions: [
+					{ sessionId: "session:s1", label: "" },
+					{ sessionId: "session:s2", label: "second" },
+				],
+			}),
+			listBlocks: async (sid) => {
+				if (sid === "session:s1") {
+					return {
+						ok: true,
+						blocks: [
+							makeBlock("block:self01", { label: "self" }),
+							makeBlock("block:dup001", { label: "first" }),
+							makeBlock("block:dup001", { label: "duplicate-in-same-session" }),
+						],
+					};
+				}
+				return {
+					ok: true,
+					blocks: [makeBlock("block:dup001", { label: "duplicate-in-other-session" })],
+				};
+			},
+			queryBlockProgramStatus: async (_sid, blockId) => {
+				probed.push(blockId);
+				return {
+					ok: true,
+					records: [{ state: "working", app: "omp" }],
+					root: { state: "working", app: "omp" },
+				};
+			},
+		});
+
+		const res = await scanAgents(
+			{ rex, currentSessionId: null, currentBlockId: "block:self01" },
+			{ scope: "server", includeSelf: true },
+		);
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.scannedBlocks).toBe(2);
+		expect(probed).toEqual(["block:self01", "block:dup001"]);
+		expect(res.agents).toHaveLength(2);
+		expect(res.agents.find((a) => a.blockId === "block:self01")?.isSelf).toBe(true);
+		expect(res.agents.find((a) => a.blockId === "block:dup001")?.label).toBe("first");
+	});
 });
 
 describe("formatAgentRadar", () => {
@@ -690,7 +739,7 @@ describe("formatAgentRadar", () => {
 			'BLOCKED(permission) claude "review" [aaaaaa] (session=main-work, worker:interactive, 12s ago): Run bash — rm -rf /tmp/x line2',
 		);
 		expect(output).toContain(
-			'WORKING 45% codex "bbbbbb" [bbbbbb] (session=222222, watched, 3m ago): Refactoring module',
+			'WORKING 45% codex "bbbbbb" [bbbbbb] (session=22222222, watched, 3m ago): Refactoring module',
 		);
 		expect(output).toContain('DONE agent "self-pane" [cccccc] (session=main-work, self, just now)');
 		expect(output).toContain('ERROR omp "old-err" [dddddd] (session=main-work, owned, 2h ago)');
@@ -736,6 +785,33 @@ describe("formatAgentRadar", () => {
 		expect(output).not.toContain("session=");
 		expect(output).not.toContain("/rex focus");
 	});
+
+	test("strips session: prefix for short unlabeled session IDs in server scope", () => {
+		const output = formatAgentRadar(
+			{
+				ok: true,
+				scope: "server",
+				stateFilter: "all",
+				scannedBlocks: 1,
+				truncated: false,
+				skippedBlocks: 0,
+				warnings: [],
+				agents: [
+					{
+						sessionId: "session:s1",
+						sessionLabel: "",
+						blockId: "block:123456",
+						label: "builder",
+						isSelf: false,
+						trackedRole: null,
+						status: { state: "working", app: "omp" },
+					},
+				],
+			},
+			nowMs,
+		);
+		expect(output).toContain('WORKING omp "builder" [123456] (session=s1)');
+	});
 });
 
 describe("buildOmpWorkerCommand", () => {
@@ -765,20 +841,25 @@ describe("buildOmpWorkerCommand", () => {
 			command: [
 				"omp",
 				"-p",
-				"--model",
-				"anthropic/claude-sonnet-4-5",
-				"--thinking",
-				"high",
-				"--approval-mode",
-				"write",
+				"--model=anthropic/claude-sonnet-4-5",
+				"--thinking=high",
+				"--approval-mode=write",
 				"--no-session",
-				"--max-time",
-				"10m",
-				"--max-cost",
-				"1.5",
+				"--max-time=10m",
+				"--max-cost=1.5",
 				"--",
 				"Summarize diff",
 			],
+		});
+
+		const leadingDashPrompt = buildOmpWorkerCommand({
+			ompBinPath: "omp",
+			prompt: "--fix-tests in src/",
+			model: "claude-sonnet",
+		});
+		expect(leadingDashPrompt).toEqual({
+			ok: true,
+			command: ["omp", "--model=claude-sonnet", "--", "--fix-tests in src/"],
 		});
 
 		const noSessionFalse = buildOmpWorkerCommand({

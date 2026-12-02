@@ -163,6 +163,11 @@ async function mapBounded<T, R>(
 	return results;
 }
 
+function shortSessionId(sessionId: string): string {
+	const cleaned = sessionId.replace(/^session:/, "");
+	return cleaned.length <= 8 ? cleaned : cleaned.slice(-8);
+}
+
 function parseTimestampMs(raw: string | undefined): number | null {
 	if (!raw) return null;
 	const parsed = Date.parse(raw);
@@ -193,7 +198,7 @@ function compareAgentEntries(
 		return 1;
 	}
 
-	return a.blockId.localeCompare(b.blockId);
+	return a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0;
 }
 
 export async function scanAgents(
@@ -284,7 +289,7 @@ export async function scanAgents(
 			if (!item.res.ok) {
 				failedSessions++;
 				const sessionName =
-					sanitizeSingleLine(item.session.label, 40) || shortBlockId(item.session.sessionId);
+					sanitizeSingleLine(item.session.label, 40) || shortSessionId(item.session.sessionId);
 				const reason = sanitizeSingleLine(item.res.error, 120) || "unknown error";
 				warnings.push(`Failed to list blocks for session ${sessionName}: ${reason}`);
 				continue;
@@ -307,7 +312,8 @@ export async function scanAgents(
 		return { ok: false, error: "aborted" };
 	}
 
-	// Filter to terminal blocks, exclude self unless requested, prioritize current session
+	// Filter to terminal blocks, exclude self unless requested, deduplicate by blockId, prioritize current session
+	const seenBlockIds = new Set<string>();
 	const currentCandidates: CandidateBlock[] = [];
 	const otherCandidates: CandidateBlock[] = [];
 	for (const candidate of rawCandidates) {
@@ -315,6 +321,8 @@ export async function scanAgents(
 		if (!includeSelf && deps.currentBlockId !== null && candidate.block.blockId === deps.currentBlockId) {
 			continue;
 		}
+		if (seenBlockIds.has(candidate.block.blockId)) continue;
+		seenBlockIds.add(candidate.block.blockId);
 		if (deps.currentSessionId !== null && candidate.sessionId === deps.currentSessionId) {
 			currentCandidates.push(candidate);
 		} else {
@@ -463,7 +471,7 @@ export function formatAgentRadar(
 			const meta: string[] = [];
 			if (result.scope === "server") {
 				const sessionTag =
-					sanitizeSingleLine(entry.sessionLabel, 40) || shortBlockId(entry.sessionId);
+					sanitizeSingleLine(entry.sessionLabel, 40) || shortSessionId(entry.sessionId);
 				meta.push(`session=${sessionTag}`);
 			}
 			if (entry.isSelf) {
@@ -551,7 +559,7 @@ export function buildOmpWorkerCommand(
 		if (trimmedModel.length === 0) {
 			return { ok: false, error: "model must not be empty." };
 		}
-		flags.push("--model", trimmedModel);
+		flags.push(`--model=${trimmedModel}`);
 	}
 
 	if (options.thinking !== undefined) {
@@ -561,7 +569,7 @@ export function buildOmpWorkerCommand(
 				error: `Invalid thinking level "${String(options.thinking)}". Expected one of: ${WORKER_THINKING_LEVELS.join(", ")}.`,
 			};
 		}
-		flags.push("--thinking", options.thinking);
+		flags.push(`--thinking=${options.thinking}`);
 	}
 
 	if (options.approvalMode !== undefined) {
@@ -574,7 +582,7 @@ export function buildOmpWorkerCommand(
 				error: `Invalid approval mode "${String(options.approvalMode)}". Expected one of: ${WORKER_APPROVAL_MODES.join(", ")}.`,
 			};
 		}
-		flags.push("--approval-mode", options.approvalMode);
+		flags.push(`--approval-mode=${options.approvalMode}`);
 	}
 
 	if (options.noSession !== undefined) {
@@ -594,7 +602,7 @@ export function buildOmpWorkerCommand(
 		if (trimmedMaxTime.length === 0 || /\s/.test(trimmedMaxTime)) {
 			return { ok: false, error: "maxTime must be a non-empty duration without whitespace." };
 		}
-		flags.push("--max-time", trimmedMaxTime);
+		flags.push(`--max-time=${trimmedMaxTime}`);
 	}
 
 	if (options.maxCost !== undefined) {
@@ -605,7 +613,7 @@ export function buildOmpWorkerCommand(
 		) {
 			return { ok: false, error: "maxCost must be a finite number greater than 0." };
 		}
-		flags.push("--max-cost", String(options.maxCost));
+		flags.push(`--max-cost=${options.maxCost}`);
 	}
 
 	return {
