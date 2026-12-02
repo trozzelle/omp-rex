@@ -19,6 +19,7 @@ import {
 	asRecord,
 	createRexClient,
 	isValidRexBlock,
+	resolveOmpBinPath,
 	sanitizeRexLabel,
 	type RexBlockInfo,
 	type RexProcessPort,
@@ -405,7 +406,11 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					notify: notifyUi,
 					onSessionBlocksListed: updateSiblingTopology,
 					onBlocksClosed: pruneSiblingTopology,
-					suppressBlockEvents: watcher.suppressBlockEvents,
+					suppressBlockEvents: (blockId, suppressOpts) =>
+						watcher.suppressBlockEvents(blockId, suppressOpts),
+					subscribeBlockEvents: (blockId, listener) =>
+						watcher.subscribeBlockEvents(blockId, listener),
+					ompBinPath: resolveOmpBinPath(options.execPath ?? process.execPath),
 					nowMs,
 				}),
 			);
@@ -413,7 +418,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 
 		pi.registerCommand("rex", {
 			description:
-				"Inspect Rex integration status, manage watched/owned panes, or generate resume.trust.omp rule",
+				"Inspect Rex status, manage watched/companion panes, scan running agents, focus panes, and manage resume trust rules",
 			getArgumentCompletions(prefix: string) {
 				return getRexArgumentCompletions(prefix, registry);
 			},

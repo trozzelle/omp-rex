@@ -1,18 +1,26 @@
 # omp-rex
 
-An OMP (`oh-my-pi >= 19.3.0`) extension integrating interactive sessions with the Rex terminal multiplexer via managed companion panes (`rex_pane`), interactive floating handoff, event-driven `/rex watch`, session-persisted pane state, workspace topology & auto-naming, and `omp >= 19.3.0` trust-rule management.
+An OMP (`oh-my-pi >= 19.3.0`) extension integrating interactive sessions with the Rex terminal multiplexer via managed companion panes (`rex_pane`), interactive floating handoff, Agent Radar and visible `omp` pane workers, event-driven `/rex watch`, session-persisted pane state, workspace topology & auto-naming, and `omp >= 19.3.0` trust-rule management.
 
 > Note: `omp >= 19.3.0` handles OSC 7577 Program Resume and OSC 7501 Program Status natively. `omp-rex` does not emit terminal escape sequences or read `OSC7577_TOKEN`.
 
 ## Language
 
 **Companion Pane**:
-A visible Rex terminal block (`role: "owned"`) spawned by the current OMP session via `rex_pane` (`spawn` or `handoff`), tracked in the **Pane Registry** with read, write, wait, and close permissions.
+A visible Rex terminal block (`role: "owned"`) spawned by the current OMP session via `rex_pane` (`spawn`, `handoff`, or `worker`), tracked in the **Pane Registry** with read, write, wait, and close permissions.
 _Avoid_: Background job, child pane, sub-terminal
 
 **Interactive Handoff**:
 The blocking `rex_pane` `handoff` workflow that opens a focused floating **Companion Pane** for human interaction, waits via `rex wait --for --json` (abortable via `AbortSignal`), captures trailing output, auto-closes on exit `0` by default (keeping the pane open for inspection on non-zero exit or timeout), and refocuses `REX_BLOCK` on exit or close (leaving focus on the floating pane on timeout/abort).
 _Avoid_: Interactive prompt, modal shell
+
+**Agent Radar**:
+The bounded, on-demand scanner (`scanAgents` and `formatAgentRadar` in `src/rex-agents.ts`) exposed through `rex_pane` `agents` and `/rex agents` that queries Rex OSC 7501 `program_status` across terminal blocks in the current session or entire server, ranks `blocked` and `error` agents first with `/rex focus` hints, and never steals Rex focus.
+_Avoid_: Agent monitor, status poller, process scanner
+
+**Pane Worker**:
+A visible `omp` **Companion Pane** spawned via `rex_pane` `worker` (`buildOmpWorkerCommand` in `src/rex-agents.ts`) in `"interactive"` mode (stays open for follow-ups and OSC 7501 status waits) or `"print"` mode (`omp -p`, exits on completion), tracked in the **Pane Registry** with `workerMode` and observed over the **Pane Watcher**'s single session event stream.
+_Avoid_: Subagent pane, background worker, headless agent
 
 **Watched Pane**:
 An existing sibling Rex terminal block (`role: "watched"`) attached by the user via `/rex watch`. Read- and wait-only by default (opt-in `--writable` for `send`), never closed by the agent or `/rex clean`.
@@ -39,7 +47,7 @@ The paired-marker system-prompt block (`src/rex-context.ts`, `<!-- omp-rex:conte
 _Avoid_: Prompt injection, pane metadata
 
 **Rex Commands**:
-The UI-only `/rex` slash-command surface (`src/rex-commands.ts`: `status`, `panes`, `watch`, `unwatch`, `clean`, `rule`) and argument completions.
+The UI-only `/rex` slash-command surface (`src/rex-commands.ts`: `status`, `panes`, `agents`, `focus`, `watch`, `unwatch`, `clean`, `rule`) and argument completions.
 _Avoid_: Debug command
 
 **Flag Catalog**:

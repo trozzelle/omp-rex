@@ -2,7 +2,8 @@
 
 A Rex terminal multiplexer harness integration for [OMP (`oh-my-pi`)](https://github.com/can1357/oh-my-pi) v19.3.0+.
 
-- **Managed companion panes (`rex_pane`):** Let the agent spawn, inspect, read, send input/keys to, wait on, hand off interactive floating TUIs in, and close visible Rex splits, tabs, or floating panes instead of hidden background shells.
+- **Managed companion panes (`rex_pane`):** Let the agent spawn, inspect, read, send input/keys to, wait on (exit or OSC 7501 status), hand off interactive floating TUIs in, and close visible Rex splits, tabs, or floating panes instead of hidden background shells.
+- **Agent Radar & visible `omp` workers (`rex_pane` `agents`/`worker`, `/rex agents`, `/rex focus`):** Scan live OSC 7501 program-status reports across the current session or entire Rex server to surface `blocked` and `error` agents without stealing focus, launch visible `omp` workers in interactive or print mode, and jump to any pane with `/rex focus <target>`.
 - **Event-driven pane watching (`/rex watch`):** Attach existing sibling panes in your Rex session, stream live exit/process/status/port events over `rex events`, notify the UI immediately, inject unread events into the next turn, and optionally auto-wake the agent on failure (`--wake`).
 - **Workspace lifecycle:** Automatically renames your Rex pane (or optionally session) from OMP's session title (`autoRename`), injects compact session topology (`REX_BLOCK`, session label, window count, tracked panes, untracked sibling panes), and persists tracked panes across restarts (`omp-rex:panes`).
 - **`omp >= 19.3.0` trust rule helper (`/rex rule` & `/rex status`):** Generates and drift-checks a `resume.trust.omp` rule matching `omp`'s native OSC 7577 Program Resume reports (`<abs-omp-path> --restore <session.jsonl>`), with automatic Rex Server `>= 0.1.0-preview.27` `env` keep-rule detection.
@@ -28,13 +29,15 @@ omp -e /path/to/omp-rex
 
 ## Managed Companion Panes (`rex_pane`)
 
-When running inside Rex, `omp-rex` registers a single `rex_pane` tool with seven actions:
+When running inside Rex, `omp-rex` registers a single `rex_pane` tool with nine actions:
 
 | Action | Allowed targets | What it does |
 | --- | --- | --- |
 | `spawn` | *(creates new)* | Opens a labeled split (`split-right`, `split-below`, `split-left`, `split-above`), new `window`, or `float` pane anchored to your OMP pane (`keepOpen: true` by default so output stays readable). Tracks it as `owned`. |
+| `worker` | *(creates owned `omp` pane)* | **Visible `omp` Pane Worker:** Spawns a visible `omp` pane directly (`shell: "none"`) with `prompt`, `mode` (`"interactive"` default, stays open for follow-ups and status waits; or `"print"`, runs `omp -p` and exits), optional `model`, `thinking`, `approvalMode`, `noSession`, `maxTime`, `maxCost`, `placement`, `ratio`, `focus`, and `wakeOnFail`. Set `wait: true` (with optional `waitFor`, `stopOnBlocked`, `closeOnExit`, `timeoutSeconds`, `includeOutput`, `lines`) to block until completion while surfacing blocked alerts without stealing focus. |
+| `agents` | *(session or server scan)* | **Agent Radar:** Queries Rex OSC 7501 `program_status` across terminal panes (`scope`: `"session"` default or `"server"`; `state`: `"all"` default, `"blocked"`, `"working"`, `"done"`, `"error"`, `"idle"`; `includeSelf`: `false` default). Sorts `blocked` and `error` agents first with `/rex focus` hints and never steals focus. |
 | `handoff` | *(spawns temporary floating pane)* | Opens a focused floating Rex pane for human-in-the-loop tasks (`git rebase -i`, MFA/Duo SSH, interactive debugger/TUI), notifies the UI with an optional `prompt`, waits via `rex wait --for --json`, captures trailing output, auto-closes on exit `0` by default (keeping open for inspection on non-zero exit or timeout), and refocuses OMP on exit or close (leaving focus on the floating pane on timeout/abort). |
-| `wait` | `owned` or `watched` | Blocks on a tracked pane's child exit via `rex wait --for --json` (returning immediately if already exited) and returns exit status plus optional trailing output. |
+| `wait` | `owned` or `watched` | Status-aware wait (`waitFor`: `"auto"` [default: `"status"` for interactive workers, `"exit"` otherwise], `"exit"`, or `"status"`). Exit waits block via `rex wait --for --json`; status waits stream live OSC 7501 `program_status` transitions (`stopOnBlocked: true` returns early on `blocked`; `closeOnExit: true` auto-closes owned panes on exit `0` or `status=done`). Returns outcome plus optional trailing output. |
 | `list` | Tracked panes | Lists owned and watched panes with live foreground process, exit code, and listening ports. Pass `includeSessionBlocks: true` to discover untracked sibling terminal panes in the same Rex session. |
 | `read` | `owned` or `watched` | Captures clean wrapped-and-trimmed output (`rex capture --trim --unwrap`), sliced to the trailing N lines (default `200`, max `2000`), with live process/cwd/ports metadata. |
 | `send` | `owned`, or `watched` with `--writable` | Sends literal `text` (`rex send`) and/or `keys` (`rex send-key`, e.g. `["ctrl+c"]`, `["enter"]`). Refuses read-only watched panes with a hint to run `/rex watch <id> --writable`. |
@@ -60,6 +63,8 @@ All `/rex` commands notify the UI only and are never written to the conversation
 | --- | --- |
 | `/rex` or `/rex status` | Shows `REX_BLOCK`, Rex session ID, Rex server version, watcher state, tracked pane counts, config summary, `resume.trust.omp` rule + kept env + drift check, and live Rex server resume trust status. |
 | `/rex panes` | Lists tracked owned/watched panes and untracked sibling terminal blocks in the current Rex session. |
+| `/rex agents [--all] [--blocked] [--self]` | Scans agents reporting OSC 7501 status in the current session (or across all Rex sessions with `--all`), optionally filtered to `--blocked` or including the current pane (`--self`). Warns when any agent is `blocked` or `error` without stealing focus. |
+| `/rex focus <target>` | Focuses a tracked pane, current-session sibling block (by label, short ID, or full ID), or cross-session `block:...` ID in Rex. |
 | `/rex watch <target> [--writable\|--readonly] [--wake\|--no-wake]` | Attaches a sibling terminal block, updates flags on an already-watched pane, or toggles `--wake`/`--no-wake` on an owned pane. Omitted flags preserve existing settings. |
 | `/rex unwatch <target>` | Detaches a watched pane without closing it. |
 | `/rex clean` | Closes all live **owned** companion panes while leaving watched panes untouched. |
@@ -120,7 +125,7 @@ Optional config at `~/.omp/agent/omp-rex/config.json` (or `$PI_CODING_AGENT_DIR/
 | `sessionContext` | `true` | Injects `REX_BLOCK`, session topology, tracked panes, untracked siblings, and unread pane events into interactive turns. |
 | `closeOwnedOnExit` | `false` | When `true`, closes live `owned` companion panes on clean OMP shutdown (never closes watched panes). |
 | `defaultPlacement` | `"split-right"` | Default placement for `rex_pane` `spawn`: `split-right`, `split-below`, `split-left`, `split-above`, `window`, or `float`. |
-| `captureMaxLines` | `200` | Default trailing line limit for `rex_pane` `read`/`handoff`/`wait` (clamped `1..2000`). |
+| `captureMaxLines` | `200` | Default trailing line limit for `rex_pane` `read`/`handoff`/`wait`/`worker` (clamped `1..2000`). |
 | `wakeCooldownMs` | `3000` | Per-pane minimum interval in ms between opt-in failure wake messages (clamped `0..300000`). |
 | `autoRename` | `"block"` | Syncs OMP's session title to Rex: `"block"` renames only this OMP pane (`rex block rename`), `"session"` renames the Rex session (`rex session rename`), and `"off"` disables auto-renaming. |
 
