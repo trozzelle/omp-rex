@@ -1,9 +1,90 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_CONFIG } from "../src/config.ts";
-import { createPaneRegistry } from "../src/pane-registry.ts";
+import { createPaneRegistry, type PaneRegistry } from "../src/pane-registry.ts";
+import { IDLE_SETTLE_MS } from "../src/pane-wait.ts";
+import { createPaneWatcher, type BlockEventListener } from "../src/pane-watcher.ts";
 import { createRexPaneTool } from "../src/rex-pane-tool.ts";
-import { createRexClient } from "../src/rex.ts";
+import { REX_TERMINAL_CREATOR, createRexClient, type RexClient } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
+import { blockClosedLine, blockEventLine, flushAsync } from "./helpers.ts";
+
+/** Event tap for tests that never wait on status. */
+const noEventTap = (): (() => void) => () => {};
+/** Status sink for tests whose probes need not reach a watcher. */
+const noProbeSink = (): void => {};
+
+interface FakeTimer {
+	readonly fn: () => void;
+	readonly delayMs: number;
+	cleared: boolean;
+}
+
+function createFakeTimers() {
+	const all: FakeTimer[] = [];
+	const pending = (delayMs: number): FakeTimer[] =>
+		all.filter((t) => !t.cleared && t.delayMs === delayMs);
+	return {
+		setTimer(fn: () => void, delayMs: number): unknown {
+			all.push({ fn, delayMs, cleared: false });
+			return all.length - 1;
+		},
+		clearTimer(handle: unknown): void {
+			const timer = all[handle as number];
+			if (timer) timer.cleared = true;
+		},
+		pending,
+		fire(delayMs: number): void {
+			const timer = pending(delayMs)[0];
+			if (!timer) throw new Error(`no pending ${delayMs}ms timer`);
+			timer.cleared = true;
+			timer.fn();
+		},
+	};
+}
+
+/** A real PaneWatcher on the first event stream, counting the tool's live block subscriptions. */
+function createWatcherHarness(
+	rex: RexClient,
+	registry: PaneRegistry,
+	hooks: {
+		readonly notify?: (msg: string, level: string) => void;
+		readonly onBlocksClosed?: (ids: readonly string[]) => void;
+	} = {},
+) {
+	const reconnectTimers = createFakeTimers();
+	const watcher = createPaneWatcher({
+		rex,
+		registry,
+		wakeCooldownMs: 0,
+		notify: hooks.notify ?? (() => {}),
+		wake: () => {},
+		persist: () => {},
+		onBlocksClosed: hooks.onBlocksClosed,
+		setTimer: reconnectTimers.setTimer,
+		clearTimer: reconnectTimers.clearTimer,
+	});
+	watcher.setSessionId("session:s1");
+	watcher.sync();
+	let live = 0;
+	return {
+		watcher,
+		reconnectTimers,
+		suppressBlockEvents: watcher.suppressBlockEvents,
+		subscribeBlockEvents(blockId: string, listener: BlockEventListener): () => void {
+			live++;
+			const unsubscribe = watcher.subscribeBlockEvents(blockId, listener);
+			let active = true;
+			return () => {
+				if (active) {
+					active = false;
+					live--;
+				}
+				unsubscribe();
+			};
+		},
+		liveSubscriptions: () => live,
+	};
+}
 
 describe("rex_pane tool", () => {
 	test("spawns, lists, reads (with truncation + meta), sends, and closes owned pane", async () => {
@@ -71,6 +152,8 @@ describe("rex_pane tool", () => {
 			registry,
 			config: DEFAULT_CONFIG,
 			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
 			resolveSessionId: async () => "session:s1",
 			onRegistryChanged: () => {
 				changedCount++;
@@ -147,6 +230,8 @@ describe("rex_pane tool", () => {
 			registry,
 			config: DEFAULT_CONFIG,
 			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
 			resolveSessionId: async () => "session:s1",
 			onRegistryChanged: () => {},
 		});
@@ -202,6 +287,8 @@ describe("rex_pane tool", () => {
 			registry,
 			config: DEFAULT_CONFIG,
 			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
 			resolveSessionId: async () => "session:s1",
 			onRegistryChanged: () => {},
 		});
@@ -276,6 +363,8 @@ describe("rex_pane tool", () => {
 			registry,
 			config: DEFAULT_CONFIG,
 			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
 			resolveSessionId: async () => "session:s1",
 			onRegistryChanged: () => {},
 		});
@@ -336,6 +425,8 @@ describe("rex_pane tool", () => {
 			registry,
 			config: DEFAULT_CONFIG,
 			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
 			resolveSessionId: async () => "session:s1",
 			onRegistryChanged: () => {},
 			notify: (msg, level) => notes.push({ msg, level }),
@@ -390,6 +481,8 @@ describe("rex_pane tool", () => {
 			registry,
 			config: DEFAULT_CONFIG,
 			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
 			resolveSessionId: async () => "session:s1",
 			onRegistryChanged: () => {},
 		});
@@ -427,6 +520,8 @@ describe("rex_pane tool", () => {
 			registry,
 			config: DEFAULT_CONFIG,
 			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
 			resolveSessionId: async () => "session:s1",
 			onRegistryChanged: () => {},
 		});
@@ -487,6 +582,8 @@ describe("rex_pane tool", () => {
 			registry,
 			config: DEFAULT_CONFIG,
 			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
 			resolveSessionId: async () => "session:s1",
 			onRegistryChanged: () => {},
 			onBlocksClosed: (ids) => closedCallbacks.push([...ids]),
@@ -598,6 +695,8 @@ describe("rex_pane tool", () => {
 			registry,
 			config: DEFAULT_CONFIG,
 			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
 			resolveSessionId: async () => "session:s1",
 			onRegistryChanged: () => {},
 			onBlocksClosed: (ids) => closedCallbacks.push([...ids]),
@@ -708,6 +807,8 @@ describe("rex_pane tool", () => {
 			registry,
 			config: DEFAULT_CONFIG,
 			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
 			resolveSessionId: async () => "session:s1",
 			onRegistryChanged: () => {},
 			notify: (msg) => notifications.push(msg),
@@ -798,6 +899,8 @@ describe("rex_pane tool", () => {
 			registry,
 			config: DEFAULT_CONFIG,
 			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
 			resolveSessionId: async () => "session:s1",
 			onRegistryChanged: () => {},
 			notify: (msg) => notifications.push(msg),
@@ -901,5 +1004,1487 @@ describe("rex_pane tool", () => {
 				})
 			).isError,
 		).toBe(true);
+	});
+
+	test("agents action scans session and server scopes, filters by state/includeSelf, and validates inputs", async () => {
+		const fixedNow = Date.parse("2026-12-02T12:00:30.000Z");
+		let sessionResolved: string | null = "session:s1";
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "ls" && args[1] === "--json") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							sessions: [
+								{ session_id: "session:s1", label: "main" },
+								{ session_id: "session:s2", label: "backend" },
+							],
+						}),
+					};
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					const sid = args[2];
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: sid,
+							label: sid === "session:s1" ? "main" : "backend",
+							windows: [{ window_id: "win:1" }],
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					const sid = args[args.indexOf("-s") + 1];
+					if (sid === "session:s1") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								blocks: [
+									{
+										block_id: "block:self",
+										label: "coordinator",
+										creator_name: "com.superlogical.terminal",
+										flavor: "com.superlogical.terminal.shell",
+										placement: "placed",
+									},
+									{
+										block_id: "block:01a2-wrk001",
+										label: "refactor-worker",
+										creator_name: "com.superlogical.terminal",
+										flavor: "com.superlogical.terminal.shell",
+										placement: "placed",
+									},
+								],
+							}),
+						};
+					}
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:01a2-ext002",
+									label: "api-agent",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				if (args[0] === "api" && args[2] === `${REX_TERMINAL_CREATOR}.program_status`) {
+					const payload = JSON.parse(args[3] ?? "{}");
+					if (payload.block_id === "block:self") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								records: [
+									{
+										id: "",
+										state: "working",
+										app: "omp",
+										title: "Coordinating",
+										updated_at: "2026-12-02T12:00:25.000Z",
+									},
+								],
+							}),
+						};
+					}
+					if (payload.block_id === "block:01a2-wrk001") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								records: [
+									{
+										id: "",
+										state: "blocked",
+										kind: "approval",
+										app: "omp",
+										message: "Approve rm -rf dist",
+										updated_at: "2026-12-02T12:00:20.000Z",
+									},
+								],
+							}),
+						};
+					}
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							records: [
+								{
+									id: "",
+									state: "working",
+									app: "claude",
+									progress: 40,
+									title: "Running migrations",
+									updated_at: "2026-12-02T12:00:15.000Z",
+								},
+							],
+						}),
+					};
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-wrk001",
+			label: "refactor-worker",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: fixedNow - 1000,
+		});
+
+		const tool = createRexPaneTool({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
+			resolveSessionId: async () => sessionResolved,
+			onRegistryChanged: () => {},
+			nowMs: () => fixedNow,
+		});
+
+		// 1. Default session scope excludes self and highlights blocked worker
+		const sessionScan = await tool.execute("ag1", { action: "agents" });
+		expect(sessionScan.isError).toBeFalsy();
+		expect(sessionScan.content[0].text).toContain("BLOCKED(approval)");
+		expect(sessionScan.content[0].text).toContain("worker:interactive");
+		expect(sessionScan.content[0].text).not.toContain("coordinator");
+		expect(sessionScan.details).toMatchObject({
+			action: "agents",
+			scope: "session",
+			state: "all",
+			scannedBlocks: 1,
+			truncated: false,
+			skippedBlocks: 0,
+		});
+		expect((sessionScan.details?.agents as unknown[]).length).toBe(1);
+
+		// 2. includeSelf: true + state: "working" returns self
+		const selfScan = await tool.execute("ag2", {
+			action: "agents",
+			scope: "session",
+			state: "working",
+			includeSelf: true,
+		});
+		expect(selfScan.isError).toBeFalsy();
+		expect(selfScan.content[0].text).toContain("coordinator");
+		expect(selfScan.content[0].text).not.toContain("refactor-worker");
+
+		// 3. Server scope succeeds even when resolveSessionId returns null
+		sessionResolved = null;
+		const serverScan = await tool.execute("ag3", { action: "agents", scope: "server" });
+		expect(serverScan.isError).toBeFalsy();
+		expect(serverScan.content[0].text).toContain("session=main");
+		expect(serverScan.content[0].text).toContain("session=backend");
+		expect(serverScan.details).toMatchObject({
+			action: "agents",
+			scope: "server",
+			state: "all",
+		});
+		expect((serverScan.details?.agents as unknown[]).length).toBe(2);
+
+		// 4. Session scope fails cleanly when resolveSessionId returns null
+		const noSession = await tool.execute("ag4", { action: "agents", scope: "session" });
+		expect(noSession.isError).toBe(true);
+		expect(noSession.content[0].text).toContain("Unable to resolve current Rex session");
+
+		// 5. Invalid agents params rejected
+		expect(
+			(await tool.execute("ag-bad1", { action: "agents", scope: "global" as unknown as "session" }))
+				.isError,
+		).toBe(true);
+		expect(
+			(await tool.execute("ag-bad2", { action: "agents", state: "crashed" as unknown as "all" }))
+				.isError,
+		).toBe(true);
+		expect(
+			(await tool.execute("ag-bad3", { action: "agents", includeSelf: "yes" as unknown as boolean }))
+				.isError,
+		).toBe(true);
+	});
+
+	test("worker action spawns non-blocking interactive omp workers with unique labels, flags, and validation", async () => {
+		let splitCalls = 0;
+		let serverStatus: { rex_version: string; api_revision: number } | null = {
+			rex_version: "0.1.0-preview.26",
+			api_revision: 25,
+		};
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "split") {
+					splitCalls++;
+					return {
+						ok: true,
+						stdout: JSON.stringify({ block_ids: [`block:01a2-wkr00${splitCalls}`] }),
+					};
+				}
+				if (args[0] === "server" && args[1] === "status") {
+					return serverStatus
+						? { ok: true, stdout: JSON.stringify(serverStatus) }
+						: { ok: false, error: "rex_server_unreachable" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		const registry = createPaneRegistry("block:self");
+		let registryChanges = 0;
+		const tool = createRexPaneTool({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
+			ompBinPath: "/usr/local/bin/omp",
+			env: { OMP_PROFILE: "work", ANTHROPIC_API_KEY: "sk-secret", PI_PROFILE: "" },
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {
+				registryChanges++;
+			},
+			nowMs: () => 5000,
+		});
+
+		const w1 = await tool.execute(
+			"wk1",
+			{
+				action: "worker",
+				prompt: "Fix failing unit tests",
+				model: "claude-sonnet-4",
+				thinking: "high",
+				approvalMode: "write",
+				noSession: true,
+				maxTime: "10m",
+				maxCost: 2.5,
+				wakeOnFail: true,
+			},
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(w1.isError).toBeFalsy();
+		expect(w1.content[0].text).toContain("Spawned visible omp worker");
+		expect(w1.content[0].text).toContain("mode=interactive");
+		expect(w1.content[0].text).toContain('Use rex_pane wait/read/send/close with target "omp-worker"');
+		expect(w1.details).toEqual({
+			action: "worker",
+			blockId: "block:01a2-wkr001",
+			label: "omp-worker",
+			mode: "interactive",
+			placement: "split-right",
+			waited: false,
+		});
+		expect(registryChanges).toBe(1);
+
+		const entry1 = registry.get("block:01a2-wkr001");
+		expect(entry1?.role).toBe("owned");
+		expect(entry1?.workerMode).toBe("interactive");
+		expect(entry1?.wakeOnFail).toBe(true);
+		expect(entry1?.command).toEqual([
+			"/usr/local/bin/omp",
+			"--model=claude-sonnet-4",
+			"--thinking=high",
+			"--approval-mode=write",
+			"--no-session",
+			"--max-time=10m",
+			"--max-cost=2.5",
+			"--",
+			"Fix failing unit tests",
+		]);
+
+		// Login shell (provider credentials and PATH), argv intact, omp profile forwarded,
+		// secrets never put on the command line; no --keep-open for interactive, no focus
+		const splitCall = proc.calls.find((c) => c.args[0] === "split");
+		expect(splitCall?.args).not.toContain("--shell=none");
+		expect(splitCall?.args).not.toContain("--interactive");
+		expect(splitCall?.args.filter((a) => a.startsWith("--env="))).toEqual(["--env=OMP_PROFILE=work"]);
+		expect(splitCall?.args.slice(-3)).toEqual(["--max-cost=2.5", "--", "Fix failing unit tests"]);
+		expect(splitCall?.args).not.toContain("--keep-open");
+		expect(proc.calls.some((c) => c.args[0] === "block" && c.args[1] === "focus")).toBe(false);
+
+		// Rex 0.1.0-preview.25 rejects `--env`: the worker still spawns, without the profile, and says so
+		serverStatus = { rex_version: "0.1.0-preview.25", api_revision: 24 };
+		const w2 = await tool.execute(
+			"wk2",
+			{ action: "worker", prompt: "Audit docs" },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(w2.isError).toBeFalsy();
+		expect(w2.details).toMatchObject({ label: "omp-worker-2", waited: false });
+		const oldSplit = proc.calls.filter((c) => c.args[0] === "split")[1];
+		expect(oldSplit?.args.some((a) => a.startsWith("--env"))).toBe(false);
+		expect(w2.content[0].text).toContain(
+			"warning: OMP_PROFILE not forwarded: Rex 0.1.0-preview.25 does not support --env (needs 0.1.0-preview.26 or newer)",
+		);
+
+		// An unknown server version is treated the same way
+		serverStatus = null;
+		const w3 = await tool.execute("wk3", { action: "worker", prompt: "Lint" }, undefined, undefined, {
+			cwd: "/repo",
+		});
+		expect(w3.isError).toBeFalsy();
+		expect(proc.calls.filter((c) => c.args[0] === "split")[2]?.args.some((a) => a.startsWith("--env"))).toBe(
+			false,
+		);
+		expect(w3.content[0].text).toContain(
+			"OMP_PROFILE not forwarded: could not check the Rex version (rex_server_unreachable)",
+		);
+
+		// Validation errors
+		expect((await tool.execute("wk-e1", { action: "worker", prompt: "   " })).isError).toBe(true);
+		expect(
+			(await tool.execute("wk-e2", { action: "worker", prompt: "hi", mode: "batch" as unknown as "print" }))
+				.isError,
+		).toBe(true);
+		expect(
+			(await tool.execute("wk-e3", { action: "worker", prompt: "hi", thinking: "turbo" as unknown as "high" }))
+				.isError,
+		).toBe(true);
+		expect(
+			(await tool.execute("wk-e4", { action: "worker", prompt: "hi", maxCost: -1 })).isError,
+		).toBe(true);
+		expect(
+			(await tool.execute("wk-e5", { action: "worker", prompt: "hi", wait: "yes" as unknown as boolean }))
+				.isError,
+		).toBe(true);
+	});
+
+	test("worker action in print mode with wait=true awaits exit, captures output, and auto-closes only on exit 0", async () => {
+		let exitCodeToReturn = 0;
+		let n = 0;
+		const closed: string[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "split") {
+					return { ok: true, stdout: JSON.stringify({ block_ids: [`block:01a2-prt00${++n}`] }) };
+				}
+				if (args[0] === "wait") {
+					return exitCodeToReturn === 0
+						? { ok: true, stdout: JSON.stringify({ exit_code: 0 }) }
+						: {
+								ok: false,
+								exitCode: exitCodeToReturn,
+								error: `exit status ${exitCodeToReturn}`,
+								stdout: JSON.stringify({
+									exit_code: exitCodeToReturn,
+									error: `exit status ${exitCodeToReturn}`,
+								}),
+							};
+				}
+				if (args[0] === "capture") {
+					return { ok: true, stdout: "print worker output\n" };
+				}
+				if (args[0] === "block" && args[1] === "close") {
+					closed.push(...args.slice(2));
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		const registry = createPaneRegistry("block:self");
+		const tool = createRexPaneTool({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
+			ompBinPath: "/usr/local/bin/omp",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		});
+
+		const okPrint = await tool.execute(
+			"wp1",
+			{
+				action: "worker",
+				mode: "print",
+				prompt: "Summarize git diff",
+				label: "diff-worker",
+				wait: true,
+				closeOnExit: true,
+			},
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(okPrint.isError).toBeFalsy();
+		expect(okPrint.content[0].text).toContain("print worker output");
+		expect(okPrint.details).toMatchObject({
+			action: "worker",
+			mode: "print",
+			waited: true,
+			waitFor: "exit",
+			outcome: "exited",
+			exitCode: 0,
+			closed: true,
+		});
+		expect(closed).toEqual(["block:01a2-prt001"]);
+		expect(registry.has("block:01a2-prt001")).toBe(false);
+
+		// Verify print worker spawned with -p and --keep-open
+		const firstSplit = proc.calls.find((c) => c.args[0] === "split");
+		expect(firstSplit?.args).toContain("--keep-open");
+		expect(firstSplit?.args).toContain("-p");
+
+		// Non-zero exit with closeOnExit: true keeps pane open for inspection
+		closed.length = 0;
+		exitCodeToReturn = 1;
+		const failPrint = await tool.execute(
+			"wp2",
+			{
+				action: "worker",
+				mode: "print",
+				prompt: "Run failing check",
+				wait: true,
+				closeOnExit: true,
+			},
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(failPrint.isError).toBeFalsy();
+		expect(failPrint.details).toMatchObject({
+			action: "worker",
+			mode: "print",
+			waited: true,
+			waitFor: "exit",
+			outcome: "exited",
+			exitCode: 1,
+			closed: false,
+		});
+		expect(closed).toEqual([]);
+		expect(registry.has("block:01a2-prt002")).toBe(true);
+	});
+
+	test("worker action in interactive mode with wait=true ignores child status records, resolves on root done, and auto-closes", async () => {
+		const listeners = new Map<string, Set<BlockEventListener>>();
+		const closed: string[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "split") {
+					return { ok: true, stdout: JSON.stringify({ block_ids: ["block:01a2-int001"] }) };
+				}
+				if (args[0] === "api" && args[2] === `${REX_TERMINAL_CREATOR}.program_status`) {
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				if (args[0] === "capture") {
+					return { ok: true, stdout: "Interactive worker finished cleanly\n" };
+				}
+				if (args[0] === "block" && args[1] === "close") {
+					closed.push(...args.slice(2));
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		const registry = createPaneRegistry("block:self");
+		const tool = createRexPaneTool({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ompBinPath: "/usr/local/bin/omp",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			subscribeBlockEvents: (blockId, listener) => {
+				let set = listeners.get(blockId);
+				if (!set) {
+					set = new Set();
+					listeners.set(blockId, set);
+				}
+				set.add(listener);
+				return () => {
+					set?.delete(listener);
+				};
+			},
+			recordProbedStatus: noProbeSink,
+		});
+
+		const waitPromise = tool.execute(
+			"wi1",
+			{
+				action: "worker",
+				mode: "interactive",
+				prompt: "Refactor auth module",
+				label: "auth-worker",
+				wait: true,
+				closeOnExit: true,
+			},
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+
+		await flushAsync();
+		const blockListeners = listeners.get("block:01a2-int001");
+		expect(blockListeners?.size).toBe(1);
+
+		// Child record with state=done MUST be ignored
+		let settledEarly = false;
+		void waitPromise.then(() => {
+			settledEarly = true;
+		});
+		for (const cb of blockListeners ?? []) {
+			cb({
+				kind: "program_status_changed",
+				blockId: "block:01a2-int001",
+				root: false,
+				status: { id: "subtask-1", state: "done", message: "subtask finished" },
+			});
+		}
+		await flushAsync();
+		expect(settledEarly).toBe(false);
+
+		// Root record with state=done resolves the wait and auto-closes owned pane
+		for (const cb of blockListeners ?? []) {
+			cb({
+				kind: "program_status_changed",
+				blockId: "block:01a2-int001",
+				root: true,
+				status: { state: "done", message: "Auth refactor complete" },
+			});
+		}
+
+		const res = await waitPromise;
+		expect(res.isError).toBeFalsy();
+		expect(res.content[0].text).toContain("status=done");
+		expect(res.content[0].text).toContain("Auth refactor complete");
+		expect(res.content[0].text).toContain("Interactive worker finished cleanly");
+		expect(res.details).toMatchObject({
+			action: "worker",
+			mode: "interactive",
+			waited: true,
+			waitFor: "status",
+			outcome: "status_done",
+			closed: true,
+		});
+		expect(closed).toEqual(["block:01a2-int001"]);
+		expect(registry.has("block:01a2-int001")).toBe(false);
+		expect(listeners.get("block:01a2-int001")?.size).toBe(0);
+	});
+
+	test("wait auto-mode settles from a fresh initial probe or live watcher status, and print workers wait on exit", async () => {
+		let initialRoot: Record<string, unknown> | null = {
+			id: "",
+			state: "done",
+			app: "omp",
+			message: "Already finished",
+			updated_at: "2026-12-02T12:00:10.000Z",
+		};
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "api" && args[2] === `${REX_TERMINAL_CREATOR}.program_status`) {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ records: initialRoot ? [initialRoot] : [] }),
+					};
+				}
+				if (args[0] === "capture") {
+					return { ok: true, stdout: "fast output\n" };
+				}
+				if (args[0] === "wait") {
+					return { ok: true, stdout: JSON.stringify({ exit_code: 0 }) };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		const registry = createPaneRegistry("block:self");
+		for (const [blockId, label, workerMode] of [
+			["block:01a2-fst001", "fast-worker", "interactive"],
+			["block:01a2-err002", "err-worker", "interactive"],
+			["block:01a2-prt003", "print-worker", "print"],
+		] as const) {
+			registry.addOwned({ blockId, label, placement: "split-right", workerMode, createdAt: 1 });
+		}
+		const rex = createRexClient({ processPort: proc });
+		const harness = createWatcherHarness(rex, registry);
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => harness.watcher.sync(),
+			suppressBlockEvents: harness.suppressBlockEvents,
+			subscribeBlockEvents: harness.subscribeBlockEvents,
+			recordProbedStatus: harness.watcher.recordProbedStatus,
+		});
+
+		// 1. Fast-finishing interactive worker settles immediately from the initial probe
+		const fastRes = await tool.execute("wf1", { action: "wait", target: "fast-worker" });
+		expect(fastRes.isError).toBeFalsy();
+		expect(fastRes.details).toMatchObject({ waitFor: "status", outcome: "status_done", closed: false });
+		expect(harness.liveSubscriptions()).toBe(0);
+		expect(registry.get("block:01a2-fst001")?.programStatus?.state).toBe("done");
+		expect(registry.drainUnreadEvents()).toEqual([]);
+
+		// 2. Live root error from the watcher stream settles the wait without unread events
+		initialRoot = null;
+		const errPromise = tool.execute("wf2", { action: "wait", target: "err-worker" });
+		await flushAsync();
+		expect(harness.liveSubscriptions()).toBe(1);
+		proc.eventStreams[0].emitLine(
+			blockEventLine("block:01a2-err002", "program_status_changed", {
+				id: "",
+				record: { state: "error", message: "API quota exceeded" },
+			}),
+		);
+		const errRes = await errPromise;
+		expect(errRes.isError).toBeFalsy();
+		expect(errRes.content[0].text).toContain("status=error");
+		expect(errRes.content[0].text).toContain("API quota exceeded");
+		expect(errRes.details).toMatchObject({ waitFor: "status", outcome: "status_error", closed: false });
+		expect(harness.liveSubscriptions()).toBe(0);
+		expect(registry.get("block:01a2-err002")?.programStatus?.state).toBe("error");
+		expect(registry.drainUnreadEvents()).toEqual([]);
+
+		// 3. Print worker with waitFor="auto" uses exit wait
+		const printWait = await tool.execute("wf3", { action: "wait", target: "print-worker" });
+		expect(printWait.isError).toBeFalsy();
+		expect(printWait.details).toMatchObject({ waitFor: "exit", outcome: "exited", exitCode: 0 });
+		harness.watcher.stop();
+	});
+
+	test("send records dispatch timestamp and stale-status guard ignores pre-send snapshots until live or fresh status arrives", async () => {
+		let currentNow = Date.parse("2026-12-02T12:00:05.000Z");
+		let probeStatus: Record<string, unknown> | null = {
+			id: "",
+			state: "done",
+			message: "Turn 1 done",
+			updated_at: "2026-12-02T12:00:00.000Z",
+		};
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "send") return { ok: true, stdout: "" };
+				if (args[0] === "api" && args[2] === `${REX_TERMINAL_CREATOR}.program_status`) {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ records: probeStatus ? [probeStatus] : [] }),
+					};
+				}
+				if (args[0] === "capture") return { ok: true, stdout: "Turn 2 complete\n" };
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-snd001",
+			label: "worker-a",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: Date.parse("2026-12-02T11:59:00.000Z"),
+		});
+		registry.recordProgramStatus(
+			"block:01a2-snd001",
+			{ state: "done", message: "Turn 1 done", updatedAt: "2026-12-02T12:00:00.000Z" },
+			Date.parse("2026-12-02T12:00:00.000Z"),
+		);
+
+		const rex = createRexClient({ processPort: proc });
+		const harness = createWatcherHarness(rex, registry);
+		const stream = proc.eventStreams[0];
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			suppressBlockEvents: harness.suppressBlockEvents,
+			subscribeBlockEvents: harness.subscribeBlockEvents,
+			recordProbedStatus: harness.watcher.recordProbedStatus,
+			nowMs: () => currentNow,
+		});
+
+		// Send follow-up prompt -> records lastDispatchedAt & lastDispatchedStatusAt
+		const sent = await tool.execute("sd1", {
+			action: "send",
+			target: "worker-a",
+			text: "Now update README\n",
+		});
+		expect(sent.isError).toBeFalsy();
+		expect(registry.get("block:01a2-snd001")?.lastDispatchedAt).toBe(currentNow);
+		expect(registry.get("block:01a2-snd001")?.lastDispatchedStatusAt).toBe(
+			"2026-12-02T12:00:00.000Z",
+		);
+
+		// 1. Stale initial probe (matching lastDispatchedStatusAt) must NOT settle wait
+		const wait1 = tool.execute("sd-w1", { action: "wait", target: "worker-a" });
+		let settled1 = false;
+		void wait1.then(() => {
+			settled1 = true;
+		});
+		await flushAsync();
+		expect(settled1).toBe(false);
+
+		// Live done event settles wait1
+		stream.emitLine(
+			blockEventLine("block:01a2-snd001", "program_status_changed", {
+				id: "",
+				record: {
+					state: "done",
+					message: "Turn 2 done",
+					updated_at: "2026-12-02T12:00:12.000Z",
+				},
+			}),
+		);
+		const res1 = await wait1;
+		expect(res1.isError).toBeFalsy();
+		expect(res1.content[0].text).toContain("Turn 2 done");
+
+		// 2. Timestamp-less initial snapshot after a new send is also treated as stale
+		currentNow = Date.parse("2026-12-02T12:00:20.000Z");
+		await tool.execute("sd2", { action: "send", target: "worker-a", keys: ["enter"] });
+		probeStatus = { id: "", state: "done", message: "No timestamp" };
+		const wait2 = tool.execute("sd-w2", { action: "wait", target: "worker-a" });
+		let settled2 = false;
+		void wait2.then(() => {
+			settled2 = true;
+		});
+		await flushAsync();
+		expect(settled2).toBe(false);
+
+		stream.emitLine(
+			blockEventLine("block:01a2-snd001", "program_status_changed", {
+				id: "",
+				record: { state: "done", message: "Turn 3 done" },
+			}),
+		);
+		const res2 = await wait2;
+		expect(res2.isError).toBeFalsy();
+		expect(res2.content[0].text).toContain("Turn 3 done");
+
+		// 3. Fresh post-dispatch initial probe settles immediately
+		probeStatus = {
+			id: "",
+			state: "done",
+			message: "Turn 3 fast snapshot",
+			updated_at: "2026-12-02T12:00:25.000Z",
+		};
+		const res3 = await tool.execute("sd-w3", { action: "wait", target: "worker-a" });
+		expect(res3.isError).toBeFalsy();
+		expect(res3.content[0].text).toContain("Turn 3 fast snapshot");
+		harness.watcher.stop();
+	});
+
+	test("status wait coordinates with PaneWatcher for stopOnBlocked=false vs true without stealing focus", async () => {
+		const notifications: Array<{ msg: string; level: string }> = [];
+		const focused: string[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "api" && args[2] === `${REX_TERMINAL_CREATOR}.program_status`) {
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				if (args[0] === "block" && args[1] === "focus") {
+					focused.push(args[2]);
+					return { ok: true, stdout: "" };
+				}
+				if (args[0] === "capture") {
+					return { ok: true, stdout: "worker output\n" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-blk001",
+			label: "guarded",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: 1,
+		});
+		const harness = createWatcherHarness(rex, registry, {
+			notify: (msg, level) => notifications.push({ msg, level }),
+		});
+		const stream = proc.eventStreams[0];
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => harness.watcher.sync(),
+			suppressBlockEvents: harness.suppressBlockEvents,
+			subscribeBlockEvents: harness.subscribeBlockEvents,
+			recordProbedStatus: harness.watcher.recordProbedStatus,
+		});
+
+		// 1. stopOnBlocked: false -> blocked alert surfaces via watcher without resolving wait or stealing focus
+		const waitKeepGoing = tool.execute("sb1", {
+			action: "wait",
+			target: "guarded",
+			stopOnBlocked: false,
+		});
+		let settled1 = false;
+		void waitKeepGoing.then(() => {
+			settled1 = true;
+		});
+		await flushAsync();
+
+		stream.emitLine(
+			blockEventLine("block:01a2-blk001", "program_status_changed", {
+				id: "",
+				record: { state: "blocked", kind: "approval", message: "Needs shell permission" },
+			}),
+		);
+		await flushAsync();
+		expect(settled1).toBe(false);
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0].level).toBe("warning");
+		expect(notifications[0].msg).toContain("blocked(approval)");
+		expect(notifications[0].msg).toContain("/rex focus blk001");
+		expect(focused).toEqual([]);
+
+		// Subsequent done settles wait without emitting duplicate watcher finish notification
+		stream.emitLine(
+			blockEventLine("block:01a2-blk001", "program_status_changed", {
+				id: "",
+				record: { state: "done", message: "Completed after approval" },
+			}),
+		);
+		const res1 = await waitKeepGoing;
+		expect(res1.isError).toBeFalsy();
+		expect(res1.details).toMatchObject({ waitFor: "status", outcome: "status_done" });
+		expect(notifications).toHaveLength(1);
+		expect(registry.drainUnreadEvents()).toEqual([]);
+
+		// 2. stopOnBlocked: true -> immediately returns outcome="status_blocked", suppresses watcher alert, never steals focus
+		notifications.length = 0;
+		const waitStop = tool.execute("sb2", {
+			action: "wait",
+			target: "guarded",
+			stopOnBlocked: true,
+		});
+		await flushAsync();
+
+		stream.emitLine(
+			blockEventLine("block:01a2-blk001", "program_status_changed", {
+				id: "",
+				record: { state: "blocked", kind: "input", message: "Choose target environment" },
+			}),
+		);
+		const res2 = await waitStop;
+		expect(res2.isError).toBeFalsy();
+		expect(res2.content[0].text).toContain("blocked(input)");
+		expect(res2.content[0].text).toContain("Choose target environment");
+		expect(res2.content[0].text).toContain("/rex focus blk001");
+		expect(res2.details).toMatchObject({
+			waitFor: "status",
+			outcome: "status_blocked",
+			closed: false,
+			status: { state: "blocked", kind: "input", message: "Choose target environment" },
+		});
+		expect(notifications).toEqual([]);
+		expect(focused).toEqual([]);
+		expect(registry.drainUnreadEvents()).toEqual([]);
+		expect(harness.liveSubscriptions()).toBe(0);
+
+		harness.watcher.stop();
+	});
+
+	test("exit waits keep blocked and error alerts, wakes, and unread events from the watcher", async () => {
+		const notifications: Array<{ msg: string; level: string }> = [];
+		const wakes: string[] = [];
+		let finishWait: ((res: { ok: true; stdout: string }) => void) | null = null;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "wait") {
+					const { promise, resolve } = Promise.withResolvers<{ ok: true; stdout: string }>();
+					finishWait = resolve;
+					return promise;
+				}
+				if (args[0] === "capture") return { ok: true, stdout: "print output\n" };
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-ext001",
+			label: "printer",
+			placement: "split-right",
+			workerMode: "print",
+			wakeOnFail: true,
+			createdAt: 1,
+		});
+		const watcher = createPaneWatcher({
+			rex,
+			registry,
+			wakeCooldownMs: 0,
+			notify: (msg, level) => notifications.push({ msg, level }),
+			wake: (p) => wakes.push(p.reason),
+			persist: () => {},
+		});
+		watcher.setSessionId("session:s1");
+		watcher.sync();
+		const stream = proc.eventStreams[0];
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => watcher.sync(),
+			suppressBlockEvents: watcher.suppressBlockEvents,
+			subscribeBlockEvents: watcher.subscribeBlockEvents,
+			recordProbedStatus: watcher.recordProbedStatus,
+		});
+
+		const waiting = tool.execute("ew1", { action: "wait", target: "printer", timeoutSeconds: 3600 });
+		await flushAsync();
+		expect(finishWait).not.toBeNull();
+
+		stream.emitLine(
+			blockEventLine("block:01a2-ext001", "program_status_changed", {
+				id: "",
+				record: { state: "blocked", kind: "permission", message: "Allow bash?" },
+			}),
+		);
+		stream.emitLine(
+			blockEventLine("block:01a2-ext001", "program_status_changed", {
+				id: "",
+				record: { state: "error", message: "Provider rejected request" },
+			}),
+		);
+		await flushAsync();
+		expect(notifications).toEqual([
+			{
+				level: "warning",
+				msg: 'Rex pane "printer" [ext001] blocked(permission): Allow bash?. Use /rex focus ext001 to inspect.',
+			},
+			{ level: "warning", msg: 'Rex pane "printer" [ext001] status: error (Provider rejected request).' },
+		]);
+		expect(wakes).toEqual(["reported error status (Provider rejected request)"]);
+		expect(registry.drainUnreadEvents().map((e) => e.event.summary)).toEqual([
+			"printer [ext001] status=blocked(permission): Allow bash?",
+			"printer [ext001] status=error: Provider rejected request",
+		]);
+
+		finishWait!({ ok: true, stdout: JSON.stringify({ exit_code: 1 }) });
+		const res = await waiting;
+		expect(res.details).toMatchObject({ waitFor: "exit", outcome: "exited", exitCode: 1 });
+		// The exit itself is reported by the wait, not toasted again
+		expect(notifications).toHaveLength(2);
+		watcher.stop();
+	});
+
+	test("status wait handles child_exited, block_closed, fake-timer timeout, AbortSignal, watched closeOnExit rejection, and schema fields", async () => {
+		const timers = createFakeTimers();
+		const closed: string[] = [];
+		const closedCallbacks: string[][] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "api" && args[2] === `${REX_TERMINAL_CREATOR}.program_status`) {
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				if (args[0] === "capture") {
+					return { ok: true, stdout: "tail line\n" };
+				}
+				if (args[0] === "block" && args[1] === "close") {
+					closed.push(...args.slice(2));
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		const registry = createPaneRegistry("block:self");
+		for (const [blockId, label] of [
+			["block:01a2-stx001", "exit-w"],
+			["block:01a2-stc002", "close-w"],
+			["block:01a2-stt003", "timeout-w"],
+			["block:01a2-sta004", "abort-w"],
+		] as const) {
+			registry.addOwned({ blockId, label, placement: "split-right", workerMode: "interactive", createdAt: 1 });
+		}
+		registry.upsertWatched({
+			blockId: "block:01a2-wat005",
+			label: "watched-pane",
+			createdAt: 5,
+		});
+
+		const rex = createRexClient({ processPort: proc });
+		const harness = createWatcherHarness(rex, registry, {
+			onBlocksClosed: (ids) => closedCallbacks.push([...ids]),
+		});
+		const stream = proc.eventStreams[0];
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => harness.watcher.sync(),
+			onBlocksClosed: (ids) => closedCallbacks.push([...ids]),
+			suppressBlockEvents: harness.suppressBlockEvents,
+			subscribeBlockEvents: harness.subscribeBlockEvents,
+			recordProbedStatus: harness.watcher.recordProbedStatus,
+			setTimer: timers.setTimer,
+			clearTimer: timers.clearTimer,
+		});
+
+		// Verify JSON schema exposes new actions and parameters
+		const schemaProps = (
+			tool.parameters as { properties: Record<string, { enum?: string[]; description: string }> }
+		).properties;
+		expect(schemaProps.action.enum).toContain("agents");
+		expect(schemaProps.action.enum).toContain("worker");
+		for (const key of [
+			"scope",
+			"state",
+			"includeSelf",
+			"mode",
+			"model",
+			"thinking",
+			"approvalMode",
+			"noSession",
+			"maxTime",
+			"maxCost",
+			"wait",
+			"waitFor",
+			"stopOnBlocked",
+		]) {
+			expect(schemaProps[key]).toBeDefined();
+		}
+
+		// 1. Watched pane rejects closeOnExit: true
+		const watchedClose = await tool.execute("wc1", {
+			action: "wait",
+			target: "watched-pane",
+			closeOnExit: true,
+		});
+		expect(watchedClose.isError).toBe(true);
+		expect(watchedClose.content[0].text).toContain("owned");
+
+		// 2. child_exited with code 0 + closeOnExit: true closes owned pane and clears timer
+		const pExit = tool.execute("se1", { action: "wait", target: "exit-w", closeOnExit: true });
+		await flushAsync();
+		expect(timers.pending(300_000)).toHaveLength(1);
+		stream.emitLine(blockEventLine("block:01a2-stx001", "child_exited", { exit_code: 0 }));
+		const rExit = await pExit;
+		expect(rExit.isError).toBeFalsy();
+		expect(rExit.details).toMatchObject({
+			waitFor: "status",
+			outcome: "exited",
+			exitCode: 0,
+			closed: true,
+		});
+		expect(closed).toEqual(["block:01a2-stx001"]);
+		expect(registry.has("block:01a2-stx001")).toBe(false);
+		expect(timers.pending(300_000)).toHaveLength(0);
+
+		// 3. block_closed removes pane and reports it once
+		closedCallbacks.length = 0;
+		const pClose = tool.execute("sc1", { action: "wait", target: "close-w" });
+		await flushAsync();
+		stream.emitLine(blockClosedLine("block:01a2-stc002"));
+		const rClose = await pClose;
+		expect(rClose.isError).toBeFalsy();
+		expect(rClose.details).toMatchObject({ waitFor: "status", outcome: "closed", closed: true });
+		expect(registry.has("block:01a2-stc002")).toBe(false);
+		expect(closedCallbacks).toEqual([["block:01a2-stc002"]]);
+
+		// 4. Deterministic timeout via fake timer reports that no status arrived
+		const pTimeout = tool.execute("st1", { action: "wait", target: "timeout-w", timeoutSeconds: 45 });
+		await flushAsync();
+		timers.fire(45_000);
+		const rTimeout = await pTimeout;
+		expect(rTimeout.isError).toBeFalsy();
+		expect(rTimeout.content[0].text).toContain("after 45s. No status reported.");
+		expect(rTimeout.details).toMatchObject({
+			waitFor: "status",
+			outcome: "timed_out",
+			lastStatus: null,
+			closed: false,
+		});
+		expect(harness.liveSubscriptions()).toBe(0);
+
+		// 5. AbortSignal aborts status wait cleanly and clears timer + subscription
+		const ac = new AbortController();
+		const pAbort = tool.execute("sa1", { action: "wait", target: "abort-w" }, ac.signal);
+		await flushAsync();
+		expect(harness.liveSubscriptions()).toBe(1);
+		ac.abort();
+		const rAbort = await pAbort;
+		expect(rAbort.isError).toBe(true);
+		expect(rAbort.content[0].text).toContain("aborted");
+		expect(timers.pending(300_000)).toHaveLength(0);
+		expect(harness.liveSubscriptions()).toBe(0);
+		harness.watcher.stop();
+	});
+
+	test("status wait goes idle after working only once the idle report outlasts the debounce, and timeouts report the last status", async () => {
+		const timers = createFakeTimers();
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "api" && args[2] === `${REX_TERMINAL_CREATOR}.program_status`) {
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				if (args[0] === "capture") return { ok: true, stdout: "> \n" };
+				return { ok: true, stdout: "" };
+			},
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-idl001",
+			label: "idler",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: 1,
+		});
+		const rex = createRexClient({ processPort: proc });
+		const harness = createWatcherHarness(rex, registry);
+		const stream = proc.eventStreams[0];
+		const emit = (name: string, payload: Record<string, unknown>) =>
+			stream.emitLine(blockEventLine("block:01a2-idl001", name, payload));
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			suppressBlockEvents: harness.suppressBlockEvents,
+			subscribeBlockEvents: harness.subscribeBlockEvents,
+			recordProbedStatus: harness.watcher.recordProbedStatus,
+			setTimer: timers.setTimer,
+			clearTimer: timers.clearTimer,
+		});
+
+		// 1. Idle before any work (worker not started yet) never arms the debounce
+		const p1 = tool.execute("id1", { action: "wait", target: "idler" });
+		await flushAsync();
+		emit("program_status_changed", { id: "", record: { state: "idle" } });
+		expect(timers.pending(IDLE_SETTLE_MS)).toHaveLength(0);
+
+		// 2. working -> idle (a retry pause) -> working cancels the debounce
+		emit("program_status_changed", { id: "", record: { state: "working", msg: "Thinking" } });
+		emit("program_status_changed", { id: "", record: { state: "idle" } });
+		expect(timers.pending(IDLE_SETTLE_MS)).toHaveLength(1);
+		emit("program_status_changed", { id: "", record: { state: "working", msg: "Retrying" } });
+		expect(timers.pending(IDLE_SETTLE_MS)).toHaveLength(0);
+
+		// 3. working -> idle that outlasts the debounce settles status_idle
+		emit("program_status_changed", { id: "", record: { state: "idle", msg: "Interrupted" } });
+		timers.fire(IDLE_SETTLE_MS);
+		const r1 = await p1;
+		expect(r1.isError).toBeFalsy();
+		expect(r1.details).toMatchObject({
+			waitFor: "status",
+			outcome: "status_idle",
+			status: { state: "idle", message: "Interrupted" },
+			closed: false,
+		});
+		expect(r1.content[0].text).toContain("stopped working without reporting done (status=idle: Interrupted)");
+		expect(timers.pending(300_000)).toHaveLength(0);
+
+		// 4. Rex dropping the root record (Ctrl+C or new prompt) after working counts as idle;
+		// a child record removal does not
+		const p2 = tool.execute("id2", { action: "wait", target: "idler" });
+		await flushAsync();
+		emit("program_status_changed", { id: "", record: { state: "working" } });
+		emit("program_status_removed", { ids: ["sub-1"], reason: "clear" });
+		expect(timers.pending(IDLE_SETTLE_MS)).toHaveLength(0);
+		emit("program_status_removed", { ids: ["", "sub-1"], reason: "prompt" });
+		timers.fire(IDLE_SETTLE_MS);
+		const r2 = await p2;
+		expect(r2.details).toMatchObject({ outcome: "status_idle", status: null });
+		expect(r2.content[0].text).toContain("(status cleared)");
+
+		// 5. Timeout while still working reports the last root status
+		const p3 = tool.execute("id3", { action: "wait", target: "idler", timeoutSeconds: 30 });
+		await flushAsync();
+		emit("program_status_changed", { id: "", record: { state: "working", msg: "Running tests" } });
+		timers.fire(30_000);
+		const r3 = await p3;
+		expect(r3.content[0].text).toContain("Timed out waiting for pane");
+		expect(r3.content[0].text).toContain("Last status: working: Running tests.");
+		expect(r3.details).toMatchObject({
+			outcome: "timed_out",
+			lastStatus: { state: "working", message: "Running tests" },
+		});
+		expect(timers.pending(IDLE_SETTLE_MS)).toHaveLength(0);
+		expect(harness.liveSubscriptions()).toBe(0);
+		harness.watcher.stop();
+	});
+
+	test("status wait re-probes after the watcher reconnects, ignores a delayed initial probe after live status, and includes paneRef on blocking worker abort", async () => {
+		let resolveDelayedProbe: ((res: { ok: true; stdout: string }) => void) | null = null;
+		let gapRoot: Record<string, unknown> | null = null;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "split") {
+					return { ok: true, stdout: JSON.stringify({ block_ids: ["block:01a2-abw001"] }) };
+				}
+				if (args[0] === "api" && args[2] === `${REX_TERMINAL_CREATOR}.program_status`) {
+					const payload = JSON.parse(args[3] ?? "{}");
+					if (payload.block_id === "block:01a2-rac001") {
+						const { promise, resolve } = Promise.withResolvers<{ ok: true; stdout: string }>();
+						resolveDelayedProbe = resolve;
+						return promise;
+					}
+					if (payload.block_id === "block:01a2-gap001") {
+						return { ok: true, stdout: JSON.stringify({ records: gapRoot ? [gapRoot] : [] }) };
+					}
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: ["block:01a2-gap001", "block:01a2-rac001"].map((block_id) => ({
+								block_id,
+								label: block_id.slice(-6),
+								creator_name: REX_TERMINAL_CREATOR,
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							})),
+						}),
+					};
+				}
+				if (args[0] === "capture") {
+					return { ok: true, stdout: "live output\n" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-gap001",
+			label: "gap-w",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: 1,
+		});
+		registry.addOwned({
+			blockId: "block:01a2-rac001",
+			label: "race-w",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: 2,
+		});
+
+		const rex = createRexClient({ processPort: proc });
+		const harness = createWatcherHarness(rex, registry);
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ompBinPath: "/usr/local/bin/omp",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => harness.watcher.sync(),
+			suppressBlockEvents: harness.suppressBlockEvents,
+			subscribeBlockEvents: harness.subscribeBlockEvents,
+			recordProbedStatus: harness.watcher.recordProbedStatus,
+		});
+
+		// 1. done reported while the watcher stream was down is picked up by the re-probe on reconnect
+		const pGap = tool.execute("gp1", { action: "wait", target: "gap-w" });
+		await flushAsync();
+		proc.eventStreams[0].emitClose(1, "socket disconnected");
+		gapRoot = { id: "", state: "done", message: "Finished during the gap" };
+		harness.reconnectTimers.fire(500);
+		expect(proc.eventStreams).toHaveLength(2);
+		const rGap = await pGap;
+		expect(rGap.isError).toBeFalsy();
+		expect(rGap.content[0].text).toContain("Finished during the gap");
+		expect(rGap.details).toMatchObject({ waitFor: "status", outcome: "status_done" });
+		expect(harness.liveSubscriptions()).toBe(0);
+		const stream = proc.eventStreams[1];
+
+		// 2. Delayed initial "done" probe is ignored after a live "working" event arrives
+		const pRace = tool.execute("rc1", { action: "wait", target: "race-w" });
+		let settledRace = false;
+		void pRace.then(() => {
+			settledRace = true;
+		});
+		await flushAsync();
+		expect(resolveDelayedProbe).not.toBeNull();
+
+		// Live "working" arrives BEFORE the delayed initial probe finishes
+		stream.emitLine(
+			blockEventLine("block:01a2-rac001", "program_status_changed", {
+				id: "",
+				record: { state: "working", message: "Processing new turn" },
+			}),
+		);
+		// Now the stale delayed initial probe resolves with "done"
+		resolveDelayedProbe!({
+			ok: true,
+			stdout: JSON.stringify({
+				records: [{ id: "", state: "done", message: "Old turn done" }],
+			}),
+		});
+		await flushAsync();
+		expect(settledRace).toBe(false);
+		expect(registry.get("block:01a2-rac001")?.programStatus?.state).toBe("working");
+
+		// Live "done" settles the wait cleanly
+		stream.emitLine(
+			blockEventLine("block:01a2-rac001", "program_status_changed", {
+				id: "",
+				record: { state: "done", message: "New turn complete" },
+			}),
+		);
+		const rRace = await pRace;
+		expect(rRace.isError).toBeFalsy();
+		expect(rRace.content[0].text).toContain("New turn complete");
+		expect(rRace.details).toMatchObject({ waitFor: "status", outcome: "status_done" });
+
+		// 3. Aborting a blocking worker includes paneRef and leaves pane tracked
+		const ac = new AbortController();
+		const pWorkerAbort = tool.execute(
+			"wa1",
+			{ action: "worker", prompt: "Long task", label: "slow-worker", wait: true },
+			ac.signal,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		await flushAsync();
+		ac.abort();
+		const rWorkerAbort = await pWorkerAbort;
+		expect(rWorkerAbort.isError).toBe(true);
+		expect(rWorkerAbort.content[0].text).toContain('"slow-worker" [abw001]');
+		expect(rWorkerAbort.content[0].text).toContain("pane remains open and tracked");
+		expect(registry.has("block:01a2-abw001")).toBe(true);
+		expect(harness.liveSubscriptions()).toBe(0);
+		harness.watcher.stop();
+	});
+
+	test("status wait settles when its pane closes during a reconnect gap or after the registry drops it, and toasts a probed blocked status", async () => {
+		const notifications: Array<{ msg: string; level: string }> = [];
+		const liveBlocks = new Set(["block:01a2-gon001", "block:01a2-sol001", "block:01a2-prb001"]);
+		const probeRoots: Record<string, Record<string, unknown>> = {
+			"block:01a2-prb001": { id: "", state: "blocked", kind: "approval", message: "Approve edit" },
+		};
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "api" && args[2] === `${REX_TERMINAL_CREATOR}.program_status`) {
+					const root = probeRoots[JSON.parse(args[3] ?? "{}").block_id];
+					return { ok: true, stdout: JSON.stringify({ records: root ? [root] : [] }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [...liveBlocks].map((block_id) => ({
+								block_id,
+								label: block_id.slice(-6),
+								creator_name: REX_TERMINAL_CREATOR,
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							})),
+						}),
+					};
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const registry = createPaneRegistry("block:self");
+		for (const [blockId, label] of [
+			["block:01a2-gon001", "gone-w"],
+			["block:01a2-sol001", "solo-w"],
+			["block:01a2-prb001", "probe-w"],
+		] as const) {
+			registry.addOwned({ blockId, label, placement: "split-right", workerMode: "interactive", createdAt: 1 });
+		}
+		const rex = createRexClient({ processPort: proc });
+		const harness = createWatcherHarness(rex, registry, {
+			notify: (msg, level) => notifications.push({ msg, level }),
+		});
+		const tool = createRexPaneTool({
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => harness.watcher.sync(),
+			suppressBlockEvents: harness.suppressBlockEvents,
+			subscribeBlockEvents: harness.subscribeBlockEvents,
+			recordProbedStatus: harness.watcher.recordProbedStatus,
+		});
+
+		// 1. The pane closes while the event stream is down: reconcile reports it to the wait
+		const pGone = tool.execute("gn1", { action: "wait", target: "gone-w", includeOutput: false });
+		await flushAsync();
+		proc.eventStreams[0].emitClose(1, "socket disconnected");
+		liveBlocks.delete("block:01a2-gon001");
+		harness.reconnectTimers.fire(500);
+		const rGone = await pGone;
+		expect(rGone.isError).toBeFalsy();
+		expect(rGone.details).toMatchObject({ waitFor: "status", outcome: "closed" });
+		expect(registry.has("block:01a2-gon001")).toBe(false);
+		expect(harness.liveSubscriptions()).toBe(0);
+
+		// 2. The registry drops the last live pane mid-wait (/rex unwatch, /rex clean): the stream stays up
+		registry.remove("block:01a2-prb001");
+		const pSolo = tool.execute("so1", { action: "wait", target: "solo-w", includeOutput: false });
+		await flushAsync();
+		registry.remove("block:01a2-sol001");
+		harness.watcher.sync();
+		const stream = proc.eventStreams[1];
+		expect(stream.killed).toBe(false);
+		expect(harness.watcher.status()).toBe("running");
+		stream.emitLine(
+			blockEventLine("block:01a2-sol001", "program_status_changed", {
+				id: "",
+				record: { state: "done", message: "Finished untracked" },
+			}),
+		);
+		const rSolo = await pSolo;
+		expect(rSolo.details).toMatchObject({ outcome: "status_done" });
+		expect(rSolo.content[0].text).toContain("Finished untracked");
+		// The last subscriber leaving lets the idle watcher close the stream
+		expect(stream.killed).toBe(true);
+		expect(harness.watcher.status()).toBe("idle");
+
+		// 3. A blocked status seen by the probe before any live event still toasts (stopOnBlocked=false)
+		registry.addOwned({
+			blockId: "block:01a2-prb001",
+			label: "probe-w",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: 2,
+		});
+		harness.watcher.sync();
+		const live = proc.eventStreams[2];
+		notifications.length = 0;
+		const pProbe = tool.execute("pb1", { action: "wait", target: "probe-w", includeOutput: false });
+		await flushAsync();
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0]).toMatchObject({ level: "warning" });
+		expect(notifications[0].msg).toContain("blocked(approval): Approve edit");
+		// The same status arriving live afterwards is not toasted twice
+		live.emitLine(
+			blockEventLine("block:01a2-prb001", "program_status_changed", {
+				id: "",
+				record: { state: "blocked", kind: "approval", message: "Approve edit" },
+			}),
+		);
+		live.emitLine(
+			blockEventLine("block:01a2-prb001", "program_status_changed", { id: "", record: { state: "done" } }),
+		);
+		const rProbe = await pProbe;
+		expect(rProbe.details).toMatchObject({ outcome: "status_done" });
+		expect(notifications).toHaveLength(1);
+		expect(registry.drainUnreadEvents()).toEqual([]);
+		harness.watcher.stop();
 	});
 });

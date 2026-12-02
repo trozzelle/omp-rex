@@ -93,6 +93,11 @@ export interface RexSpawnOptions {
 	readonly focus?: boolean;
 	readonly keepOpen?: boolean;
 	readonly shell?: "login" | "interactive" | "none";
+	/**
+	 * Extra terminal environment, passed as `--env NAME=VALUE` (check `supportsSpawnEnv` first:
+	 * older CLIs reject the flag). Saved with the terminal: never secrets.
+	 */
+	readonly env?: Readonly<Record<string, string>>;
 }
 
 export type RexSpawnResult =
@@ -136,6 +141,15 @@ export type RexSessionInspectResult =
 	  }
 	| { readonly ok: false; readonly error: string };
 
+export interface RexSessionSummary {
+	readonly sessionId: string;
+	readonly label: string;
+}
+
+export type RexSessionListResult =
+	| { readonly ok: true; readonly sessions: readonly RexSessionSummary[] }
+	| { readonly ok: false; readonly error: string };
+
 export interface RexServerStatus {
 	readonly rexVersion: string;
 	readonly apiRevision: number;
@@ -176,11 +190,27 @@ export type RexBlockPortsResult =
 	| { readonly ok: true; readonly ports: readonly RexListeningPort[] }
 	| { readonly ok: false; readonly error: string };
 
+export interface RexProgramStatusOwner {
+	readonly pid: number;
+	readonly name: string;
+}
+
 export interface RexProgramStatus {
 	readonly state: string;
+	readonly id?: string;
 	readonly app?: string;
+	readonly kind?: string;
+	readonly title?: string;
 	readonly message?: string;
+	readonly progress?: number;
+	readonly updatedAt?: string;
+	readonly owner?: RexProgramStatusOwner;
 }
+
+/** Only the root record (absent or empty `id`) is returned; child records are not consumed. */
+export type RexBlockProgramStatusResult =
+	| { readonly ok: true; readonly root: RexProgramStatus | null }
+	| { readonly ok: false; readonly error: string };
 
 export type RexSessionEvent =
 	| { readonly kind: "block_closed"; readonly blockId: string }
@@ -198,9 +228,16 @@ export type RexSessionEvent =
 	| {
 			readonly kind: "program_status_changed";
 			readonly blockId: string;
+			/** True for the root record (absent or empty `id`); child records are false. */
+			readonly root: boolean;
 			readonly status: RexProgramStatus | null;
 	  }
-	| { readonly kind: "program_status_removed"; readonly blockId: string }
+	| {
+			readonly kind: "program_status_removed";
+			readonly blockId: string;
+			/** True when the removed `ids` include the root record (`""`). */
+			readonly root: boolean;
+	  }
 	| {
 			readonly kind: "ports_changed";
 			readonly blockId: string;
@@ -610,10 +647,16 @@ export function sanitizeRexLabel(raw: string): string | null {
 const REX_VERSION_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?(?:\+.*)?$/;
 const REX_PREVIEW_RE = /^preview\.(\d+)$/;
 
-export function supportsResumeEnvRules(
+/**
+ * True when the server is at least `0.1.0-preview.<minPreview>`, or reports `minApiRevision`
+ * (a revision known to postdate that preview) or newer.
+ */
+function isRexServerAtLeast(
 	status: Pick<RexServerStatus, "rexVersion" | "apiRevision">,
+	minPreview: number,
+	minApiRevision: number,
 ): boolean {
-	if (typeof status.apiRevision === "number" && status.apiRevision >= 30) {
+	if (typeof status.apiRevision === "number" && status.apiRevision >= minApiRevision) {
 		return true;
 	}
 	const match = REX_VERSION_RE.exec(status.rexVersion.trim());
@@ -629,15 +672,41 @@ export function supportsResumeEnvRules(
 	if (prerelease === undefined) return true;
 	const previewMatch = REX_PREVIEW_RE.exec(prerelease);
 	if (!previewMatch) return false;
-	return Number(previewMatch[1]) >= 27;
+	return Number(previewMatch[1]) >= minPreview;
 }
 
+/** Resume trust rules accept `env` keep rules from Rex Server 0.1.0-preview.27 (API revision 30). */
+export function supportsResumeEnvRules(
+	status: Pick<RexServerStatus, "rexVersion" | "apiRevision">,
+): boolean {
+	return isRexServerAtLeast(status, 27, 30);
+}
+
+/**
+ * `rex run`/`rex split` accept `--env NAME=VALUE` from 0.1.0-preview.26. That release's API
+ * revision is not pinned here, so only preview.27's revision 30 counts on its own.
+ */
+export function supportsSpawnEnv(status: Pick<RexServerStatus, "rexVersion" | "apiRevision">): boolean {
+	return isRexServerAtLeast(status, 26, 30);
+}
+
+// omp may run from source under a JS runtime; its execPath is then the runtime, not omp.
+// `bun -p <text>` evaluates code, so never hand a runtime binary to anything that appends omp flags.
+const JS_RUNTIME_BIN_RE = /^(?:bun|bunx|node|nodejs|deno)(?:\.exe)?$/i;
+
 export function resolveOmpBinPath(execPath: string | undefined = process.execPath): string {
-	if (!execPath || execPath.startsWith("~") || !path.isAbsolute(execPath)) {
+	if (
+		!execPath ||
+		execPath.startsWith("~") ||
+		!path.isAbsolute(execPath) ||
+		JS_RUNTIME_BIN_RE.test(path.basename(execPath))
+	) {
 		return "omp";
 	}
 	return execPath;
 }
+
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export function resolveOmpSessionsDir(env: Readonly<NodeJS.ProcessEnv> = process.env): string {
 	const agentDir = env.PI_CODING_AGENT_DIR?.trim();
@@ -1106,21 +1175,52 @@ export function parseListeningPorts(raw: unknown): RexListeningPort[] {
 export function parseProgramStatus(raw: unknown): RexProgramStatus | null {
 	const rec = asRecord(raw);
 	if (!rec || typeof rec.state !== "string") return null;
-	const msg =
+	const id = typeof rec.id === "string" && rec.id.length > 0 ? rec.id : undefined;
+	const app =
+		typeof rec.effective_app === "string" && rec.effective_app.length > 0
+			? rec.effective_app
+			: typeof rec.app === "string" && rec.app.length > 0
+				? rec.app
+				: undefined;
+	const kind = typeof rec.kind === "string" && rec.kind.length > 0 ? rec.kind : undefined;
+	const title = typeof rec.title === "string" && rec.title.length > 0 ? rec.title : undefined;
+	const message =
 		typeof rec.msg === "string"
 			? rec.msg
 			: typeof rec.message === "string"
 				? rec.message
 				: undefined;
+	const progress =
+		typeof rec.progress === "number" &&
+		Number.isFinite(rec.progress) &&
+		rec.progress >= 0 &&
+		rec.progress <= 100
+			? rec.progress
+			: undefined;
+	const updatedAt =
+		typeof rec.updated_at === "string" && rec.updated_at.length > 0
+			? rec.updated_at
+			: typeof rec.updatedAt === "string" && rec.updatedAt.length > 0
+				? rec.updatedAt
+				: undefined;
+	const ownerRec = asRecord(rec.owner);
+	const owner: RexProgramStatusOwner | undefined =
+		ownerRec &&
+		typeof ownerRec.pid === "number" &&
+		Number.isFinite(ownerRec.pid) &&
+		typeof ownerRec.name === "string"
+			? { pid: ownerRec.pid, name: ownerRec.name }
+			: undefined;
 	return {
 		state: rec.state,
-		app:
-			typeof rec.effective_app === "string"
-				? rec.effective_app
-				: typeof rec.app === "string"
-					? rec.app
-					: undefined,
-		message: msg,
+		...(id !== undefined ? { id } : {}),
+		...(app !== undefined ? { app } : {}),
+		...(kind !== undefined ? { kind } : {}),
+		...(title !== undefined ? { title } : {}),
+		...(message !== undefined ? { message } : {}),
+		...(progress !== undefined ? { progress } : {}),
+		...(updatedAt !== undefined ? { updatedAt } : {}),
+		...(owner !== undefined ? { owner } : {}),
 	};
 }
 
@@ -1183,14 +1283,22 @@ export function parseSessionEventLine(line: string): RexSessionEvent | null {
 				blockId,
 				foreground: parseForegroundProcess(payload.foreground),
 			};
-		case "program_status_changed":
+		case "program_status_changed": {
+			const status = parseProgramStatus(payload.record);
+			const recordId = typeof payload.id === "string" ? payload.id : "";
 			return {
 				kind: "program_status_changed",
 				blockId,
-				status: parseProgramStatus(payload.record),
+				root: recordId.length === 0 && status?.id === undefined,
+				status,
 			};
+		}
 		case "program_status_removed":
-			return { kind: "program_status_removed", blockId };
+			return {
+				kind: "program_status_removed",
+				blockId,
+				root: Array.isArray(payload.ids) && payload.ids.includes(""),
+			};
 		case "ports_changed":
 			return {
 				kind: "ports_changed",
@@ -1285,6 +1393,7 @@ export interface RexClient {
 	): { readonly path: string; readonly initLuaPath: string };
 	inspectBlock(blockId: string, signal?: AbortSignal): Promise<RexBlockInspectResult>;
 	inspectSession(sessionId: string, signal?: AbortSignal): Promise<RexSessionInspectResult>;
+	listSessions(signal?: AbortSignal): Promise<RexSessionListResult>;
 	queryServerStatus(signal?: AbortSignal): Promise<RexServerStatusResult>;
 	listBlocks(sessionId: string, signal?: AbortSignal): Promise<RexBlockListResult>;
 	spawnBlock(options: RexSpawnOptions, signal?: AbortSignal): Promise<RexSpawnResult>;
@@ -1302,6 +1411,11 @@ export interface RexClient {
 	): Promise<RexSimpleResult>;
 	queryBlockProcess(blockId: string, signal?: AbortSignal): Promise<RexBlockProcessResult>;
 	queryBlockPorts(blockId: string, signal?: AbortSignal): Promise<RexBlockPortsResult>;
+	queryBlockProgramStatus(
+		sessionId: string,
+		blockId: string,
+		signal?: AbortSignal,
+	): Promise<RexBlockProgramStatusResult>;
 	subscribeSessionEvents(sessionId: string): RexEventStreamHandle;
 }
 
@@ -1447,6 +1561,25 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			};
 		},
 
+		async listSessions(signal?: AbortSignal): Promise<RexSessionListResult> {
+			const res = await runRex(["ls", "--json"], DEFAULT_REX_TIMEOUT_MS, signal);
+			if (!res.ok) return { ok: false, error: res.error };
+			const obj = parseJsonObject(res.stdout);
+			if (!obj || !Array.isArray(obj.sessions)) {
+				return { ok: false, error: "invalid_rex_session_list" };
+			}
+			const sessions: RexSessionSummary[] = [];
+			for (const entry of obj.sessions) {
+				const rec = asRecord(entry);
+				if (!rec || typeof rec.session_id !== "string" || rec.session_id.length === 0) continue;
+				sessions.push({
+					sessionId: rec.session_id,
+					label: typeof rec.label === "string" ? rec.label : "",
+				});
+			}
+			return { ok: true, sessions };
+		},
+
 		async queryServerStatus(signal?: AbortSignal): Promise<RexServerStatusResult> {
 			const res = await runRex(["server", "status", "--json"], DEFAULT_REX_TIMEOUT_MS, signal);
 			if (!res.ok) return { ok: false, error: res.error };
@@ -1559,6 +1692,10 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			if (opts.cwd.includes("\0") || opts.label.includes("\0")) {
 				return { ok: false, error: "invalid_input" };
 			}
+			const envEntries = Object.entries(opts.env ?? {});
+			if (envEntries.some(([name, value]) => !ENV_NAME_RE.test(name) || value.includes("\0"))) {
+				return { ok: false, error: "invalid_input" };
+			}
 
 			const isWindow = opts.placement === "window";
 			const isFloat = opts.placement === "float";
@@ -1589,6 +1726,9 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				args.push("--interactive");
 			} else if (opts.shell === "none") {
 				args.push("--shell=none");
+			}
+			for (const [name, value] of envEntries) {
+				args.push(`--env=${name}=${value}`);
 			}
 
 			args.push("--json", "--", ...opts.command);
@@ -1714,6 +1854,39 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			const res = await callBlockJson(blockId, "ports", signal);
 			if (!res.ok) return res;
 			return { ok: true, ports: parseListeningPorts(res.data.ports) };
+		},
+
+		async queryBlockProgramStatus(
+			sessionId: string,
+			blockId: string,
+			signal?: AbortSignal,
+		): Promise<RexBlockProgramStatusResult> {
+			if (!isValidRexBlock(sessionId)) {
+				return { ok: false, error: "invalid_rex_session" };
+			}
+			if (!isValidRexBlock(blockId)) {
+				return { ok: false, error: "invalid_rex_block" };
+			}
+			const payload = JSON.stringify({ session_id: sessionId, block_id: blockId, args: {} });
+			const res = await runRex(
+				["api", "call", `${REX_TERMINAL_CREATOR}.program_status`, payload],
+				DEFAULT_REX_TIMEOUT_MS,
+				signal,
+			);
+			if (!res.ok) return { ok: false, error: res.error };
+			const obj = parseJsonObject(res.stdout);
+			if (!obj || !Array.isArray(obj.records)) {
+				return { ok: false, error: "invalid_program_status_response" };
+			}
+			let root: RexProgramStatus | null = null;
+			for (const entry of obj.records) {
+				const parsed = parseProgramStatus(entry);
+				if (parsed && !parsed.id) {
+					root = parsed;
+					break;
+				}
+			}
+			return { ok: true, root };
 		},
 
 		subscribeSessionEvents(sessionId: string): RexEventStreamHandle {

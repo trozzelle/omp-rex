@@ -14,6 +14,7 @@ import {
 	OMP_TRUST_ENV_VARS,
 	resolveOmpSessionsDir,
 	supportsResumeEnvRules,
+	supportsSpawnEnv,
 	writeRexRuleFile,
 } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
@@ -36,6 +37,9 @@ describe("rex trust rules for omp >= 19.3.0", () => {
 		expect(resolveOmpBinPath("/Users/u/.local/bin/omp")).toBe("/Users/u/.local/bin/omp");
 		expect(resolveOmpBinPath("~/bin/omp")).toBe("omp");
 		expect(resolveOmpBinPath("omp")).toBe("omp");
+		// omp running from source: the runtime binary must never stand in for omp
+		expect(resolveOmpBinPath("/opt/homebrew/bin/bun")).toBe("omp");
+		expect(resolveOmpBinPath("/usr/local/bin/node")).toBe("omp");
 	});
 
 	test("resolves default, profile, and PI_CODING_AGENT_DIR sessions dir", () => {
@@ -296,6 +300,15 @@ describe("rex trust rules for omp >= 19.3.0", () => {
 		expect(supportsResumeEnvRules({ rexVersion: "0.2.0-preview.1", apiRevision: 24 })).toBe(true);
 		expect(supportsResumeEnvRules({ rexVersion: "unknown", apiRevision: 30 })).toBe(true);
 		expect(supportsResumeEnvRules({ rexVersion: "unknown", apiRevision: 24 })).toBe(false);
+	});
+
+	test("detects `rex split --env` support from 0.1.0-preview.26", () => {
+		expect(supportsSpawnEnv({ rexVersion: "0.1.0-preview.25", apiRevision: 24 })).toBe(false);
+		expect(supportsSpawnEnv({ rexVersion: "0.1.0-e6592f7", apiRevision: 25 })).toBe(false);
+		expect(supportsSpawnEnv({ rexVersion: "0.1.0-preview.26", apiRevision: 25 })).toBe(true);
+		expect(supportsSpawnEnv({ rexVersion: "0.1.0-preview.26+sha", apiRevision: 25 })).toBe(true);
+		expect(supportsSpawnEnv({ rexVersion: "1.0.0-preview.1", apiRevision: 31 })).toBe(true);
+		expect(supportsSpawnEnv({ rexVersion: "unknown", apiRevision: 30 })).toBe(true);
 	});
 
 	test("generates, parses, and drift-checks Rex preview.27+ env trust rules", () => {

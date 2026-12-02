@@ -1,21 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { createPaneRegistry } from "../src/pane-registry.ts";
-import { createPaneWatcher } from "../src/pane-watcher.ts";
+import { createPaneWatcher, type BlockStreamEvent } from "../src/pane-watcher.ts";
 import { createRexClient } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
-
-function makeSessionEvent(inner: unknown): string {
-	return JSON.stringify({
-		type: "session_event",
-		payload: { session_id: "session:s1", event: inner },
-	});
-}
-
-async function flushAsync(turns = 6): Promise<void> {
-	for (let i = 0; i < turns; i++) {
-		await Promise.resolve();
-	}
-}
+import { flushAsync, sessionEventLine } from "./helpers.ts";
 
 describe("PaneWatcher", () => {
 	test("starts lazily on first tracked pane and stops when empty", () => {
@@ -93,7 +81,7 @@ describe("PaneWatcher", () => {
 		// Malformed & untracked lines are ignored cleanly
 		stream.emitLine("{bad json");
 		stream.emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:untracked",
@@ -107,7 +95,7 @@ describe("PaneWatcher", () => {
 
 		// Ports update silently
 		stream.emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:o1",
@@ -123,7 +111,7 @@ describe("PaneWatcher", () => {
 		// Process finish in shell buffers event but does NOT trigger wake
 		registry.recordForeground("block:o1", { pid: 10, name: "bun" }, 9000);
 		stream.emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:o1",
@@ -137,7 +125,7 @@ describe("PaneWatcher", () => {
 
 		// Non-zero child_exited triggers notify + opt-in wake with tail
 		stream.emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:o1",
@@ -154,7 +142,7 @@ describe("PaneWatcher", () => {
 
 		// block_closed prunes pane, persists, preserves unread exit event, and stops stream
 		stream.emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_closed",
 				payload: { block_id: "block:o1" },
 			}),
@@ -221,7 +209,7 @@ describe("PaneWatcher", () => {
 		watcher.setSessionId("session:s1");
 		watcher.sync();
 
-		const errorLine = makeSessionEvent({
+		const errorLine = sessionEventLine({
 			type: "block_event",
 			payload: {
 				block_id: "block:o1",
@@ -238,7 +226,7 @@ describe("PaneWatcher", () => {
 		// Clear status via program_status_removed, then fail again inside 3000ms cooldown -> throttled
 		now += 1000;
 		proc.eventStreams[0].emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:o1",
@@ -255,7 +243,7 @@ describe("PaneWatcher", () => {
 		// Clear again and fail after cooldown expires -> wakes again
 		now += 5000;
 		proc.eventStreams[0].emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:o1",
@@ -285,7 +273,7 @@ describe("PaneWatcher", () => {
 		expect(proc.eventStreams).toHaveLength(3);
 
 		// Receiving a healthy event resets backoff back to 500ms
-		proc.eventStreams[2].emitLine(makeSessionEvent({ type: "session_heartbeat" }));
+		proc.eventStreams[2].emitLine(sessionEventLine({ type: "session_heartbeat" }));
 		proc.eventStreams[2].emitClose(1);
 		expect(timers[2].delay).toBe(500);
 		watcher.stop();
@@ -332,7 +320,7 @@ describe("PaneWatcher", () => {
 
 		// 1. In-flight program_status_changed wake cancelled when wakeOnFail toggled off (--no-wake)
 		proc.eventStreams[0].emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:o1",
@@ -351,7 +339,7 @@ describe("PaneWatcher", () => {
 		registry.recordProgramStatus("block:o1", null, 3);
 		registry.upsertWatched({ blockId: "block:o1", label: "build", wakeOnFail: true, createdAt: 4 });
 		proc.eventStreams[0].emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:o1",
@@ -377,7 +365,7 @@ describe("PaneWatcher", () => {
 		watcher.sync();
 		const streamBeforeSwitch = proc.eventStreams[proc.eventStreams.length - 1];
 		streamBeforeSwitch.emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:o1",
@@ -402,7 +390,7 @@ describe("PaneWatcher", () => {
 		// Force-invoke stale listener even if stream wasn't marked closed by bypassing emitLine check?
 		// Test stale-stream guard directly using a custom port stream that emits after kill().
 		oldStream.emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:o1",
@@ -424,7 +412,7 @@ describe("PaneWatcher", () => {
 			createdAt: 6,
 		});
 		proc.eventStreams[proc.eventStreams.length - 1].emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:o2",
@@ -448,7 +436,7 @@ describe("PaneWatcher", () => {
 		// 6. stop() cancels in-flight wake
 		captureFailNext = false;
 		proc.eventStreams[proc.eventStreams.length - 1].emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:o1",
@@ -489,7 +477,7 @@ describe("PaneWatcher", () => {
 		w2.setSessionId("session:s1");
 		w2.sync();
 		proc2.eventStreams[0].emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:o2",
@@ -538,7 +526,7 @@ describe("PaneWatcher", () => {
 
 		// Stale stream 0 emits an event after stream 1 became active -> must be ignored
 		lineHandlers[0](
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:o1",
@@ -646,7 +634,7 @@ describe("PaneWatcher", () => {
 		r1();
 		r1(); // idempotent: must not release r2's count
 		proc.eventStreams[0].emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:s1",
@@ -666,7 +654,7 @@ describe("PaneWatcher", () => {
 		const rLate = watcher.suppressBlockEvents("block:s2");
 		rLate({ exitHandled: true });
 		proc.eventStreams[0].emitLine(
-			makeSessionEvent({
+			sessionEventLine({
 				type: "block_event",
 				payload: {
 					block_id: "block:s2",
@@ -706,6 +694,521 @@ describe("PaneWatcher", () => {
 		expect(registry.has("block:s3")).toBe(false);
 		expect(registry.drainUnreadEvents()).toEqual([]);
 		expect(notifications).toEqual([]);
+		watcher.stop();
+	});
+
+	test("subscribeBlockEvents delivers parsed events even when suppressed or untracked, isolates listener throws, and supports safe unsubscribe", () => {
+		const proc = createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout: "" }) });
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-tap001",
+			label: "worker",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: 1,
+		});
+		const watcher = createPaneWatcher({
+			rex,
+			registry,
+			wakeCooldownMs: 3000,
+			nowMs: () => 1000,
+			notify: () => {},
+			wake: () => {},
+			persist: () => {},
+		});
+		watcher.setSessionId("session:s1");
+		watcher.sync();
+
+		const receivedSuppressed: BlockStreamEvent[] = [];
+		const receivedSibling: BlockStreamEvent[] = [];
+		const receivedUntracked: BlockStreamEvent[] = [];
+
+		const releaseSuppress = watcher.suppressBlockEvents("block:01a2-tap001");
+		const unsubThrowing = watcher.subscribeBlockEvents("block:01a2-tap001", () => {
+			throw new Error("boom");
+		});
+		let unsubSelf!: () => void;
+		unsubSelf = watcher.subscribeBlockEvents("block:01a2-tap001", (ev) => {
+			receivedSuppressed.push(ev);
+			if (ev.kind === "child_exited") {
+				unsubSelf();
+				unsubSelf(); // idempotent
+			}
+		});
+		const unsubSibling = watcher.subscribeBlockEvents("block:01a2-tap001", (ev) => {
+			receivedSibling.push(ev);
+		});
+		const unsubUntracked = watcher.subscribeBlockEvents("block:01a2-untr99", (ev) => {
+			receivedUntracked.push(ev);
+		});
+
+		const stream = proc.eventStreams[0];
+		// "other" event is never delivered
+		stream.emitLine(sessionEventLine({ type: "session_heartbeat" }));
+		// Suppressed block events still reach subscribers (including child recordId)
+		stream.emitLine(
+			sessionEventLine({
+				type: "block_event",
+				payload: {
+					block_id: "block:01a2-tap001",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_changed",
+					payload: { id: "child-1", record: { id: "child-1", state: "working" } },
+				},
+			}),
+		);
+		stream.emitLine(
+			sessionEventLine({
+				type: "block_event",
+				payload: {
+					block_id: "block:01a2-tap001",
+					creator_name: "com.superlogical.terminal",
+					name: "child_exited",
+					payload: { exit_code: 0 },
+				},
+			}),
+		);
+		// Second event after unsubSelf unsubscribed inside callback
+		stream.emitLine(
+			sessionEventLine({
+				type: "block_closed",
+				payload: { block_id: "block:01a2-tap001" },
+			}),
+		);
+
+		// Re-add another pane so stream stays open to verify untracked block listener delivery
+		registry.addOwned({
+			blockId: "block:01a2-keep01",
+			label: "keep",
+			placement: "split-below",
+			createdAt: 2,
+		});
+		watcher.sync();
+		const activeStream = proc.eventStreams[proc.eventStreams.length - 1];
+		activeStream.emitLine(
+			sessionEventLine({
+				type: "block_event",
+				payload: {
+					block_id: "block:01a2-untr99",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_changed",
+					payload: { id: "", record: { state: "done" } },
+				},
+			}),
+		);
+
+		expect(receivedSuppressed.map((e) => e.kind)).toEqual([
+			"program_status_changed",
+			"child_exited",
+		]);
+		expect(receivedSibling.map((e) => e.kind)).toEqual([
+			"program_status_changed",
+			"child_exited",
+			"block_closed",
+		]);
+		expect(receivedUntracked.map((e) => e.kind)).toEqual(["program_status_changed"]);
+
+		releaseSuppress();
+		unsubThrowing();
+		unsubSibling();
+		unsubUntracked();
+		watcher.stop();
+	});
+
+	test("block subscribers keep the stream open without tracked panes and get stream_resumed after a session reset", () => {
+		const proc = createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout: JSON.stringify({ blocks: [] }) }) });
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		const watcher = createPaneWatcher({
+			rex,
+			registry,
+			wakeCooldownMs: 0,
+			notify: () => {},
+			wake: () => {},
+			persist: () => {},
+		});
+		watcher.setSessionId("session:s1");
+		expect(watcher.status()).toBe("idle");
+
+		const received: BlockStreamEvent[] = [];
+		const unsubscribe = watcher.subscribeBlockEvents("block:01a2-sub001", (ev) => received.push(ev));
+		expect(watcher.status()).toBe("running");
+		expect(proc.eventStreams).toHaveLength(1);
+
+		// A session reset (e.g. OMP session switch) closes the stream; the reopened one tells subscribers to re-read
+		watcher.resetSession();
+		expect(proc.eventStreams[0].killed).toBe(true);
+		watcher.sync();
+		expect(proc.eventStreams).toHaveLength(2);
+		expect(received).toEqual([{ kind: "stream_resumed", blockId: "block:01a2-sub001" }]);
+
+		unsubscribe();
+		expect(proc.eventStreams[1].killed).toBe(true);
+		expect(watcher.status()).toBe("idle");
+		watcher.stop();
+	});
+
+	test("ignores child program status events, notifies on blocked with focus hint without waking, and notifies on worker done only", async () => {
+		const notifications: Array<{ msg: string; level: string }> = [];
+		const wakes: Array<{ blockId: string; reason: string }> = [];
+		const execCalls: string[][] = [];
+
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				execCalls.push([...args]);
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-wrk777",
+			label: "worker-1",
+			placement: "split-right",
+			workerMode: "interactive",
+			wakeOnFail: true,
+			createdAt: 1,
+		});
+		registry.addOwned({
+			blockId: "block:01a2-pln888",
+			label: "shell-1",
+			placement: "split-below",
+			wakeOnFail: true,
+			createdAt: 2,
+		});
+
+		const watcher = createPaneWatcher({
+			rex,
+			registry,
+			wakeCooldownMs: 0,
+			nowMs: () => 5000,
+			notify: (msg, level) => notifications.push({ msg, level }),
+			wake: (p) => wakes.push({ blockId: p.blockId, reason: p.reason }),
+			persist: () => {},
+		});
+		watcher.setSessionId("session:s1");
+		watcher.sync();
+		const stream = proc.eventStreams[0];
+
+		// Root working status sets registry state quietly
+		stream.emitLine(
+			sessionEventLine({
+				type: "block_event",
+				payload: {
+					block_id: "block:01a2-wrk777",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_changed",
+					payload: { id: "", record: { state: "working", msg: "Running" } },
+				},
+			}),
+		);
+		expect(registry.get("block:01a2-wrk777")?.programStatus?.state).toBe("working");
+		expect(notifications).toHaveLength(0);
+
+		// Child program_status_changed & program_status_removed are ignored completely
+		stream.emitLine(
+			sessionEventLine({
+				type: "block_event",
+				payload: {
+					block_id: "block:01a2-wrk777",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_changed",
+					payload: {
+						id: "sub-1",
+						record: { id: "sub-1", state: "blocked", kind: "approval", msg: "Child wait" },
+					},
+				},
+			}),
+		);
+		stream.emitLine(
+			sessionEventLine({
+				type: "block_event",
+				payload: {
+					block_id: "block:01a2-wrk777",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_removed",
+					payload: { ids: ["sub-1"], reason: "clear" },
+				},
+			}),
+		);
+		expect(registry.get("block:01a2-wrk777")?.programStatus?.state).toBe("working");
+		expect(notifications).toHaveLength(0);
+
+		// Root blocked emits warning toast with /rex focus hint, no wake, no focus CLI call
+		stream.emitLine(
+			sessionEventLine({
+				type: "block_event",
+				payload: {
+					block_id: "block:01a2-wrk777",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_changed",
+					payload: {
+						id: "",
+						record: {
+							state: "blocked",
+							kind: "approval",
+							msg: "Approve tool\nline2",
+						},
+					},
+				},
+			}),
+		);
+		await flushAsync();
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0]).toEqual({
+			level: "warning",
+			msg: 'Rex pane "worker-1" [wrk777] blocked(approval): Approve tool line2. Use /rex focus wrk777 to inspect.',
+		});
+		expect(wakes).toHaveLength(0);
+		expect(execCalls.some((args) => args.includes("focus"))).toBe(false);
+
+		// Removing a child record leaves the root blocked status alone, so the next identical
+		// blocked report is still a duplicate: no second toast, no unread event
+		stream.emitLine(
+			sessionEventLine({
+				type: "block_event",
+				payload: {
+					block_id: "block:01a2-wrk777",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_removed",
+					payload: { ids: ["sub-1"], reason: "clear" },
+				},
+			}),
+		);
+		expect(registry.get("block:01a2-wrk777")?.programStatus?.state).toBe("blocked");
+		// Repeated blocked heartbeat is deduplicated
+		stream.emitLine(
+			sessionEventLine({
+				type: "block_event",
+				payload: {
+					block_id: "block:01a2-wrk777",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_changed",
+					payload: { id: "", record: { state: "blocked", kind: "approval", msg: "Still waiting" } },
+				},
+			}),
+		);
+		expect(notifications).toHaveLength(1);
+		expect(registry.drainUnreadEvents().map((e) => e.event.summary)).toEqual([
+			"worker-1 [wrk777] status=blocked(approval): Approve tool line2",
+		]);
+
+		// Worker done emits info toast and no wake
+		stream.emitLine(
+			sessionEventLine({
+				type: "block_event",
+				payload: {
+					block_id: "block:01a2-wrk777",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_changed",
+					payload: { id: "", record: { state: "done", msg: "Completed" } },
+				},
+			}),
+		);
+		await flushAsync();
+		expect(notifications).toHaveLength(2);
+		expect(notifications[1]).toEqual({
+			level: "info",
+			msg: 'Rex worker "worker-1" [wrk777] finished.',
+		});
+		expect(wakes).toHaveLength(0);
+
+		// Non-worker done emits no toast and no unread event
+		stream.emitLine(
+			sessionEventLine({
+				type: "block_event",
+				payload: {
+					block_id: "block:01a2-pln888",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_changed",
+					payload: { id: "", record: { state: "done" } },
+				},
+			}),
+		);
+		expect(notifications).toHaveLength(2);
+
+		// Root program_status_removed clears root status
+		stream.emitLine(
+			sessionEventLine({
+				type: "block_event",
+				payload: {
+					block_id: "block:01a2-wrk777",
+					creator_name: "com.superlogical.terminal",
+					name: "program_status_removed",
+					payload: { ids: ["", "sub-1"], reason: "prompt" },
+				},
+			}),
+		);
+		expect(registry.get("block:01a2-wrk777")?.programStatus).toBeNull();
+		watcher.stop();
+	});
+
+	test("status muting applies only while every suppression holder asked for it", async () => {
+		const notifications: Array<{ msg: string; level: string }> = [];
+		const wakes: string[] = [];
+
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: true, stdout: "tail\n" }),
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-sup100",
+			label: "worker",
+			placement: "split-right",
+			workerMode: "interactive",
+			wakeOnFail: true,
+			createdAt: 1,
+		});
+
+		const watcher = createPaneWatcher({
+			rex,
+			registry,
+			wakeCooldownMs: 0,
+			nowMs: () => 5000,
+			notify: (msg, level) => notifications.push({ msg, level }),
+			wake: (p) => wakes.push(p.reason),
+			persist: () => {},
+		});
+		watcher.setSessionId("session:s1");
+		watcher.sync();
+		const stream = proc.eventStreams[0];
+
+		const emitStatus = (state: string, extra: Record<string, unknown> = {}) => {
+			stream.emitLine(
+				sessionEventLine({
+					type: "block_event",
+					payload: {
+						block_id: "block:01a2-sup100",
+						creator_name: "com.superlogical.terminal",
+						name: "program_status_changed",
+						payload: { id: "", record: { state, ...extra } },
+					},
+				}),
+			);
+		};
+
+		// 1. A status-wait token silences blocked, done, and error notifications/wakes/unreadEvents while updating registry
+		const releaseMute = watcher.suppressBlockEvents("block:01a2-sup100", { muteStatus: true });
+		emitStatus("blocked", { kind: "input", msg: "Enter token" });
+		emitStatus("done");
+		emitStatus("error", { msg: "failed" });
+		await flushAsync();
+		expect(notifications).toHaveLength(0);
+		expect(wakes).toHaveLength(0);
+		expect(registry.drainUnreadEvents()).toEqual([]);
+		expect(registry.get("block:01a2-sup100")?.programStatus?.state).toBe("error");
+
+		// 2. A second status-wait token that keeps blocked notifications lets blocked through, still muting done/error
+		const releaseKeep = watcher.suppressBlockEvents("block:01a2-sup100", {
+			muteStatus: true,
+			keepBlockedNotifications: true,
+		});
+		emitStatus("blocked", { kind: "approval", msg: "Allow edit?" });
+		emitStatus("done");
+		emitStatus("error", { msg: "failed again" });
+		await flushAsync();
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0]).toEqual({
+			level: "warning",
+			msg: 'Rex pane "worker" [sup100] blocked(approval): Allow edit?. Use /rex focus sup100 to inspect.',
+		});
+		expect(wakes).toHaveLength(0);
+		expect(registry.drainUnreadEvents()).toEqual([]);
+
+		// 3. Releasing the keep token while the mute token remains suppresses blocked again
+		releaseKeep();
+		emitStatus("working");
+		emitStatus("blocked", { msg: "Hidden while muted" });
+		expect(notifications).toHaveLength(1);
+		expect(registry.drainUnreadEvents()).toEqual([]);
+
+		// 4. An exit wait or close (plain token) never opted out of status alerts: with one active,
+		// blocked and error alerts, wakes, and unread events flow even though the mute token remains
+		const releasePlain = watcher.suppressBlockEvents("block:01a2-sup100");
+		emitStatus("working");
+		emitStatus("blocked", { kind: "question", msg: "Pick one" });
+		emitStatus("error", { msg: "visible error" });
+		await flushAsync();
+		expect(notifications.slice(1)).toEqual([
+			{
+				level: "warning",
+				msg: 'Rex pane "worker" [sup100] blocked(question): Pick one. Use /rex focus sup100 to inspect.',
+			},
+			{ level: "warning", msg: 'Rex pane "worker" [sup100] status: error (visible error).' },
+		]);
+		expect(wakes).toHaveLength(1);
+		expect(registry.drainUnreadEvents().map((e) => e.event.summary)).toEqual([
+			"worker [sup100] status=blocked(question): Pick one",
+			"worker [sup100] status=error: visible error",
+		]);
+
+		// 5. Plain token alone (exit wait) still alerts on worker done
+		releaseMute();
+		emitStatus("done", { msg: "Finished" });
+		await flushAsync();
+		expect(notifications.at(-1)).toEqual({ level: "info", msg: 'Rex worker "worker" [sup100] finished.' });
+		releasePlain();
+		watcher.stop();
+	});
+
+	test("block subscribers get stream_resumed after the event stream reconnects", async () => {
+		const timers: Array<() => void> = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) =>
+				args[0] === "block" && args[1] === "ls"
+					? {
+							ok: true,
+							stdout: JSON.stringify({
+								blocks: [
+									{
+										block_id: "block:01a2-rsm001",
+										label: "worker",
+										creator_name: "com.superlogical.terminal",
+										flavor: "com.superlogical.terminal.shell",
+										placement: "placed",
+									},
+								],
+							}),
+						}
+					: { ok: true, stdout: "" },
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-rsm001",
+			label: "worker",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		const watcher = createPaneWatcher({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			wakeCooldownMs: 0,
+			notify: () => {},
+			wake: () => {},
+			persist: () => {},
+			setTimer: (fn) => {
+				timers.push(fn);
+				return timers.length;
+			},
+			clearTimer: () => {},
+		});
+		watcher.setSessionId("session:s1");
+		watcher.sync();
+		const received: string[] = [];
+		const unsubscribe = watcher.subscribeBlockEvents("block:01a2-rsm001", (ev) => received.push(ev.kind));
+
+		proc.eventStreams[0].emitClose(1, "socket reset");
+		expect(watcher.status()).toBe("reconnecting");
+		expect(received).toEqual([]);
+		timers[0]();
+		expect(proc.eventStreams).toHaveLength(2);
+		expect(received).toEqual(["stream_resumed"]);
+		await flushAsync();
+		expect(registry.has("block:01a2-rsm001")).toBe(true);
+
+		unsubscribe();
 		watcher.stop();
 	});
 });

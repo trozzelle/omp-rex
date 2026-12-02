@@ -500,4 +500,545 @@ describe("/rex commands", () => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	test("provides completions for agents flags and focus tracked panes (owned and watched)", () => {
+		const reg = createPaneRegistry("block:self");
+		reg.addOwned({
+			blockId: "block:01a2-own111",
+			label: "dev",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		reg.upsertWatched({ blockId: "block:01a2-sib111", label: "tests", createdAt: 2 });
+
+		const allSubs = getRexArgumentCompletions("");
+		expect(allSubs?.map((s) => s.value)).toEqual([
+			"status",
+			"panes",
+			"agents",
+			"focus",
+			"watch",
+			"unwatch",
+			"clean",
+			"rule",
+		]);
+
+		const agentsFlags = getRexArgumentCompletions("agents ");
+		expect(agentsFlags).toEqual([
+			{ value: "agents --all", label: "--all" },
+			{ value: "agents --blocked", label: "--blocked" },
+			{ value: "agents --self", label: "--self" },
+		]);
+
+		const agentsAfterAll = getRexArgumentCompletions("agents --all ");
+		expect(agentsAfterAll).toEqual([
+			{ value: "agents --all --blocked", label: "--blocked" },
+			{ value: "agents --all --self", label: "--self" },
+		]);
+
+		const agentsPartial = getRexArgumentCompletions("agents --all --b");
+		expect(agentsPartial).toEqual([{ value: "agents --all --blocked", label: "--blocked" }]);
+
+		expect(getRexArgumentCompletions("agents --all --blocked --self ")).toBeNull();
+
+		const focusAll = getRexArgumentCompletions("focus ", reg);
+		expect(focusAll).toEqual([
+			{ value: "focus own111", label: "dev [own111]" },
+			{ value: "focus sib111", label: "tests [sib111]" },
+		]);
+
+		const focusByLabel = getRexArgumentCompletions("focus de", reg);
+		expect(focusByLabel).toEqual([{ value: "focus own111", label: "dev [own111]" }]);
+
+		const focusByShortId = getRexArgumentCompletions("focus sib", reg);
+		expect(focusByShortId).toEqual([{ value: "focus sib111", label: "tests [sib111]" }]);
+
+		expect(getRexArgumentCompletions("focus own111 ", reg)).toBeNull();
+		expect(getRexArgumentCompletions("focus ")).toBeNull();
+	});
+
+	test("/rex agents supports session/server scopes, --blocked, --self, alert levels, and option validation", async () => {
+		let failScan = false;
+		const statusByBlock: Record<string, Record<string, unknown>> = {
+			"block:self": {
+				app: "omp",
+				state: "working",
+				title: "Coordinator",
+				updated_at: "2026-12-02T15:59:50Z",
+			},
+			"block:01a2-wrk111": {
+				app: "omp",
+				state: "working",
+				title: "Running tests",
+				updated_at: "2026-12-02T15:59:55Z",
+			},
+			"block:01a2-blk222": {
+				app: "claude",
+				state: "blocked",
+				kind: "approval",
+				message: "Approve rm?",
+				updated_at: "2026-12-02T15:59:40Z",
+			},
+			"block:01a2-err333": {
+				app: "codex",
+				state: "error",
+				message: "API 500",
+				updated_at: "2026-12-02T15:59:30Z",
+			},
+		};
+		let includeAlertInS1 = false;
+		let includeErrorInS1 = false;
+
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (failScan) {
+					return { ok: false, error: "rex_server_unavailable" };
+				}
+				if (args[0] === "ls" && args[1] === "--json") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							sessions: [
+								{ session_id: "session:s1", label: "main-repo" },
+								{ session_id: "session:s2", label: "other-repo" },
+							],
+						}),
+					};
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					const sid = args[2];
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: sid,
+							label: sid === "session:s1" ? "main-repo" : "other-repo",
+							windows: [{ window_id: "window:w1" }],
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					const sid = args[3];
+					if (sid === "session:s1") {
+						const blocks = [
+							{
+								block_id: "block:self",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+							{
+								block_id: "block:01a2-wrk111",
+								label: "worker-a",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+						];
+						if (includeAlertInS1) {
+							blocks.push({
+								block_id: "block:01a2-blk222",
+								label: "reviewer",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							});
+						}
+						if (includeErrorInS1) {
+							blocks.push({
+								block_id: "block:01a2-err333",
+								label: "fixer",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							});
+						}
+						return { ok: true, stdout: JSON.stringify({ blocks }) };
+					}
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:01a2-blk222",
+									label: "reviewer",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				if (
+					args[0] === "api" &&
+					args[1] === "call" &&
+					args[2] === "com.superlogical.terminal.program_status"
+				) {
+					const payload = JSON.parse(args[3]) as { block_id?: string };
+					const status = payload.block_id ? statusByBlock[payload.block_id] : undefined;
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							records: status ? [status] : [],
+						}),
+					};
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-wrk111",
+			label: "worker-a",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: 1,
+		});
+		const rex = createRexClient({ processPort: proc });
+		const fixedNow = Date.parse("2026-12-02T16:00:00Z");
+		const baseDeps = {
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			nowMs: () => fixedNow,
+		};
+
+		// Unknown flag or positional arg is rejected with exact error format
+		const badFlag = await runRexCommand("agents --bogus", baseDeps);
+		expect(badFlag).toEqual({
+			level: "error",
+			message:
+				'Unknown /rex agents option "--bogus". Usage: /rex agents [--all] [--blocked] [--self]',
+		});
+		const badPositional = await runRexCommand("agents extra", baseDeps);
+		expect(badPositional).toEqual({
+			level: "error",
+			message:
+				'Unknown /rex agents option "extra". Usage: /rex agents [--all] [--blocked] [--self]',
+		});
+
+		// Default session scope: working only -> level "info", excludes self
+		const sessionRes = await runRexCommand("agents", baseDeps);
+		expect(sessionRes.level).toBe("info");
+		expect(sessionRes.message).toContain("worker-a");
+		expect(sessionRes.message).toContain("worker:interactive");
+		expect(sessionRes.message).not.toContain("Coordinator");
+
+		// --self includes self block
+		const withSelf = await runRexCommand("agents --self", baseDeps);
+		expect(withSelf.level).toBe("info");
+		expect(withSelf.message).toContain("Coordinator");
+		expect(withSelf.message).toContain("self");
+
+		// Blocked agent elevates level to "warning"
+		includeAlertInS1 = true;
+		const withBlocked = await runRexCommand("agents", baseDeps);
+		expect(withBlocked.level).toBe("warning");
+		expect(withBlocked.message).toContain("BLOCKED(approval)");
+		expect(withBlocked.message).toContain("reviewer");
+
+		// --blocked filters to blocked agents only
+		const blockedOnly = await runRexCommand("agents --blocked", baseDeps);
+		expect(blockedOnly.level).toBe("warning");
+		expect(blockedOnly.message).toContain("reviewer");
+		expect(blockedOnly.message).not.toContain("worker-a");
+
+		// Error agent also elevates level to "warning"
+		includeAlertInS1 = false;
+		includeErrorInS1 = true;
+		const withError = await runRexCommand("agents", baseDeps);
+		expect(withError.level).toBe("warning");
+		expect(withError.message).toContain("ERROR");
+		expect(withError.message).toContain("fixer");
+		includeErrorInS1 = false;
+
+		// --all server scope works outside Rex (rexBlock=null) and when resolveSessionId returns null
+		const outsideAll = await runRexCommand("agents --all", {
+			...baseDeps,
+			rexBlock: null,
+			resolveSessionId: async () => null,
+		});
+		expect(outsideAll.level).toBe("warning");
+		expect(outsideAll.message).toContain("server scope");
+		expect(outsideAll.message).toContain("session=other-repo");
+		expect(outsideAll.message).toContain("reviewer");
+
+		const nullSessionAll = await runRexCommand("agents --all", {
+			...baseDeps,
+			resolveSessionId: async () => null,
+		});
+		expect(nullSessionAll.level).toBe("warning");
+		expect(nullSessionAll.message).toContain("server scope");
+
+		// Without --all outside Rex returns warning matching /rex panes convention
+		const outsideSession = await runRexCommand("agents", {
+			...baseDeps,
+			rexBlock: null,
+		});
+		expect(outsideSession.level).toBe("warning");
+		expect(outsideSession.message).toContain("REX_BLOCK unset");
+
+		// Without --all when session resolution fails returns error
+		const noSession = await runRexCommand("agents", {
+			...baseDeps,
+			resolveSessionId: async () => null,
+		});
+		expect(noSession.level).toBe("error");
+
+		// Scan errors propagate clearly
+		failScan = true;
+		const failedScan = await runRexCommand("agents --all", baseDeps);
+		expect(failedScan.level).toBe("error");
+		expect(failedScan.message).toContain("Failed to scan Rex agents:");
+		expect(failedScan.message).toContain("rex_server_unavailable");
+	});
+
+	test("/rex focus resolves tracked panes, current-session siblings, ambiguity, cross-session block IDs, and errors", async () => {
+		const focusedCalls: string[] = [];
+		const listedCallbacks: number[] = [];
+		let focusError: string | null = null;
+		const sessionBlocks = [
+			{
+				block_id: "block:self",
+				label: "omp",
+				creator_name: "com.superlogical.terminal",
+				flavor: "com.superlogical.terminal.shell",
+				placement: "placed",
+			},
+			{
+				block_id: "block:01a2-sib222",
+				label: "logs",
+				creator_name: "com.superlogical.terminal",
+				flavor: "com.superlogical.terminal.shell",
+				placement: "placed",
+			},
+			{
+				block_id: "block:01a2-dup333",
+				label: "dup",
+				creator_name: "com.superlogical.terminal",
+				flavor: "com.superlogical.terminal.shell",
+				placement: "placed",
+			},
+			{
+				block_id: "block:01a2-dup444",
+				label: "dup",
+				creator_name: "com.superlogical.terminal",
+				flavor: "com.superlogical.terminal.shell",
+				placement: "placed",
+			},
+		];
+
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks: sessionBlocks }) };
+				}
+				if (args[0] === "block" && args[1] === "focus") {
+					focusedCalls.push(args[2]);
+					if (focusError) {
+						return { ok: false, error: focusError };
+					}
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		const registry = createPaneRegistry("block:self");
+		registry.upsertWatched({ blockId: "block:01a2-trk111", label: "tests", createdAt: 1 });
+		const deps = {
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			onSessionBlocksListed: (blocks: readonly unknown[]) => {
+				listedCallbacks.push(blocks.length);
+			},
+		};
+
+		// Missing or extra args
+		expect(await runRexCommand("focus", deps)).toEqual({
+			level: "error",
+			message: "Usage: /rex focus <target>",
+		});
+		expect(await runRexCommand("focus a b", deps)).toEqual({
+			level: "error",
+			message: "Usage: /rex focus <target>",
+		});
+
+		// Tracked pane resolved by label without calling listBlocks
+		const trackedRes = await runRexCommand("focus tests", deps);
+		expect(trackedRes).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "tests" [trk111].',
+		});
+		expect(focusedCalls).toEqual(["block:01a2-trk111"]);
+		expect(listedCallbacks).toEqual([]);
+
+		// Untracked current-session sibling by label
+		const sibLabelRes = await runRexCommand("focus logs", deps);
+		expect(sibLabelRes).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "logs" [sib222].',
+		});
+		expect(focusedCalls).toEqual(["block:01a2-trk111", "block:01a2-sib222"]);
+		expect(listedCallbacks).toEqual([4]);
+
+		// Untracked current-session sibling by short ID suffix
+		const sibSuffixRes = await runRexCommand("focus sib222", deps);
+		expect(sibSuffixRes).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "logs" [sib222].',
+		});
+
+		// Ambiguous sibling target returns error cleanly without calling focusBlock
+		const beforeAmbiguousCount = focusedCalls.length;
+		const ambigRes = await runRexCommand("focus dup", deps);
+		expect(ambigRes.level).toBe("error");
+		expect(ambigRes.message).toContain("ambiguous");
+		expect(ambigRes.message).toContain("dup333");
+		expect(ambigRes.message).toContain("dup444");
+		expect(focusedCalls.length).toBe(beforeAmbiguousCount);
+
+		// Ambiguous tracked pane target returns error cleanly without falling through
+		registry.addOwned({
+			blockId: "block:01a2-amb555",
+			label: "shared",
+			placement: "split-right",
+			createdAt: 2,
+		});
+		registry.addOwned({
+			blockId: "block:01a2-amb666",
+			label: "shared",
+			placement: "split-below",
+			createdAt: 3,
+		});
+		const ambigTrackedRes = await runRexCommand("focus shared", deps);
+		expect(ambigTrackedRes.level).toBe("error");
+		expect(ambigTrackedRes.message).toContain("ambiguous");
+		expect(focusedCalls.length).toBe(beforeAmbiguousCount);
+
+		// Direct cross-session block:... ID fallback (inside Rex and outside Rex)
+		const crossRes = await runRexCommand("focus block:01a2-ext999", deps);
+		expect(crossRes).toEqual({
+			level: "info",
+			message: "Focused Rex pane block:01a2-ext999.",
+		});
+		expect(focusedCalls[focusedCalls.length - 1]).toBe("block:01a2-ext999");
+
+		const outsideCrossRes = await runRexCommand("focus block:01a2-ext888", {
+			...deps,
+			rexBlock: null,
+		});
+		expect(outsideCrossRes).toEqual({
+			level: "info",
+			message: "Focused Rex pane block:01a2-ext888.",
+		});
+		expect(focusedCalls[focusedCalls.length - 1]).toBe("block:01a2-ext888");
+
+		// Unknown non-block target returns clear error without calling focusBlock
+		const beforeMissingCount = focusedCalls.length;
+		const missingRes = await runRexCommand("focus nonexistent", deps);
+		expect(missingRes.level).toBe("error");
+		expect(missingRes.message).toContain("nonexistent");
+		expect(focusedCalls.length).toBe(beforeMissingCount);
+
+		// Invalid block:... ID is rejected without calling focusBlock
+		const invalidBlockRes = await runRexCommand("focus block:../bad", deps);
+		expect(invalidBlockRes.level).toBe("error");
+		expect(focusedCalls.length).toBe(beforeMissingCount);
+
+		// focusBlock failure propagates clearly
+		focusError = "block_not_found";
+		const focusFailRes = await runRexCommand("focus trk111", deps);
+		expect(focusFailRes).toEqual({
+			level: "error",
+			message: 'Failed to focus Rex pane "tests" [trk111]: block_not_found',
+		});
+		focusError = null;
+
+		// Unknown subcommand usage string mentions agents and focus
+		const unknownSub = await runRexCommand("bogus", deps);
+		expect(unknownSub.level).toBe("warning");
+		expect(unknownSub.message).toContain("agents");
+		expect(unknownSub.message).toContain("focus");
+	});
+
+	test("/rex focus resolves short IDs and labels that /rex agents --all lists from other sessions", async () => {
+		const focusedCalls: string[] = [];
+		const blocksBySession: Record<string, Array<Record<string, string>>> = {
+			"session:s1": [{ block_id: "block:self", label: "omp" }],
+			"session:s2": [
+				{ block_id: "block:01a2-far777", label: "far-agent" },
+				{ block_id: "block:01a2-dup111", label: "twin" },
+			],
+			"session:s3": [{ block_id: "block:01a2-dup222", label: "twin" }],
+		};
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							sessions: Object.keys(blocksBySession).map((session_id) => ({ session_id, label: session_id })),
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					const blocks = (blocksBySession[args[3]] ?? []).map((b) => ({
+						...b,
+						creator_name: "com.superlogical.terminal",
+						flavor: "com.superlogical.terminal.shell",
+						placement: "placed",
+					}));
+					return { ok: true, stdout: JSON.stringify({ blocks }) };
+				}
+				if (args[0] === "block" && args[1] === "focus") {
+					focusedCalls.push(args[2]);
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const deps = {
+			rex: createRexClient({ processPort: proc }),
+			registry: createPaneRegistry("block:self"),
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		};
+
+		expect(await runRexCommand("focus far777", deps)).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "far-agent" [far777].',
+		});
+		expect(await runRexCommand("focus far-agent", { ...deps, rexBlock: null })).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "far-agent" [far777].',
+		});
+		expect(focusedCalls).toEqual(["block:01a2-far777", "block:01a2-far777"]);
+
+		const ambiguous = await runRexCommand("focus twin", deps);
+		expect(ambiguous.level).toBe("error");
+		expect(ambiguous.message).toContain("ambiguous");
+		expect(focusedCalls).toHaveLength(2);
+
+		expect(await runRexCommand("focus nowhere", deps)).toEqual({
+			level: "error",
+			message: 'No Rex pane matching "nowhere".',
+		});
+	});
 });

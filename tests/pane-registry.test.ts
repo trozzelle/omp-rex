@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
 	PANES_ENTRY_TYPE,
+	WORKER_MODES,
 	createPaneRegistry,
 	extractLatestPersistedPanes,
 	formatPaneSummary,
+	isValidWorkerMode,
 	refreshPaneMetadata,
 	shortBlockId,
+	type WorkerMode,
 } from "../src/pane-registry.ts";
 import { createRexClient } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
@@ -318,5 +321,341 @@ describe("PaneRegistry", () => {
 		reg.clear();
 		expect(reg.list()).toEqual([]);
 		expect(reg.drainUnreadEvents()).toEqual([]);
+	});
+
+	test("persists and reconciles workerMode for owned panes only while staying backward compatible with v1 snapshots", () => {
+		for (const mode of WORKER_MODES) {
+			expect(isValidWorkerMode(mode)).toBe(true);
+		}
+		expect(isValidWorkerMode("batch")).toBe(false);
+		expect(isValidWorkerMode(undefined)).toBe(false);
+		expect(isValidWorkerMode(null)).toBe(false);
+
+		const reg = createPaneRegistry("block:self");
+		const workerInteractive = reg.addOwned({
+			blockId: "block:01a2-wrk001",
+			label: "worker-a",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: 10,
+		});
+		const workerPrint = reg.addOwned({
+			blockId: "block:01a2-wrk002",
+			label: "worker-b",
+			placement: "split-below",
+			workerMode: "print",
+			createdAt: 11,
+		});
+		const plainOwned = reg.addOwned({
+			blockId: "block:01a2-own003",
+			label: "dev",
+			placement: "split-right",
+			createdAt: 12,
+		});
+		const invalidModeOwned = reg.addOwned({
+			blockId: "block:01a2-own004",
+			label: "badmode",
+			placement: "split-right",
+			workerMode: "invalid" as unknown as WorkerMode,
+			createdAt: 13,
+		});
+
+		expect(workerInteractive.workerMode).toBe("interactive");
+		expect(workerPrint.workerMode).toBe("print");
+		expect(plainOwned.workerMode).toBeUndefined();
+		expect(invalidModeOwned.workerMode).toBeUndefined();
+
+		// upsertWatched on an existing owned worker preserves workerMode
+		reg.upsertWatched({
+			blockId: "block:01a2-wrk001",
+			label: "worker-a",
+			wakeOnFail: true,
+			createdAt: 14,
+		});
+		expect(reg.get("block:01a2-wrk001")?.workerMode).toBe("interactive");
+
+		const persisted = reg.toPersistedEntry("session:s1");
+		const persistedPlain = persisted.panes.find((p) => p.blockId === "block:01a2-own003")!;
+		expect("workerMode" in persistedPlain).toBe(false);
+		expect(persisted.panes.find((p) => p.blockId === "block:01a2-wrk001")?.workerMode).toBe(
+			"interactive",
+		);
+		expect(persisted.panes.find((p) => p.blockId === "block:01a2-wrk002")?.workerMode).toBe(
+			"print",
+		);
+
+		// Raw v1 snapshot with watched pane carrying bogus workerMode and owned pane with invalid workerMode
+		const extracted = extractLatestPersistedPanes(
+			[
+				{
+					type: "custom",
+					customType: PANES_ENTRY_TYPE,
+					data: {
+						version: 1,
+						sessionId: "session:s1",
+						panes: [
+							...persisted.panes,
+							{
+								blockId: "block:01a2-wat005",
+								label: "watched-pane",
+								role: "watched",
+								workerMode: "interactive",
+								writable: false,
+								wakeOnFail: false,
+								placement: "existing",
+								createdAt: 15,
+							},
+							{
+								blockId: "block:01a2-own006",
+								label: "legacy-v1",
+								role: "owned",
+								workerMode: "bogus",
+								writable: true,
+								wakeOnFail: false,
+								placement: "split-right",
+								createdAt: 16,
+							},
+						],
+					},
+				},
+			],
+			"session:s1",
+		);
+		expect(extracted).not.toBeNull();
+		const parsedWatched = extracted!.panes.find((p) => p.blockId === "block:01a2-wat005")!;
+		expect("workerMode" in parsedWatched).toBe(false);
+		const parsedLegacy = extracted!.panes.find((p) => p.blockId === "block:01a2-own006")!;
+		expect("workerMode" in parsedLegacy).toBe(false);
+
+		const restored = createPaneRegistry("block:self");
+		const liveBlocks = [
+			"block:01a2-wrk001",
+			"block:01a2-wrk002",
+			"block:01a2-own003",
+			"block:01a2-wat005",
+			"block:01a2-own006",
+		].map((blockId) => ({
+			blockId,
+			label: "",
+			creatorName: "com.superlogical.terminal",
+			flavor: "com.superlogical.terminal.shell",
+			placement: "placed",
+		}));
+		restored.reconcileFromPersisted(
+			{
+				...extracted!,
+				panes: [
+					...extracted!.panes,
+					// Also verify reconcileFromPersisted strips workerMode if passed directly on watched item
+					{
+						blockId: "block:01a2-wat005",
+						label: "watched-pane",
+						role: "watched",
+						workerMode: "print",
+						writable: false,
+						wakeOnFail: false,
+						placement: "existing",
+						createdAt: 15,
+					},
+				],
+			},
+			liveBlocks,
+		);
+		expect(restored.get("block:01a2-wrk001")?.workerMode).toBe("interactive");
+		expect(restored.get("block:01a2-wrk002")?.workerMode).toBe("print");
+		expect(restored.get("block:01a2-own003")?.workerMode).toBeUndefined();
+		expect(restored.get("block:01a2-wat005")?.workerMode).toBeUndefined();
+		expect(restored.get("block:01a2-own006")?.workerMode).toBeUndefined();
+	});
+
+	test("records dispatch timestamps and snapshots programStatus.updatedAt", () => {
+		const reg = createPaneRegistry("block:self");
+		reg.addOwned({
+			blockId: "block:01a2-dsp001",
+			label: "worker",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: 1,
+		});
+
+		// No-op on unknown block
+		reg.recordDispatched("block:missing", 100);
+		expect(reg.get("block:missing")).toBeUndefined();
+
+		reg.recordProgramStatus(
+			"block:01a2-dsp001",
+			{ state: "done", updatedAt: "2026-12-02T10:00:00Z" },
+			50,
+		);
+		reg.recordDispatched("block:01a2-dsp001", 100);
+		expect(reg.get("block:01a2-dsp001")?.lastDispatchedAt).toBe(100);
+		expect(reg.get("block:01a2-dsp001")?.lastDispatchedStatusAt).toBe("2026-12-02T10:00:00Z");
+
+		// Clearing program status and dispatching again clears lastDispatchedStatusAt
+		reg.recordProgramStatus("block:01a2-dsp001", null, 150);
+		reg.recordDispatched("block:01a2-dsp001", 200);
+		expect(reg.get("block:01a2-dsp001")?.lastDispatchedAt).toBe(200);
+		expect(reg.get("block:01a2-dsp001")?.lastDispatchedStatusAt).toBeUndefined();
+
+		// Re-upserting a watched pane preserves dispatch metadata
+		reg.upsertWatched({
+			blockId: "block:01a2-dsp002",
+			label: "watched-worker",
+			writable: true,
+			createdAt: 10,
+		});
+		reg.recordProgramStatus(
+			"block:01a2-dsp002",
+			{ state: "idle", updatedAt: "2026-12-02T10:05:00Z" },
+			20,
+		);
+		reg.recordDispatched("block:01a2-dsp002", 30);
+		reg.upsertWatched({
+			blockId: "block:01a2-dsp002",
+			label: "watched-worker",
+			wakeOnFail: true,
+			createdAt: 40,
+		});
+		expect(reg.get("block:01a2-dsp002")?.lastDispatchedAt).toBe(30);
+		expect(reg.get("block:01a2-dsp002")?.lastDispatchedStatusAt).toBe("2026-12-02T10:05:00Z");
+	});
+
+	test("tracks blocked, error, and worker done transitions of the root status record", () => {
+		const reg = createPaneRegistry("block:self");
+		reg.addOwned({
+			blockId: "block:01a2-wrk111",
+			label: "w1",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: 1,
+		});
+		reg.addOwned({
+			blockId: "block:01a2-pln222",
+			label: "plain",
+			placement: "split-below",
+			createdAt: 2,
+		});
+
+		// Root working status
+		expect(
+			reg.recordProgramStatus("block:01a2-wrk111", { state: "working", message: "Thinking" }, 10),
+		).toBeNull();
+		expect(reg.get("block:01a2-wrk111")?.programStatus?.state).toBe("working");
+
+		// Root blocked transition emits unread event with kind and message
+		const blockedEv = reg.recordProgramStatus(
+			"block:01a2-wrk111",
+			{ state: "blocked", kind: "approval", message: "Allow bash?" },
+			20,
+		);
+		expect(blockedEv).toEqual({
+			at: 20,
+			kind: "status_changed",
+			summary: "w1 [wrk111] status=blocked(approval): Allow bash?",
+		});
+
+		// Repeated blocked heartbeat (even uppercase) is deduplicated
+		expect(
+			reg.recordProgramStatus(
+				"block:01a2-wrk111",
+				{ state: "BLOCKED", kind: "approval", message: "Allow bash?" },
+				21,
+			),
+		).toBeNull();
+
+		// Transition to done on worker emits unread event
+		const doneEv = reg.recordProgramStatus(
+			"block:01a2-wrk111",
+			{ state: "done", message: "All tests pass" },
+			30,
+		);
+		expect(doneEv).toEqual({
+			at: 30,
+			kind: "status_changed",
+			summary: "w1 [wrk111] status=done: All tests pass",
+		});
+		// Repeated done is deduplicated
+		expect(reg.recordProgramStatus("block:01a2-wrk111", { state: "done" }, 31)).toBeNull();
+
+		// Non-worker pane transitioning to done does NOT emit an unread event
+		expect(
+			reg.recordProgramStatus("block:01a2-pln222", { state: "done", message: "Finished" }, 40),
+		).toBeNull();
+		// Unknown states stay unknown and raise no unread events
+		expect(reg.recordProgramStatus("block:01a2-pln222", { state: "custom_unknown" }, 41)).toBeNull();
+		expect(reg.recordProgramStatus("block:01a2-pln222", { state: "idle" }, 42)).toBeNull();
+
+		const drained = reg.drainUnreadEvents();
+		expect(drained).toHaveLength(2);
+		expect(drained[0].event.summary).toBe("w1 [wrk111] status=blocked(approval): Allow bash?");
+		expect(drained[1].event.summary).toBe("w1 [wrk111] status=done: All tests pass");
+
+		// suppressUnread returns transition event and updates state without buffering unreadEvents
+		const suppressedBlocked = reg.recordProgramStatus(
+			"block:01a2-wrk111",
+			{ state: "blocked", kind: "input", message: "Enter code" },
+			50,
+			{ suppressUnread: true },
+		);
+		expect(suppressedBlocked).toEqual({
+			at: 50,
+			kind: "status_changed",
+			summary: "w1 [wrk111] status=blocked(input): Enter code",
+		});
+		expect(reg.get("block:01a2-wrk111")?.programStatus?.state).toBe("blocked");
+		// Deduplication still holds after suppressUnread update
+		expect(
+			reg.recordProgramStatus(
+				"block:01a2-wrk111",
+				{ state: "blocked", kind: "input", message: "Still waiting" },
+				51,
+				{ suppressUnread: true },
+			),
+		).toBeNull();
+		expect(reg.drainUnreadEvents()).toEqual([]);
+	});
+
+	test("formatPaneSummary renders worker role tags and blocked(kind) status tags", () => {
+		const reg = createPaneRegistry("block:self");
+		const worker = reg.addOwned({
+			blockId: "block:01a2-wrk901",
+			label: "agent",
+			placement: "split-right",
+			workerMode: "interactive",
+			createdAt: 1,
+		});
+		expect(formatPaneSummary(worker)).toBe(
+			"- agent [wrk901] (worker:interactive, rw, running)",
+		);
+
+		reg.recordProgramStatus("block:01a2-wrk901", { state: "working" }, 2);
+		expect(formatPaneSummary(reg.get("block:01a2-wrk901")!)).toBe(
+			"- agent [wrk901] (worker:interactive, rw, running, status=working)",
+		);
+
+		reg.recordProgramStatus(
+			"block:01a2-wrk901",
+			{ state: "blocked", kind: "approval", message: "Run rm?" },
+			3,
+		);
+		expect(formatPaneSummary(reg.get("block:01a2-wrk901")!)).toBe(
+			"- agent [wrk901] (worker:interactive, rw, running, status=blocked(approval))",
+		);
+
+		reg.recordProgramStatus("block:01a2-wrk901", { state: "blocked" }, 4);
+		expect(formatPaneSummary(reg.get("block:01a2-wrk901")!)).toBe(
+			"- agent [wrk901] (worker:interactive, rw, running, status=blocked)",
+		);
+
+		const printWorker = reg.addOwned({
+			blockId: "block:01a2-wrk902",
+			label: "oneshot",
+			placement: "split-below",
+			workerMode: "print",
+			createdAt: 5,
+		});
+		expect(formatPaneSummary(printWorker)).toBe(
+			"- oneshot [wrk902] (worker:print, rw, running)",
+		);
 	});
 });

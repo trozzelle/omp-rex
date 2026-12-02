@@ -1657,4 +1657,321 @@ describe("omp-rex v2 extension integration", () => {
 		) as { systemPrompt?: string };
 		expect(turnAfterClean.systemPrompt).not.toContain("Recent Rex pane events:");
 	});
+
+	test("runs interactive worker end-to-end over PaneWatcher's single event stream with blocked alerts and clean completion", async () => {
+		const fake = createFakePi();
+		const notes: Array<{ msg: string; level: string }> = [];
+		let markProbeStarted!: () => void;
+		const probeStarted = new Promise<void>((resolve) => {
+			markProbeStarted = resolve;
+		});
+
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:01a2-self00",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ session_id: "session:s1", label: "work", windows: [{}] }),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks: [] }) };
+				}
+				if (args[0] === "split") {
+					return { ok: true, stdout: JSON.stringify({ block_ids: ["block:01a2-wrk001"] }) };
+				}
+				if (args[0] === "api" && args[1] === "call" && args[2] === "com.superlogical.terminal.program_status") {
+					markProbeStarted();
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				if (args[0] === "capture") {
+					return { ok: true, stdout: "check 1 ok\nAll checks passed\n" };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: { REX_BLOCK: "block:01a2-self00" },
+			execPath: "/opt/omp/bin/omp",
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+
+		const ctx: OmpExtensionContext = {
+			hasUI: true,
+			cwd: "/repo",
+			sessionManager: { getBranch: () => [] },
+			ui: { notify: (msg, level) => notes.push({ msg, level }) },
+		};
+		await fake.handlers.get("session_start")?.({}, ctx);
+
+		let settled = false;
+		const workerPromise = fake.tools
+			.get("rex_pane")!
+			.execute(
+				"w1",
+				{ action: "worker", wait: true, prompt: "Run checks", label: "checker" },
+				undefined,
+				undefined,
+				{ cwd: "/repo" },
+			)
+			.then((res) => {
+				settled = true;
+				return res;
+			});
+
+		await probeStarted;
+		await Promise.resolve();
+
+		// Verify spawnBlock used options.execPath via resolveOmpBinPath, ["--", "Run checks"], and the login shell
+		const splitCall = proc.calls.find((c) => c.args[0] === "split");
+		expect(splitCall).toBeDefined();
+		expect(splitCall!.args).not.toContain("--shell=none");
+		expect(splitCall!.args).toContain("--focus=false");
+		const sepIdx = splitCall!.args.indexOf("--");
+		expect(splitCall!.args.slice(sepIdx + 1)).toEqual(["/opt/omp/bin/omp", "--", "Run checks"]);
+
+		// Verify ONLY ONE rex events stream is spawned (PaneWatcher's live stream, zero duplicate fallback streams)
+		expect(proc.eventStreams).toHaveLength(1);
+		expect(settled).toBe(false);
+
+		const emitBlockEvent = (name: string, payload: Record<string, unknown>) => {
+			proc.eventStreams[0].emitLine(
+				JSON.stringify({
+					type: "session_event",
+					payload: {
+						session_id: "session:s1",
+						event: {
+							type: "block_event",
+							payload: {
+								block_id: "block:01a2-wrk001",
+								creator_name: "com.superlogical.terminal",
+								name,
+								payload,
+							},
+						},
+					},
+				}),
+			);
+		};
+
+		// Emit blocked permission status -> warns UI with /rex focus hint, never steals focus, keeps waiting
+		emitBlockEvent("program_status_changed", {
+			id: "",
+			record: {
+				state: "blocked",
+				kind: "permission",
+				msg: "Allow bash?",
+				app: "omp",
+			},
+		});
+		await Promise.resolve();
+
+		expect(notes).toHaveLength(1);
+		expect(notes[0].level).toBe("warning");
+		expect(notes[0].msg).toContain('"checker" [wrk001]');
+		expect(notes[0].msg).toContain("blocked(permission): Allow bash?");
+		expect(notes[0].msg).toContain("/rex focus wrk001");
+		expect(proc.calls.filter((c) => c.args[0] === "block" && c.args[1] === "focus")).toHaveLength(0);
+		expect(settled).toBe(false);
+		expect(proc.eventStreams).toHaveLength(1);
+
+		// Emit done status -> resolves cleanly, captures output, leaves pane open, no duplicate toast, no stale unreadEvents
+		emitBlockEvent("program_status_changed", {
+			id: "",
+			record: {
+				state: "done",
+				msg: "Checks complete",
+				app: "omp",
+			},
+		});
+
+		const workerRes = await workerPromise;
+		expect(workerRes.isError).toBeFalsy();
+		expect(workerRes.details).toMatchObject({
+			action: "worker",
+			mode: "interactive",
+			waitFor: "status",
+			outcome: "status_done",
+			closed: false,
+			output: "check 1 ok\nAll checks passed",
+		});
+		expect(workerRes.content[0].text).toContain("status=done");
+		expect(workerRes.content[0].text).toContain("All checks passed");
+		expect(proc.calls.filter((c) => c.args[0] === "block" && c.args[1] === "close")).toHaveLength(0);
+		expect(proc.calls.filter((c) => c.args[0] === "block" && c.args[1] === "focus")).toHaveLength(0);
+		expect(notes).toHaveLength(1);
+		expect(proc.eventStreams).toHaveLength(1);
+
+		// Next turn context reflects tracked pane without stale unread events
+		const nextTurn = fake.handlers.get("before_agent_start")?.(
+			{ systemPrompt: "Base" },
+			ctx,
+		) as { systemPrompt?: string };
+		expect(nextTurn.systemPrompt).toContain(REX_CONTEXT_MARKER);
+		expect(nextTurn.systemPrompt).toContain("checker [wrk001]");
+		expect(nextTurn.systemPrompt).not.toContain("Recent Rex pane events:");
+
+		await fake.handlers.get("session_shutdown")?.({}, ctx);
+	});
+
+	test("supports /rex agents warning on blocked sibling and /rex focus for tracked and sibling panes", async () => {
+		const fake = createFakePi();
+		const notes: Array<{ msg: string; level: string }> = [];
+		const focusedBlocks: string[] = [];
+
+		const sessionBlocks = [
+			{
+				block_id: "block:01a2-self00",
+				label: "omp",
+				creator_name: "com.superlogical.terminal",
+				flavor: "com.superlogical.terminal.shell",
+				placement: "placed",
+			},
+			{
+				block_id: "block:01a2-own100",
+				label: "worker-a",
+				creator_name: "com.superlogical.terminal",
+				flavor: "com.superlogical.terminal.shell",
+				placement: "placed",
+			},
+			{
+				block_id: "block:01a2-sib200",
+				label: "codex-sib",
+				creator_name: "com.superlogical.terminal",
+				flavor: "com.superlogical.terminal.shell",
+				placement: "placed",
+			},
+		];
+
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ session_id: "session:s1", block: sessionBlocks[0] }),
+					};
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ session_id: "session:s1", label: "work", windows: [{}] }),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks: sessionBlocks }) };
+				}
+				if (args[0] === "split") {
+					return { ok: true, stdout: JSON.stringify({ block_ids: ["block:01a2-own100"] }) };
+				}
+				if (args[0] === "api" && args[1] === "call" && args[2] === "com.superlogical.terminal.program_status") {
+					const payload = JSON.parse(args[3]) as { block_id: string };
+					if (payload.block_id === "block:01a2-sib200") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								records: [
+									{
+										state: "blocked",
+										kind: "permission",
+										msg: "Approve git push?",
+										app: "codex",
+									},
+								],
+							}),
+						};
+					}
+					if (payload.block_id === "block:01a2-own100") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								records: [
+									{
+										state: "working",
+										msg: "Running suite",
+										app: "omp",
+									},
+								],
+							}),
+						};
+					}
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				if (args[0] === "block" && args[1] === "focus") {
+					focusedBlocks.push(args[2]);
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: { REX_BLOCK: "block:01a2-self00" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+
+		const rexCmd = fake.commands.get("rex")!;
+		expect(rexCmd.description).toContain("agents");
+		expect(rexCmd.description).toContain("focus");
+
+		const ctx: OmpExtensionContext = {
+			hasUI: true,
+			cwd: "/repo",
+			sessionManager: { getBranch: () => [] },
+			ui: { notify: (msg, level) => notes.push({ msg, level }) },
+		};
+		await fake.handlers.get("session_start")?.({}, ctx);
+
+		// Spawn a tracked interactive worker (non-blocking) so registry has worker-a
+		await fake.tools.get("rex_pane")!.execute(
+			"w-bg",
+			{ action: "worker", prompt: "Run suite", label: "worker-a" },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+
+		// /rex agents warns when a sibling agent is blocked and never steals focus
+		await rexCmd.handler("agents", ctx);
+		expect(notes).toHaveLength(1);
+		expect(notes[0].level).toBe("warning");
+		expect(notes[0].msg).toContain('BLOCKED(permission) codex "codex-sib" [sib200]');
+		expect(notes[0].msg).toContain("Approve git push?");
+		expect(notes[0].msg).toContain('WORKING omp "worker-a" [own100] (worker:interactive)');
+		expect(notes[0].msg).toContain("/rex focus <shortId>");
+		expect(focusedBlocks).toEqual([]);
+
+		// /rex focus resolves a tracked pane by label
+		notes.length = 0;
+		await rexCmd.handler("focus worker-a", ctx);
+		expect(notes).toEqual([{ level: "info", msg: 'Focused Rex pane "worker-a" [own100].' }]);
+		expect(focusedBlocks).toEqual(["block:01a2-own100"]);
+
+		// /rex focus resolves an untracked sibling block by short ID
+		notes.length = 0;
+		await rexCmd.handler("focus sib200", ctx);
+		expect(notes).toEqual([{ level: "info", msg: 'Focused Rex pane "codex-sib" [sib200].' }]);
+		expect(focusedBlocks).toEqual(["block:01a2-own100", "block:01a2-sib200"]);
+
+		await fake.handlers.get("session_shutdown")?.({}, ctx);
+	});
 });

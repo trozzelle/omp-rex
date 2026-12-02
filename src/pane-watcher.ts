@@ -1,16 +1,15 @@
-import {
-	formatPaneRef,
-	shortBlockId,
-	type PaneRegistry,
-	type PaneRole,
-} from "./pane-registry.ts";
+import { formatPaneRef, shortBlockId, type PaneRegistry, type PaneRole } from "./pane-registry.ts";
+import { describeProgramStatus, formatStatusDetail, normalizeProgramState } from "./program-status.ts";
 import {
 	parseSessionEventLine,
 	type RexBlockInfo,
 	type RexClient,
 	type RexEventStreamHandle,
+	type RexProgramStatus,
+	type RexSessionEvent,
 } from "./rex.ts";
 import { safeMarkdownFence, sanitizeSingleLine, tailBoundedOutput } from "./text.ts";
+import { clearUnrefTimer, setUnrefTimer } from "./timers.ts";
 
 export type WatcherStatus = "idle" | "running" | "reconnecting";
 export type WatcherNotifyLevel = "info" | "warning" | "error";
@@ -38,13 +37,47 @@ export interface PaneWatcherDeps {
 
 export type ReleaseBlockSuppression = (options?: { readonly exitHandled?: boolean }) => void;
 
+export interface SuppressBlockEventsOptions {
+	/**
+	 * For status waits, which report status themselves: mute status toasts, error wakes, and
+	 * unread status events. Without it only exit and close notifications are suppressed.
+	 */
+	readonly muteStatus?: boolean;
+	/** With muteStatus, still toast blocked reports (status waits that do not stop on blocked). */
+	readonly keepBlockedNotifications?: boolean;
+}
+
+/**
+ * Events delivered to block subscribers. `stream_resumed` follows a reopen of the session event
+ * stream (reconnect or session reset): events may have been lost in the gap, so subscribers
+ * should re-read state. A block that vanished in the gap gets a synthetic `block_closed`.
+ */
+export type BlockStreamEvent =
+	| Exclude<RexSessionEvent, { readonly kind: "other" }>
+	| { readonly kind: "stream_resumed"; readonly blockId: string };
+
+export type BlockEventListener = (event: BlockStreamEvent) => void;
+
 export interface PaneWatcher {
 	sync(): void;
 	stop(): void;
 	status(): WatcherStatus;
 	setSessionId(sessionId: string | null): void;
 	resetSession(): void;
-	suppressBlockEvents(blockId: string): ReleaseBlockSuppression;
+	suppressBlockEvents(
+		blockId: string,
+		options?: SuppressBlockEventsOptions,
+	): ReleaseBlockSuppression;
+	/**
+	 * Subscribers keep the event stream open even when no live pane is tracked, so a status wait
+	 * keeps observing its block after `/rex unwatch` or `/rex clean`.
+	 */
+	subscribeBlockEvents(blockId: string, listener: BlockEventListener): () => void;
+	/**
+	 * Applies a probed root status exactly like a live root status event: registry update, toasts
+	 * and wakes under the current suppression. Not delivered to subscribers.
+	 */
+	recordProbedStatus(blockId: string, status: RexProgramStatus | null): void;
 }
 
 const INITIAL_BACKOFF_MS = 500;
@@ -60,15 +93,8 @@ function safeDisplayLabel(label: string, blockId: string): string {
 
 export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	const nowMs = deps.nowMs ?? Date.now;
-	const setTimer =
-		deps.setTimer ??
-		((fn, delay) => {
-			const handle = setTimeout(fn, delay);
-			handle.unref?.();
-			return handle;
-		});
-	const clearTimer =
-		deps.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+	const setTimer = deps.setTimer ?? setUnrefTimer;
+	const clearTimer = deps.clearTimer ?? clearUnrefTimer;
 
 	let sessionId: string | null = null;
 	let sessionGeneration = 0;
@@ -78,17 +104,51 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	let stopped = false;
 	let backoffMs = INITIAL_BACKOFF_MS;
 	let reconnectTimer: unknown = null;
+	// Set by resetSession while subscribers exist: the next stream open must tell them to re-read.
+	let resumeOnNextOpen = false;
 	const lastWakeAt = new Map<string, number>();
-	const suppressedBlocks = new Map<string, Set<{ sawExit: boolean }>>();
+	interface SuppressionToken {
+		sawExit: boolean;
+		readonly muteStatus: boolean;
+		readonly keepBlockedNotifications: boolean;
+	}
+	const suppressedBlocks = new Map<string, Set<SuppressionToken>>();
 	const handledExitBlocks = new Set<string>();
+	const blockListeners = new Map<string, Set<BlockEventListener>>();
 
 	function isSuppressed(blockId: string): boolean {
 		const tokens = suppressedBlocks.get(blockId);
 		return tokens !== undefined && tokens.size > 0;
 	}
 
-	function suppressBlockEvents(blockId: string): ReleaseBlockSuppression {
-		const token = { sawExit: false };
+	// Status output is muted only while every holder asked for it, so a concurrent exit wait or
+	// close keeps the alerts it never opted out of.
+	function isStatusMuted(blockId: string): boolean {
+		const tokens = suppressedBlocks.get(blockId);
+		if (!tokens || tokens.size === 0) return false;
+		for (const token of tokens) {
+			if (!token.muteStatus) return false;
+		}
+		return true;
+	}
+
+	function isBlockedNotificationMuted(blockId: string): boolean {
+		if (!isStatusMuted(blockId)) return false;
+		for (const token of suppressedBlocks.get(blockId) ?? []) {
+			if (token.keepBlockedNotifications) return false;
+		}
+		return true;
+	}
+
+	function suppressBlockEvents(
+		blockId: string,
+		options?: SuppressBlockEventsOptions,
+	): ReleaseBlockSuppression {
+		const token: SuppressionToken = {
+			sawExit: false,
+			muteStatus: options?.muteStatus === true,
+			keepBlockedNotifications: options?.keepBlockedNotifications === true,
+		};
 		let tokens = suppressedBlocks.get(blockId);
 		if (!tokens) {
 			tokens = new Set();
@@ -96,7 +156,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		}
 		tokens.add(token);
 		let released = false;
-		return (options) => {
+		return (releaseOptions) => {
 			if (released) return;
 			released = true;
 			const activeTokens = suppressedBlocks.get(blockId);
@@ -106,14 +166,51 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 					suppressedBlocks.delete(blockId);
 				}
 			}
-			if (options?.exitHandled && !token.sawExit && deps.registry.has(blockId)) {
+			if (releaseOptions?.exitHandled && !token.sawExit && deps.registry.has(blockId)) {
 				handledExitBlocks.add(blockId);
 			}
 		};
 	}
 
+	function subscribeBlockEvents(blockId: string, listener: BlockEventListener): () => void {
+		let listeners = blockListeners.get(blockId);
+		if (!listeners) {
+			listeners = new Set();
+			blockListeners.set(blockId, listeners);
+		}
+		listeners.add(listener);
+		sync();
+		let unsubscribed = false;
+		return () => {
+			if (unsubscribed) return;
+			unsubscribed = true;
+			const active = blockListeners.get(blockId);
+			if (active) {
+				active.delete(listener);
+				if (active.size === 0) {
+					blockListeners.delete(blockId);
+				}
+			}
+			sync();
+		};
+	}
+
+	function deliver(blockId: string, event: BlockStreamEvent): void {
+		const listeners = blockListeners.get(blockId);
+		if (!listeners || listeners.size === 0) return;
+		for (const listener of [...listeners]) {
+			try {
+				listener(event);
+			} catch {
+				// Listener errors must never disrupt watcher event processing.
+			}
+		}
+	}
+
 	function shouldRun(): boolean {
-		return !stopped && Boolean(sessionId) && deps.registry.liveCount() > 0;
+		return (
+			!stopped && Boolean(sessionId) && (deps.registry.liveCount() > 0 || blockListeners.size > 0)
+		);
 	}
 
 	function clearReconnectTimer(): void {
@@ -191,6 +288,8 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 
 		if (parsed.kind === "other") return;
 
+		deliver(parsed.blockId, parsed);
+
 		if (parsed.kind === "block_closed") {
 			deps.onBlocksClosed?.([parsed.blockId]);
 			lastWakeAt.delete(parsed.blockId);
@@ -256,26 +355,11 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 				break;
 			}
 			case "program_status_changed": {
-				const status = parsed.status;
-				const event = deps.registry.recordProgramStatus(parsed.blockId, status, nowMs());
-				if (event && status) {
-					const safeState = sanitizeSingleLine(status.state, 40);
-					const safeMsg = status.message
-						? sanitizeSingleLine(status.message, MAX_DETAIL_DISPLAY_CHARS)
-						: "";
-					deps.notify(
-						`Rex pane ${formatPaneRef(safeLabel, parsed.blockId)} status: ${safeState}${safeMsg ? ` (${safeMsg})` : ""}.`,
-						"warning",
-					);
-					if (status.state === "error" && entry.wakeOnFail) {
-						const reason = safeMsg ? `reported error status (${safeMsg})` : "reported error status";
-						void triggerWake(parsed.blockId, entry.label, entry.role, reason, true);
-					}
-				}
+				if (parsed.root) applyRootStatus(parsed.blockId, parsed.status);
 				break;
 			}
 			case "program_status_removed": {
-				deps.registry.recordProgramStatus(parsed.blockId, null, nowMs());
+				if (parsed.root) applyRootStatus(parsed.blockId, null);
 				break;
 			}
 			case "ports_changed": {
@@ -285,12 +369,49 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		}
 	}
 
+	function applyRootStatus(blockId: string, status: RexProgramStatus | null): void {
+		const entry = deps.registry.get(blockId);
+		if (!entry) return;
+		const statusMuted = isStatusMuted(blockId);
+		const event = deps.registry.recordProgramStatus(blockId, status, nowMs(), {
+			suppressUnread: statusMuted,
+		});
+		if (!event || !status) return;
+		const normalizedState = normalizeProgramState(status.state);
+		const paneRef = formatPaneRef(safeDisplayLabel(entry.label, blockId), blockId);
+		if (normalizedState === "blocked") {
+			if (!isBlockedNotificationMuted(blockId)) {
+				deps.notify(
+					`Rex pane ${paneRef} ${describeProgramStatus(status)}. Use /rex focus ${shortBlockId(blockId)} to inspect.`,
+					"warning",
+				);
+			}
+			return;
+		}
+		if (statusMuted) return;
+		if (normalizedState === "done") {
+			// The registry only reports done transitions for omp workers.
+			deps.notify(`Rex worker ${paneRef} finished.`, "info");
+		} else if (normalizedState === "error") {
+			const detail = formatStatusDetail(status);
+			deps.notify(`Rex pane ${paneRef} status: error${detail ? ` (${detail})` : ""}.`, "warning");
+			if (entry.wakeOnFail) {
+				const reason = detail ? `reported error status (${detail})` : "reported error status";
+				void triggerWake(blockId, entry.label, entry.role, reason, true);
+			}
+		}
+	}
+
 	async function reconcileAfterReconnect(): Promise<void> {
 		const expectedGen = sessionGeneration;
 		const expectedSessionId = sessionId;
 		const signal = sessionAbort.signal;
 		if (!expectedSessionId || stopped) return;
-		const candidateIds = new Set(deps.registry.list().map((e) => e.blockId));
+		// Subscribed blocks may be untracked (e.g. a status wait after /rex unwatch).
+		const candidateIds = new Set([
+			...deps.registry.list().map((e) => e.blockId),
+			...blockListeners.keys(),
+		]);
 		if (candidateIds.size === 0) return;
 		try {
 			const listed = await deps.rex.listBlocks(expectedSessionId, signal);
@@ -301,16 +422,18 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			const liveIds = new Set(listed.blocks.map((b) => b.blockId));
 			let changed = false;
 			for (const blockId of candidateIds) {
-				if (!liveIds.has(blockId) && deps.registry.has(blockId)) {
-					if (isSuppressed(blockId)) {
-						deps.registry.remove(blockId);
-					} else {
-						deps.registry.recordClosed(blockId, nowMs());
-					}
-					lastWakeAt.delete(blockId);
-					handledExitBlocks.delete(blockId);
-					changed = true;
+				if (liveIds.has(blockId)) continue;
+				// Closed while disconnected: subscribers never saw its block_closed.
+				deliver(blockId, { kind: "block_closed", blockId });
+				if (!deps.registry.has(blockId)) continue;
+				if (isSuppressed(blockId)) {
+					deps.registry.remove(blockId);
+				} else {
+					deps.registry.recordClosed(blockId, nowMs());
 				}
+				lastWakeAt.delete(blockId);
+				handledExitBlocks.delete(blockId);
+				changed = true;
 			}
 			if (changed) {
 				deps.persist();
@@ -355,7 +478,13 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			}, delay);
 		});
 
-		if (reconcile) {
+		const resumed = reconcile || resumeOnNextOpen;
+		resumeOnNextOpen = false;
+		if (resumed) {
+			// Events may have been lost while disconnected: let block subscribers re-read state.
+			for (const blockId of [...blockListeners.keys()]) {
+				deliver(blockId, { kind: "stream_resumed", blockId });
+			}
 			void reconcileAfterReconnect();
 		}
 	}
@@ -380,12 +509,15 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		handledExitBlocks.clear();
 		backoffMs = INITIAL_BACKOFF_MS;
 		currentStatus = "idle";
+		resumeOnNextOpen = blockListeners.size > 0;
 	}
 
 	return {
 		sync,
 		stop() {
 			stopped = true;
+			blockListeners.clear();
+			suppressedBlocks.clear();
 			resetSession();
 		},
 		status() {
@@ -399,5 +531,9 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		},
 		resetSession,
 		suppressBlockEvents,
+		subscribeBlockEvents,
+		recordProbedStatus(blockId, status) {
+			if (!stopped) applyRootStatus(blockId, status);
+		},
 	};
 }

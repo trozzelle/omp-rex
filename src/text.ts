@@ -7,11 +7,15 @@ export interface TailBoundedOutput {
 }
 
 const ANSI_ESCAPE_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+// Format characters (bidi overrides, zero-width spaces/joiners) render invisibly or reorder text.
+const FORMAT_CHAR_RE = /\p{Cf}+/gu;
 
+/** One display line from untrusted text: escapes, C0/C1 controls, and format characters removed. */
 export function sanitizeSingleLine(raw: string, maxChars = 160): string {
 	const cleaned = raw
 		.replace(ANSI_ESCAPE_RE, " ")
-		.replace(/[\x00-\x1f\x7f]+/g, " ")
+		.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")
+		.replace(FORMAT_CHAR_RE, "")
 		.replace(/\s+/g, " ")
 		.trim();
 	if (cleaned.length <= maxChars) return cleaned;
@@ -56,4 +60,23 @@ export function tailBoundedOutput(
 		truncated,
 		charTruncated,
 	};
+}
+
+export const MAX_CAPTURE_OUTPUT_CHARS = 65_536;
+
+/** Tail of captured pane output plus a banner describing any truncation. */
+export function formatBoundedCapture(
+	captured: { readonly text: string; readonly truncated?: boolean },
+	maxLines: number,
+): { readonly banner?: string; readonly text: string } {
+	const bounded = tailBoundedOutput(captured.text, maxLines, MAX_CAPTURE_OUTPUT_CHARS);
+	let banner: string | undefined;
+	if (bounded.charTruncated) {
+		banner = `[output truncated to last ${MAX_CAPTURE_OUTPUT_CHARS} chars; showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`;
+	} else if (captured.truncated) {
+		banner = `[output truncated from large scrollback; showing last ${bounded.shownLines} lines]`;
+	} else if (bounded.truncated) {
+		banner = `[showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`;
+	}
+	return { banner, text: bounded.text };
 }
