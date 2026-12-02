@@ -160,7 +160,7 @@ describe("/rex commands", () => {
 		const rule = getRexArgumentCompletions("rule full --w");
 		expect(rule?.map((r) => r.value)).toEqual(["rule full --write"]);
 		const ruleAfterFull = getRexArgumentCompletions("rule full ");
-		expect(ruleAfterFull?.map((r) => r.label)).toEqual(["--write"]);
+		expect(ruleAfterFull?.map((r) => r.label)).toEqual(["--write", "--env", "--no-env"]);
 	});
 
 	test("fails closed on unknown/conflicting watch flags and preserves concurrently spawned panes during /rex clean", async () => {
@@ -351,5 +351,104 @@ describe("/rex commands", () => {
 		const cleanFail = await runRexCommand("clean", deps);
 		expect(cleanFail.level).toBe("error");
 		expect(registry.has("block:01a2-own111")).toBe(true);
+	});
+
+	test("/rex rule auto-detects preview.27+ env support and supports --env / --no-env overrides", async () => {
+		let serverVersion = "0.1.0-preview.25";
+		let apiRevision = 24;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "server" && args[1] === "status") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ rex_version: serverVersion, api_revision: apiRevision }),
+					};
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc, execPath: "/Users/u/.local/bin/omp" });
+		const deps = {
+			rex,
+			registry: createPaneRegistry("block:self"),
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		};
+
+		const r25 = await runRexCommand("rule minimal", deps);
+		expect(r25.message).not.toContain('\nrex.set("resume.trust.omp.env.');
+
+		const forcedEnv = await runRexCommand("rule minimal --env", deps);
+		expect(forcedEnv.message).toContain('rex.set("resume.trust.omp.env.PI_CODING_AGENT_DIR", "keep")');
+
+		serverVersion = "0.1.0-preview.27";
+		apiRevision = 30;
+		const r27 = await runRexCommand("rule minimal", deps);
+		expect(r27.message).toContain('rex.set("resume.trust.omp.env.PI_CODING_AGENT_DIR", "keep")');
+
+		const forcedNoEnv = await runRexCommand("rule minimal --no-env", deps);
+		expect(forcedNoEnv.message).not.toContain('\nrex.set("resume.trust.omp.env.');
+
+		const conflict = await runRexCommand("rule --env --no-env", deps);
+		expect(conflict.level).toBe("warning");
+
+		const ruleComps = getRexArgumentCompletions("rule --");
+		expect(ruleComps?.map((c) => c.label)).toEqual(["--write", "--env", "--no-env"]);
+	});
+
+	test("/rex status shows Rex server version, autoRename, keptEnv, and env drift on preview.27+", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "server" && args[1] === "status") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ rex_version: "0.1.0-preview.27", api_revision: 30 }),
+					};
+				}
+				if (args[0] === "config") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							resume_rules: [
+								{
+									name: "omp",
+									kept_env: ["PI_CODING_AGENT_DIR"],
+									rule: {
+										command: [
+											"/Users/u/.local/bin/omp",
+											"--restore",
+											{ match: "under", dir: "~/.omp/agent/sessions" },
+										],
+									},
+								},
+							],
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "call") {
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc, execPath: "/Users/u/.local/bin/omp" });
+		const res = await runRexCommand("status", {
+			rex,
+			registry: createPaneRegistry("block:self"),
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		});
+		expect(res.message).toContain("Rex server: 0.1.0-preview.27 (api rev 30)");
+		expect(res.message).toContain("autoRename=block");
+		expect(res.message).toContain("Kept env: PI_CODING_AGENT_DIR");
+		expect(res.message).toContain("missing env keep for OMP_PROFILE");
 	});
 });

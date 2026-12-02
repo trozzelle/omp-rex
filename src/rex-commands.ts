@@ -10,7 +10,13 @@ import {
 	type PaneRegistry,
 } from "./pane-registry.ts";
 import type { WatcherStatus } from "./pane-watcher.ts";
-import { REX_TERMINAL_CREATOR, type RexClient, type RuleVariant } from "./rex.ts";
+import {
+	REX_TERMINAL_CREATOR,
+	supportsResumeEnvRules,
+	type RexBlockInfo,
+	type RexClient,
+	type RuleVariant,
+} from "./rex.ts";
 
 export interface RexCommandResult {
 	readonly message: string;
@@ -22,6 +28,7 @@ export interface RexCommandDeps {
 		RexClient,
 		| "queryTrustRule"
 		| "queryResumeRecords"
+		| "queryServerStatus"
 		| "detectRuleDrift"
 		| "renderRule"
 		| "writeRuleFile"
@@ -38,6 +45,7 @@ export interface RexCommandDeps {
 	readonly watcherStatus: () => WatcherStatus;
 	readonly resolveSessionId: () => Promise<string | null>;
 	readonly onRegistryChanged: () => void;
+	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
 	readonly nowMs?: () => number;
 }
 
@@ -50,11 +58,13 @@ const WATCH_CONFLICTS: Readonly<Record<string, string>> = {
 	"--wake": "--no-wake",
 	"--no-wake": "--wake",
 };
-const RULE_ARGS = ["full", "minimal", "--write"] as const;
+const RULE_ARGS = ["full", "minimal", "--write", "--env", "--no-env"] as const;
 const RULE_ARG_SET: ReadonlySet<string> = new Set(RULE_ARGS);
 const RULE_CONFLICTS: Readonly<Record<string, string>> = {
 	full: "minimal",
 	minimal: "full",
+	"--env": "--no-env",
+	"--no-env": "--env",
 };
 export function getRexArgumentCompletions(
 	prefix: string,
@@ -129,13 +139,13 @@ export function getRexArgumentCompletions(
 	return null;
 }
 
-function handleRule(tokens: readonly string[], deps: RexCommandDeps): RexCommandResult {
+async function handleRule(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
 	const extraArgs = tokens.slice(1);
 	const unknown = extraArgs.filter((a) => !RULE_ARG_SET.has(a));
 	if (unknown.length > 0) {
 		return {
 			level: "warning",
-			message: `Unknown /rex rule argument(s): ${unknown.join(", ")}. Usage: /rex rule [full|minimal] [--write]`,
+			message: `Unknown /rex rule argument(s): ${unknown.join(", ")}. Usage: /rex rule [full|minimal] [--write] [--env|--no-env]`,
 		};
 	}
 	if (extraArgs.includes("full") && extraArgs.includes("minimal")) {
@@ -144,15 +154,31 @@ function handleRule(tokens: readonly string[], deps: RexCommandDeps): RexCommand
 			message: "Specify either `full` or `minimal`, not both.",
 		};
 	}
+	if (extraArgs.includes("--env") && extraArgs.includes("--no-env")) {
+		return {
+			level: "warning",
+			message: "Conflicting flags: cannot pass both --env and --no-env.",
+		};
+	}
 	const writeFlag = extraArgs.includes("--write");
 	const variant: RuleVariant = extraArgs.includes("minimal") ? "minimal" : "full";
+	let includeEnvRules: boolean;
+	if (extraArgs.includes("--env")) {
+		includeEnvRules = true;
+	} else if (extraArgs.includes("--no-env")) {
+		includeEnvRules = false;
+	} else {
+		const statusRes = await deps.rex.queryServerStatus();
+		includeEnvRules = statusRes.ok && supportsResumeEnvRules(statusRes.status);
+	}
+	const ruleOpts = { includeEnvRules };
 	if (writeFlag) {
 		try {
-			const written = deps.rex.writeRuleFile(variant);
+			const written = deps.rex.writeRuleFile(variant, undefined, ruleOpts);
 			return {
 				level: "info",
 				message: [
-					`Wrote Rex ${variant} rule for omp >= 19.3.0 to ${written.path} (mode 0600).`,
+					`Wrote Rex ${variant} rule for omp >= 19.3.0 to ${written.path} (mode 0600)${includeEnvRules ? " (with env keep rules)" : ""}.`,
 					`Add \`require("omp-resume")\` to ${written.initLuaPath}, then run:`,
 					"  rex config check && rex config reload",
 				].join("\n"),
@@ -164,7 +190,7 @@ function handleRule(tokens: readonly string[], deps: RexCommandDeps): RexCommand
 			};
 		}
 	}
-	const rendered = deps.rex.renderRule(variant);
+	const rendered = deps.rex.renderRule(variant, ruleOpts);
 	return {
 		level: "info",
 		message: [
@@ -195,6 +221,7 @@ async function handlePanes(deps: RexCommandDeps): Promise<RexCommandResult> {
 	if (sessionId) {
 		const listed = await deps.rex.listBlocks(sessionId);
 		if (listed.ok) {
+			deps.onSessionBlocksListed?.(listed.blocks);
 			const siblings = getUntrackedSiblingTerminals(listed.blocks, deps.rexBlock, deps.registry);
 			if (siblings.length > 0) {
 				lines.push(`Untracked sibling terminal blocks (${siblings.length}):`);
@@ -357,22 +384,27 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 	const watcherLabel =
 		wStatus === "idle" && allPanes.length === 0 ? "idle (no tracked panes)" : wStatus;
 
+	const [serverStatus, trustRule, serverRecords] = await Promise.all([
+		deps.rex.queryServerStatus(),
+		deps.rex.queryTrustRule(),
+		deps.rexBlock ? deps.rex.queryResumeRecords(deps.rexBlock, deps.ownerPid) : Promise.resolve(null),
+	]);
+	const serverSupportsEnv = serverStatus.ok && supportsResumeEnvRules(serverStatus.status);
+
 	const lines: string[] = [
 		"omp-rex status",
 		`  REX_BLOCK: ${deps.rexBlock ?? "(unset)"}${sessionId ? ` (session: ${sessionId})` : ""}`,
+		...(serverStatus.ok
+			? [`  Rex server: ${serverStatus.status.rexVersion} (api rev ${serverStatus.status.apiRevision})`]
+			: []),
 		`  Watcher: ${watcherLabel}`,
 		`  Tracked panes: ${ownedCount} owned, ${watchedCount} watched`,
-		`  Config: sessionContext=${deps.config.sessionContext}, closeOwnedOnExit=${deps.config.closeOwnedOnExit}, defaultPlacement=${deps.config.defaultPlacement}, captureMaxLines=${deps.config.captureMaxLines}, wakeCooldownMs=${deps.config.wakeCooldownMs}`,
+		`  Config: sessionContext=${deps.config.sessionContext}, closeOwnedOnExit=${deps.config.closeOwnedOnExit}, defaultPlacement=${deps.config.defaultPlacement}, captureMaxLines=${deps.config.captureMaxLines}, wakeCooldownMs=${deps.config.wakeCooldownMs}, autoRename=${deps.config.autoRename}`,
 	];
 
 	if (deps.configWarning) {
 		lines.push(`  Config warning: ${deps.configWarning}`);
 	}
-
-	const [trustRule, serverRecords] = await Promise.all([
-		deps.rex.queryTrustRule(),
-		deps.rexBlock ? deps.rex.queryResumeRecords(deps.rexBlock, deps.ownerPid) : Promise.resolve(null),
-	]);
 
 	if (!trustRule.ok) {
 		lines.push(`  Rex rule: unavailable (${trustRule.error})`);
@@ -381,7 +413,10 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 		lines.push(
 			`  Rex rule: ${rule.hasFlagsTable ? `full (${Object.keys(rule.flags).length} flags)` : "minimal (no flags)"}`,
 		);
-		const drift = deps.rex.detectRuleDrift(rule);
+		if (rule.keptEnv && rule.keptEnv.length > 0) {
+			lines.push(`  Kept env: ${rule.keptEnv.join(", ")}`);
+		}
+		const drift = deps.rex.detectRuleDrift(rule, { includeEnvRules: serverSupportsEnv });
 		if (drift.length > 0) {
 			lines.push(`  Rule drift: ${drift.slice(0, 5).join("; ")}`);
 		}
@@ -434,7 +469,7 @@ export async function runRexCommand(
 		default:
 			return {
 				level: "warning",
-				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | panes | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | rule [full|minimal] [--write]]`,
+				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | panes | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | rule [full|minimal] [--write] [--env|--no-env]]`,
 			};
 	}
 }
