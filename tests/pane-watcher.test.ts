@@ -1051,7 +1051,7 @@ describe("PaneWatcher", () => {
 			);
 		};
 
-		// 1. Default suppression silences blocked, done, and error notifications/wakes while updating registry
+		// 1. Default suppression silences blocked, done, and error notifications/wakes/unreadEvents while updating registry
 		const releaseDefault = watcher.suppressBlockEvents("block:01a2-sup100");
 		emitStatus("blocked", { kind: "input", msg: "Enter token" });
 		emitStatus("done");
@@ -1059,9 +1059,10 @@ describe("PaneWatcher", () => {
 		await flushAsync();
 		expect(notifications).toHaveLength(0);
 		expect(wakes).toHaveLength(0);
+		expect(registry.drainUnreadEvents()).toEqual([]);
 		expect(registry.get("block:01a2-sup100")?.programStatus?.state).toBe("error");
 
-		// 2. Adding a keepBlockedNotifications: true token allows blocked notifications through while keeping done/error suppressed
+		// 2. Adding a keepBlockedNotifications: true token allows blocked notifications through while keeping done/error and unreadEvents suppressed
 		const releaseKeep = watcher.suppressBlockEvents("block:01a2-sup100", {
 			keepBlockedNotifications: true,
 		});
@@ -1075,14 +1076,16 @@ describe("PaneWatcher", () => {
 			msg: 'Rex pane "worker" [sup100] blocked (approval): Allow edit?. Use /rex focus sup100 to inspect.',
 		});
 		expect(wakes).toHaveLength(0);
+		expect(registry.drainUnreadEvents()).toEqual([]);
 
 		// 3. Releasing the keepBlockedNotifications token while default suppression remains suppresses blocked again
 		releaseKeep();
 		emitStatus("working");
 		emitStatus("blocked", { msg: "Hidden while default-suppressed" });
 		expect(notifications).toHaveLength(1);
+		expect(registry.drainUnreadEvents()).toEqual([]);
 
-		// 4. Releasing default suppression restores normal error + wake delivery
+		// 4. Releasing default suppression restores normal error + wake delivery and unreadEvents buffering
 		releaseDefault();
 		emitStatus("error", { msg: "visible error" });
 		await flushAsync();
@@ -1092,6 +1095,9 @@ describe("PaneWatcher", () => {
 			msg: 'Rex pane "worker" [sup100] status: error (visible error).',
 		});
 		expect(wakes).toHaveLength(1);
+		const drainedAfterRelease = registry.drainUnreadEvents();
+		expect(drainedAfterRelease).toHaveLength(1);
+		expect(drainedAfterRelease[0].event.summary).toBe("worker [sup100] status=error: visible error");
 		watcher.stop();
 	});
 });

@@ -496,6 +496,28 @@ describe("PaneRegistry", () => {
 		reg.recordDispatched("block:01a2-dsp001", 200);
 		expect(reg.get("block:01a2-dsp001")?.lastDispatchedAt).toBe(200);
 		expect(reg.get("block:01a2-dsp001")?.lastDispatchedStatusAt).toBeUndefined();
+
+		// Re-upserting a watched pane preserves dispatch metadata
+		reg.upsertWatched({
+			blockId: "block:01a2-dsp002",
+			label: "watched-worker",
+			writable: true,
+			createdAt: 10,
+		});
+		reg.recordProgramStatus(
+			"block:01a2-dsp002",
+			{ state: "idle", updatedAt: "2026-12-02T10:05:00Z" },
+			20,
+		);
+		reg.recordDispatched("block:01a2-dsp002", 30);
+		reg.upsertWatched({
+			blockId: "block:01a2-dsp002",
+			label: "watched-worker",
+			wakeOnFail: true,
+			createdAt: 40,
+		});
+		expect(reg.get("block:01a2-dsp002")?.lastDispatchedAt).toBe(30);
+		expect(reg.get("block:01a2-dsp002")?.lastDispatchedStatusAt).toBe("2026-12-02T10:05:00Z");
 	});
 
 	test("ignores child program status records and tracks blocked, error, and worker done transitions", () => {
@@ -590,6 +612,32 @@ describe("PaneRegistry", () => {
 		expect(drained).toHaveLength(2);
 		expect(drained[0].event.summary).toBe("w1 [wrk111] status=blocked(approval): Allow bash?");
 		expect(drained[1].event.summary).toBe("w1 [wrk111] status=done: All tests pass");
+
+		// suppressUnread returns transition event and updates state without buffering unreadEvents
+		const suppressedBlocked = reg.recordProgramStatus(
+			"block:01a2-wrk111",
+			{ state: "blocked", kind: "input", message: "Enter code" },
+			50,
+			"",
+			{ suppressUnread: true },
+		);
+		expect(suppressedBlocked).toEqual({
+			at: 50,
+			kind: "status_changed",
+			summary: "w1 [wrk111] status=blocked(input): Enter code",
+		});
+		expect(reg.get("block:01a2-wrk111")?.programStatus?.state).toBe("blocked");
+		// Deduplication still holds after suppressUnread update
+		expect(
+			reg.recordProgramStatus(
+				"block:01a2-wrk111",
+				{ state: "blocked", kind: "input", message: "Still waiting" },
+				51,
+				"",
+				{ suppressUnread: true },
+			),
+		).toBeNull();
+		expect(reg.drainUnreadEvents()).toEqual([]);
 	});
 
 	test("formatPaneSummary renders worker role tags and blocked(kind) status tags", () => {

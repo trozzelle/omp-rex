@@ -40,9 +40,9 @@ export function isValidWorkerMode(value: unknown): value is WorkerMode {
 	return typeof value === "string" && VALID_WORKER_MODES.has(value);
 }
 
-type NormalizedStatusState = "blocked" | "error" | "working" | "done" | "idle";
+export type NormalizedProgramState = "blocked" | "error" | "working" | "done" | "idle";
 
-function normalizeStatusState(state: string): NormalizedStatusState {
+export function normalizeProgramState(state: string): NormalizedProgramState {
 	switch (state.trim().toLowerCase()) {
 		case "blocked":
 			return "blocked";
@@ -169,6 +169,7 @@ export interface PaneRegistry {
 		status: RexProgramStatus | null,
 		at: number,
 		recordId?: string,
+		options?: { readonly suppressUnread?: boolean },
 	): PaneEventRecord | null;
 	recordDispatched(blockId: string, at: number): void;
 	recordPorts(blockId: string, ports: readonly RexListeningPort[]): void;
@@ -202,7 +203,7 @@ export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
 				: entry.state;
 	const statusTag = entry.programStatus
 		? `, status=${
-				normalizeStatusState(entry.programStatus.state) === "blocked" && entry.programStatus.kind
+				normalizeProgramState(entry.programStatus.state) === "blocked" && entry.programStatus.kind
 					? `blocked(${entry.programStatus.kind})`
 					: entry.programStatus.state
 			}`
@@ -384,6 +385,8 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				lastExit: prev?.lastExit,
 				foreground: prev?.foreground,
 				programStatus: prev?.programStatus,
+				lastDispatchedAt: prev?.lastDispatchedAt,
+				lastDispatchedStatusAt: prev?.lastDispatchedStatusAt,
 				ports: prev?.ports ?? [],
 				unreadEvents: prev?.unreadEvents ?? [],
 			};
@@ -513,6 +516,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			status: RexProgramStatus | null,
 			at: number,
 			recordId = "",
+			options?: { readonly suppressUnread?: boolean },
 		): PaneEventRecord | null {
 			if (recordId.length > 0 || (status?.id !== undefined && status.id.length > 0)) {
 				return null;
@@ -520,9 +524,9 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			const prev = entries.get(blockId);
 			if (!prev) return null;
 			const prevState = prev.programStatus
-				? normalizeStatusState(prev.programStatus.state)
+				? normalizeProgramState(prev.programStatus.state)
 				: null;
-			const normalized = status ? normalizeStatusState(status.state) : null;
+			const normalized = status ? normalizeProgramState(status.state) : null;
 			let event: PaneEventRecord | null = null;
 			if (status && normalized !== null && prevState !== normalized) {
 				const msgPart = status.message ? `: ${status.message}` : "";
@@ -550,7 +554,10 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			entries.set(blockId, {
 				...prev,
 				programStatus: status,
-				unreadEvents: event ? appendBoundedEvent(prev.unreadEvents, event) : prev.unreadEvents,
+				unreadEvents:
+					event && !options?.suppressUnread
+						? appendBoundedEvent(prev.unreadEvents, event)
+						: prev.unreadEvents,
 			});
 			return event;
 		},

@@ -1,5 +1,6 @@
 import {
 	formatPaneRef,
+	normalizeProgramState,
 	shortBlockId,
 	type PaneRegistry,
 	type PaneRole,
@@ -326,34 +327,36 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 					break;
 				}
 				const status = parsed.status;
+				const suppressed = isSuppressed(parsed.blockId);
 				const event = deps.registry.recordProgramStatus(
 					parsed.blockId,
 					status,
 					nowMs(),
 					parsed.recordId,
+					{ suppressUnread: suppressed },
 				);
 				if (event && status) {
-					const safeState = sanitizeSingleLine(status.state, 40).toLowerCase();
+					const normalizedState = normalizeProgramState(status.state);
 					const safeKind = status.kind ? sanitizeSingleLine(status.kind, 32) : "";
 					const safeMsg = status.message
 						? sanitizeSingleLine(status.message, MAX_DETAIL_DISPLAY_CHARS)
 						: "";
-					if (safeState === "blocked") {
+					if (normalizedState === "blocked") {
 						if (!isBlockedNotificationSuppressed(parsed.blockId)) {
 							deps.notify(
 								`Rex pane ${formatPaneRef(safeLabel, parsed.blockId)} blocked${safeKind ? ` (${safeKind})` : ""}${safeMsg ? `: ${safeMsg}` : ""}. Use /rex focus ${shortBlockId(parsed.blockId)} to inspect.`,
 								"warning",
 							);
 						}
-					} else if (safeState === "done" && entry.workerMode !== undefined) {
-						if (!isSuppressed(parsed.blockId)) {
+					} else if (normalizedState === "done" && entry.workerMode !== undefined) {
+						if (!suppressed) {
 							deps.notify(
 								`Rex worker ${formatPaneRef(safeLabel, parsed.blockId)} finished.`,
 								"info",
 							);
 						}
-					} else if (safeState === "error") {
-						if (!isSuppressed(parsed.blockId)) {
+					} else if (normalizedState === "error") {
+						if (!suppressed) {
 							deps.notify(
 								`Rex pane ${formatPaneRef(safeLabel, parsed.blockId)} status: error${safeMsg ? ` (${safeMsg})` : ""}.`,
 								"warning",
@@ -483,6 +486,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		stop() {
 			stopped = true;
 			blockListeners.clear();
+			suppressedBlocks.clear();
 			resetSession();
 		},
 		status() {

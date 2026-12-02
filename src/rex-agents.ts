@@ -2,12 +2,20 @@ import {
 	WORKER_MODES,
 	formatPaneRef,
 	isValidWorkerMode,
+	normalizeProgramState,
 	shortBlockId,
+	type NormalizedProgramState,
 	type PaneRegistry,
 	type PaneRole,
 	type WorkerMode,
 } from "./pane-registry.ts";
-export { WORKER_MODES, isValidWorkerMode, type WorkerMode };
+export {
+	WORKER_MODES,
+	isValidWorkerMode,
+	normalizeProgramState,
+	type NormalizedProgramState,
+	type WorkerMode,
+};
 import {
 	REX_TERMINAL_CREATOR,
 	type RexBlockInfo,
@@ -53,8 +61,6 @@ const VALID_AGENT_RADAR_STATES: ReadonlySet<string> = new Set(AGENT_RADAR_STATES
 const VALID_WORKER_THINKING_LEVELS: ReadonlySet<string> = new Set(WORKER_THINKING_LEVELS);
 const VALID_WORKER_APPROVAL_MODES: ReadonlySet<string> = new Set(WORKER_APPROVAL_MODES);
 
-export type NormalizedProgramState = "blocked" | "error" | "working" | "done" | "idle";
-
 const STATE_RANK: Readonly<Record<NormalizedProgramState, number>> = {
 	blocked: 0,
 	error: 1,
@@ -69,22 +75,6 @@ export function isValidAgentRadarScope(v: unknown): v is AgentRadarScope {
 
 export function isValidAgentRadarStateFilter(v: unknown): v is AgentRadarStateFilter {
 	return typeof v === "string" && VALID_AGENT_RADAR_STATES.has(v);
-}
-
-export function normalizeProgramState(state: string): NormalizedProgramState {
-	switch (state.trim().toLowerCase()) {
-		case "blocked":
-			return "blocked";
-		case "error":
-			return "error";
-		case "working":
-			return "working";
-		case "done":
-			return "done";
-		case "idle":
-		default:
-			return "idle";
-	}
 }
 
 export interface AgentRadarEntry {
