@@ -2,13 +2,12 @@
 
 A Rex terminal multiplexer harness integration for [OMP (`oh-my-pi`)](https://github.com/can1357/oh-my-pi) v19.3.0+.
 
-- **Managed companion panes (`rex_pane`):** Let the agent spawn, inspect, read, send input/keys to, and close visible Rex splits, tabs, or floating panes (dev servers, test watchers, build loops, interactive TUIs) instead of hidden background shells.
+- **Managed companion panes (`rex_pane`):** Let the agent spawn, inspect, read, send input/keys to, wait on, hand off interactive floating TUIs in, and close visible Rex splits, tabs, or floating panes instead of hidden background shells.
 - **Event-driven pane watching (`/rex watch`):** Attach existing sibling panes in your Rex session, stream live exit/process/status/port events over `rex events`, notify the UI immediately, inject unread events into the next turn, and optionally auto-wake the agent on failure (`--wake`).
-- **Session persistence:** Tracked owned and watched panes persist in the OMP session transcript (`omp-rex:panes`), re-attaching automatically to live Rex panes on resume and pruning closed ones.
-- **Rex workspace context:** Injects `REX_BLOCK`, session ID, tracked pane summaries, and unread pane events into interactive turns.
-- **Rex trust rule helper (`/rex rule` & `/rex status`):** Generates and drift-checks a `resume.trust.omp` rule matching OMP's OSC 7577 Program Resume reports (`<abs-omp-path> --restore <session.jsonl>`).
+- **Workspace lifecycle:** Automatically renames your Rex pane (or optionally session) from OMP's session title (`autoRename`), injects compact session topology (`REX_BLOCK`, session label, window count, tracked panes, untracked sibling panes), and persists tracked panes across restarts (`omp-rex:panes`).
+- **`omp >= 19.3.0` trust rule helper (`/rex rule` & `/rex status`):** Generates and drift-checks a `resume.trust.omp` rule matching `omp`'s native OSC 7577 Program Resume reports (`<abs-omp-path> --restore <session.jsonl>`), with automatic Rex Server `>= 0.1.0-preview.27` `env` keep-rule detection.
 
-Requires OMP v19.3.0+ and Rex Server `0.1.0-preview.25` or newer. Outside Rex (`REX_BLOCK` unset), `rex_pane` is not registered and the extension stays inert.
+Requires OMP v19.3.0+ (which handles OSC 7577 Program Resume and OSC 7501 Program Status natively) and Rex Server `0.1.0-preview.25` or newer. Outside Rex (`REX_BLOCK` unset), `rex_pane` is not registered and the extension stays inert.
 
 ## Install
 
@@ -19,21 +18,25 @@ omp plugin marketplace add trozzelle/omp-plugins
 omp plugin install omp-rex@trozzelle
 ```
 
-Or load a local checkout directly (no build step, zero runtime dependencies):
+Or link/load a local checkout directly (no build step, zero runtime dependencies):
 
 ```bash
+omp plugin link /path/to/omp-rex
+# or for one session:
 omp -e /path/to/omp-rex
 ```
 
 ## Managed Companion Panes (`rex_pane`)
 
-When running inside Rex, `omp-rex` registers a single `rex_pane` tool with five actions:
+When running inside Rex, `omp-rex` registers a single `rex_pane` tool with seven actions:
 
 | Action | Allowed targets | What it does |
 | --- | --- | --- |
-| `spawn` | *(creates new)* | Opens a labeled split (`split-right`, `split-below`, `split-left`, `split-above`), new `window`, or `float` pane anchored to your OMP pane (keeps pane open after exit by default so output stays readable). Tracks it as `owned`. |
+| `spawn` | *(creates new)* | Opens a labeled split (`split-right`, `split-below`, `split-left`, `split-above`), new `window`, or `float` pane anchored to your OMP pane (`keepOpen: true` by default so output stays readable). Tracks it as `owned`. |
+| `handoff` | *(spawns temporary floating pane)* | Opens a focused floating Rex pane for human-in-the-loop tasks (`git rebase -i`, MFA/Duo SSH, interactive debugger/TUI), notifies the UI with an optional `prompt`, waits via `rex wait --for --json`, captures trailing output, auto-closes and refocuses OMP on exit `0`, and keeps open for inspection on non-zero exit or timeout. |
+| `wait` | `owned` or `watched` | Blocks on a tracked pane's child exit via `rex wait --for --json` (returning immediately if already exited) and returns exit status plus optional trailing output. |
 | `list` | Tracked panes | Lists owned and watched panes with live foreground process, exit code, and listening ports. Pass `includeSessionBlocks: true` to discover untracked sibling terminal panes in the same Rex session. |
-| `read` | `owned` or `watched` | Captures clean wrapped-and-trimmed output (`rex capture --trim --unwrap`), sliced to the trailing N lines (default `200`, max `2000`, capped at 64 KiB), with live process/cwd/ports metadata. |
+| `read` | `owned` or `watched` | Captures clean wrapped-and-trimmed output (`rex capture --trim --unwrap`), sliced to the trailing N lines (default `200`, max `2000`), with live process/cwd/ports metadata. |
 | `send` | `owned`, or `watched` with `--writable` | Sends literal `text` (`rex send`) and/or `keys` (`rex send-key`, e.g. `["ctrl+c"]`, `["enter"]`). Refuses read-only watched panes with a hint to run `/rex watch <id> --writable`. |
 | `close` | `owned` only | Closes a companion pane the agent spawned. Never closes watched user panes or the OMP pane itself. |
 
@@ -47,7 +50,7 @@ Run `/rex panes` to see tracked panes and untracked sibling terminal blocks in y
 
 - **Read-only by default:** The agent can read output and inspect process/ports metadata, but cannot send input or close the pane unless you pass `--writable` (closing is always forbidden on watched panes).
 - **Passive by default:** `omp-rex` starts a single lazy `rex events -s <session> --json` watcher only while at least one pane is tracked. Exits and status failures trigger an immediate UI notification and appear in the agent's next-turn context.
-- **Opt-in active wake (`--wake` / `wakeOnFail`):** When enabled on a pane, a non-zero `child_exited` or `program_status` transition to `error` captures the last 40 lines (up to 8 KiB) and wakes the agent with a follow-up turn (rate-limited by `wakeCooldownMs`).
+- **Opt-in active wake (`--wake` / `wakeOnFail`):** When enabled on a pane, a non-zero `child_exited` or `program_status` transition to `failed` captures the last 40 lines and wakes the agent with a follow-up turn (rate-limited by `wakeCooldownMs`).
 
 ## Commands
 
@@ -55,16 +58,16 @@ All `/rex` commands notify the UI only and are never written to the conversation
 
 | Command | What it does |
 | --- | --- |
-| `/rex` or `/rex status` | Shows `REX_BLOCK`, Rex session ID, watcher state, tracked pane counts, config summary, `resume.trust.omp` rule + drift check, and live Rex server resume trust status. |
+| `/rex` or `/rex status` | Shows `REX_BLOCK`, Rex session ID, Rex server version, watcher state, tracked pane counts, config summary, `resume.trust.omp` rule + kept env + drift check, and live Rex server resume trust status. |
 | `/rex panes` | Lists tracked owned/watched panes and untracked sibling terminal blocks in the current Rex session. |
-| `/rex watch <target> [--writable\|--readonly] [--wake\|--no-wake]` | Attaches a sibling terminal block, updates flags on an already-watched pane, or toggles `--wake`/`--no-wake` on an owned pane. Omitted flags preserve existing settings. |
+| `/rex watch <target> [--writable\|--readonly] [--wake\|--no-wake]` | Attaches a sibling terminal block (or updates flags on an already-watched pane). Omitted flags preserve existing settings. |
 | `/rex unwatch <target>` | Detaches a watched pane without closing it. |
 | `/rex clean` | Closes all live **owned** companion panes while leaving watched panes untouched. |
-| `/rex rule [full\|minimal] [--write]` | Prints or atomically writes (`0600`) `~/.config/rex/omp-resume.lua` for OMP's Rex resume trust rule. |
+| `/rex rule [full\|minimal] [--write] [--env\|--no-env]` | Prints or atomically writes (`0600`) `~/.config/rex/omp-resume.lua` for `omp >= 19.3.0`. Automatically includes `PI_CODING_AGENT_DIR` / `OMP_PROFILE` env keep rules on Rex Server `>= 0.1.0-preview.27` (or override with `--env` / `--no-env`). |
 
-## Rex Trust Rule Setup
+## Rex Trust Rule Setup (`omp >= 19.3.0`)
 
-OMP sends OSC 7577 Program Resume reports using its absolute executable path and session `.jsonl` file path:
+`omp >= 19.3.0` sends OSC 7577 Program Resume reports natively using its absolute executable path and session `.jsonl` file path:
 
 ```text
 /path/to/omp [kept flags] --restore /path/to/.omp/agent/sessions/.../*.jsonl
@@ -76,7 +79,7 @@ To let Rex trust those reports:
    ```text
    /rex rule --write
    ```
-   This writes `~/.config/rex/omp-resume.lua` (or `$XDG_CONFIG_HOME/rex/omp-resume.lua`) with your resolved `omp` path and `rex.match.under("~/.omp/agent/sessions")`.
+   This writes `~/.config/rex/omp-resume.lua` (or `$XDG_CONFIG_HOME/rex/omp-resume.lua`) with your resolved `omp` path and `rex.match.under("~/.omp/agent/sessions")`. On Rex Server `>= 0.1.0-preview.27`, it also keeps `PI_CODING_AGENT_DIR` and `OMP_PROFILE`.
 2. Load it from `~/.config/rex/init.lua`:
    ```lua
    require("omp-resume")
@@ -91,9 +94,11 @@ Put customizations in `init.lua` **after** `require("omp-resume")` so `/rex rule
 ```lua
 rex.set("resume.trust.omp.dir", { "~/code", "~/Development" })
 rex.set("resume.trust.omp.flags.--yolo", "drop")
--- On Rex Server >= 0.1.0-preview.27:
-rex.set("resume.trust.omp.env.PI_CODING_AGENT_DIR", "keep")
 ```
+
+### Upgrading from `omp-rex` v0.1.x
+
+`omp-rex` v0.1.x generated `command = { "omp", { "--resume", "--restore" }, rex.match.uuid }` for plugin-side reporting. On `omp >= 19.3.0`, `/rex status` detects this as rule drift—run `/rex rule --write` and `rex config check && rex config reload` to update your rule. Legacy config keys `resumeMode` and `allowEnvVars` are ignored with a deprecation notice in `/rex status`.
 
 ## Configuration
 
@@ -105,17 +110,19 @@ Optional config at `~/.omp/agent/omp-rex/config.json` (or `$PI_CODING_AGENT_DIR/
   "closeOwnedOnExit": false,
   "defaultPlacement": "split-right",
   "captureMaxLines": 200,
-  "wakeCooldownMs": 3000
+  "wakeCooldownMs": 3000,
+  "autoRename": "block"
 }
 ```
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `sessionContext` | `true` | Injects `REX_BLOCK`, tracked panes, and unread pane events into interactive turns. |
+| `sessionContext` | `true` | Injects `REX_BLOCK`, session topology, tracked panes, untracked siblings, and unread pane events into interactive turns. |
 | `closeOwnedOnExit` | `false` | When `true`, closes live `owned` companion panes on clean OMP shutdown (never closes watched panes). |
 | `defaultPlacement` | `"split-right"` | Default placement for `rex_pane` `spawn`: `split-right`, `split-below`, `split-left`, `split-above`, `window`, or `float`. |
-| `captureMaxLines` | `200` | Default trailing line limit for `rex_pane` `read` (clamped `1..2000`). |
+| `captureMaxLines` | `200` | Default trailing line limit for `rex_pane` `read`/`handoff`/`wait` (clamped `1..2000`). |
 | `wakeCooldownMs` | `3000` | Per-pane minimum interval in ms between opt-in failure wake messages (clamped `0..300000`). |
+| `autoRename` | `"block"` | Syncs OMP's session title to Rex: `"block"` renames only this OMP pane (`rex block rename`), `"session"` renames the Rex session (`rex session rename`), and `"off"` disables auto-renaming. |
 
 ## Development
 

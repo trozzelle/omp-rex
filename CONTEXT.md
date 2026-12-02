@@ -1,12 +1,18 @@
 # omp-rex
 
-An OMP (`oh-my-pi >= 19.3.0`) extension integrating interactive sessions with the Rex terminal multiplexer via managed companion panes (`rex_pane`), event-driven `/rex watch`, session-persisted pane state, enriched Rex context injection, and Rex trust-rule management.
+An OMP (`oh-my-pi >= 19.3.0`) extension integrating interactive sessions with the Rex terminal multiplexer via managed companion panes (`rex_pane`), interactive floating handoff, event-driven `/rex watch`, session-persisted pane state, workspace topology & auto-naming, and `omp >= 19.3.0` trust-rule management.
+
+> Note: `omp >= 19.3.0` handles OSC 7577 Program Resume and OSC 7501 Program Status natively. `omp-rex` does not emit terminal escape sequences or read `OSC7577_TOKEN`.
 
 ## Language
 
 **Companion Pane**:
-A visible Rex terminal block (`role: "owned"`) spawned by the current OMP session via `rex_pane` (`spawn`), tracked in the **Pane Registry** with read, write, and close permissions.
+A visible Rex terminal block (`role: "owned"`) spawned by the current OMP session via `rex_pane` (`spawn` or `handoff`), tracked in the **Pane Registry** with read, write, wait, and close permissions.
 _Avoid_: Background job, child pane, sub-terminal
+
+**Interactive Handoff**:
+The blocking `rex_pane` `handoff` workflow that opens a focused floating **Companion Pane** for human interaction, waits via `rex wait --for --json` (abortable via `AbortSignal`), captures trailing output, auto-closes and refocuses `REX_BLOCK` on exit `0`, and keeps the pane open for inspection on non-zero exit or timeout.
+_Avoid_: Interactive prompt, modal shell
 
 **Watched Pane**:
 An existing sibling Rex terminal block (`role: "watched"`) attached by the user via `/rex watch`. Read-only by default (opt-in `--writable`), never closed by the agent or `/rex clean`.
@@ -21,15 +27,15 @@ The lazy event-stream supervisor (`PaneWatcher` in `src/pane-watcher.ts`) over `
 _Avoid_: Poller, event loop
 
 **Rex Client**:
-The boundary client (`RexClient` in `src/rex.ts`) wrapping the `rex` CLI behind `RexProcessPort` (`exec` + streaming `spawnEvents`) for pane/block operations, session event streaming, trust-rule queries, drift detection, and atomic `omp-resume.lua` writes.
+The boundary client (`RexClient` in `src/rex.ts`) wrapping the `rex` CLI behind `RexProcessPort` (`exec` + streaming `spawnEvents`) for pane/block operations, waiting, focusing, renaming, session inspection, server status queries, session event streaming, trust-rule queries, drift detection, and atomic `omp-resume.lua` writes.
 _Avoid_: Rex CLI wrapper, Rex helper
 
 **Rex Trust Rule**:
-A `resume.trust.omp` rule (`RexTrustRule` in `src/rex.ts`) in Rex's Lua configuration matching OMP's `<abs-omp-path> --restore <session-jsonl>` OSC 7577 Program Resume reports and launch flags.
+A `resume.trust.omp` rule (`RexTrustRule` in `src/rex.ts`) in Rex's Lua configuration matching `omp >= 19.3.0`'s native `<abs-omp-path> --restore <session-jsonl>` OSC 7577 reports, launch flags, and (on Rex Server `>= 0.1.0-preview.27`) kept environment variables (`PI_CODING_AGENT_DIR`, `OMP_PROFILE`).
 _Avoid_: Resume config, Lua snippet
 
 **Rex Context**:
-The paired-marker system-prompt block (`src/rex-context.ts`, `<!-- omp-rex:context --> ... <!-- /omp-rex:context -->`) injected on interactive turns with `REX_BLOCK`, session ID, tracked pane summary, and drained unread pane events.
+The paired-marker system-prompt block (`src/rex-context.ts`, `<!-- omp-rex:context --> ... <!-- /omp-rex:context -->`) injected on interactive turns with `REX_BLOCK`, session topology (session label, window count, capped untracked sibling summary), tracked pane summaries, and drained unread pane events.
 _Avoid_: Prompt injection, pane metadata
 
 **Rex Commands**:

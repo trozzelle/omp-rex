@@ -788,4 +788,199 @@ describe("omp-rex v2 extension integration", () => {
 		expect(listed.content[0].text).toContain("paneB");
 		expect(listed.content[0].text).not.toContain("paneA");
 	});
+
+	test("autoRename syncs block or session label with deduplication and respects off mode", async () => {
+		const renames: Array<{ kind: string; target: string; label: string }> = [];
+		const makeProc = () =>
+			createMemoryRexProcessAdapter({
+				exec: (_bin, args) => {
+					if (args[0] === "block" && args[1] === "inspect") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								session_id: "session:s1",
+								block: {
+									block_id: "block:self",
+									label: "shell",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+							}),
+						};
+					}
+					if (args[0] === "session" && args[1] === "inspect") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({ session_id: "session:s1", label: "work", windows: [{}] }),
+						};
+					}
+					if (args[0] === "block" && args[1] === "ls") {
+						return { ok: true, stdout: JSON.stringify({ blocks: [] }) };
+					}
+					if (args[0] === "block" && args[1] === "rename") {
+						renames.push({ kind: "block", target: args[2], label: args[3] });
+						return { ok: true, stdout: "" };
+					}
+					if (args[0] === "session" && args[1] === "rename") {
+						renames.push({ kind: "session", target: args[2], label: args[3] });
+						return { ok: true, stdout: "" };
+					}
+					return { ok: true, stdout: "" };
+				},
+			});
+
+		// 1. Default autoRename: "block"
+		let title = "Fix Rex Integration";
+		const fakeBlock = createFakePi();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "block" },
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: makeProc(),
+		})(fakeBlock.pi);
+
+		const ctx = { hasUI: true, sessionManager: { getBranch: () => [], getSessionName: () => title } };
+		await fakeBlock.handlers.get("session_start")?.({}, ctx);
+		await fakeBlock.handlers.get("agent_end")?.({}, ctx); // unchanged title -> deduplicated
+		expect(renames).toEqual([{ kind: "block", target: "block:self", label: "Fix Rex Integration" }]);
+
+		title = "New Title";
+		await fakeBlock.handlers.get("agent_end")?.({}, ctx);
+		expect(renames).toHaveLength(2);
+		expect(renames[1]).toEqual({ kind: "block", target: "block:self", label: "New Title" });
+
+		// 2. autoRename: "session"
+		renames.length = 0;
+		const fakeSession = createFakePi();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "session" },
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: makeProc(),
+		})(fakeSession.pi);
+		await fakeSession.handlers.get("session_start")?.({}, ctx);
+		expect(renames).toEqual([{ kind: "session", target: "session:s1", label: "New Title" }]);
+		const turn = fakeSession.handlers.get("before_agent_start")?.(
+			{ systemPrompt: "Sys" },
+			ctx,
+		) as { systemPrompt?: string };
+		expect(turn.systemPrompt).toContain('session="New Title" [session:s1], 1 window');
+
+		// 3. autoRename: "off"
+		renames.length = 0;
+		const fakeOff = createFakePi();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: makeProc(),
+		})(fakeOff.pi);
+		await fakeOff.handlers.get("session_start")?.({}, ctx);
+		await fakeOff.handlers.get("agent_end")?.({}, ctx);
+		expect(renames).toEqual([]);
+	});
+
+	test("caches startup topology in context, deduplicates on watch, and forwards handoff UI notifications", async () => {
+		const fake = createFakePi();
+		const notes: Array<{ msg: string; level: string }> = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:self",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "com.superlogical.terminal.shell",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							label: "omp-rex",
+							windows: [{ window_id: "w1" }],
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:self",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-sib111",
+									label: "server",
+									creator_name: "com.superlogical.terminal",
+									flavor: "com.superlogical.terminal.shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				if (args[0] === "split") return { ok: true, stdout: JSON.stringify({ block_ids: ["block:01a2-hnd001"] }) };
+				if (args[0] === "api") return { ok: true, stdout: JSON.stringify({ layer_id: "l1", revision: 1 }) };
+				if (args[0] === "wait") return { ok: true, stdout: JSON.stringify({ exit_code: 0 }) };
+				if (args[0] === "capture") return { ok: true, stdout: "done\n" };
+				return { ok: true, stdout: "" };
+			},
+		});
+
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: { REX_BLOCK: "block:self" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+
+		const ctx = {
+			hasUI: true,
+			cwd: "/repo",
+			sessionManager: { getBranch: () => [] },
+			ui: { notify: (msg: string, level: "info" | "warning" | "error") => notes.push({ msg, level }) },
+		};
+		await fake.handlers.get("session_start")?.({}, ctx);
+
+		const turn1 = fake.handlers.get("before_agent_start")?.(
+			{ systemPrompt: "Base" },
+			ctx,
+		) as { systemPrompt?: string };
+		expect(turn1.systemPrompt).toContain('session="omp-rex" [session:s1], 1 window');
+		expect(turn1.systemPrompt).toContain("Other panes in session (attach via /rex watch <id>): server [sib111]");
+
+		// Watching sib111 moves it from Other panes to Tracked panes
+		await fake.commands.get("rex")!.handler("watch sib111", ctx);
+		const turn2 = fake.handlers.get("before_agent_start")?.(
+			{ systemPrompt: "Base" },
+			ctx,
+		) as { systemPrompt?: string };
+		expect(turn2.systemPrompt).toContain("server [sib111] (watched");
+		expect(turn2.systemPrompt).not.toContain("Other panes in session");
+
+		// Handoff notifies UI via latestNotify
+		await fake.tools.get("rex_pane")!.execute(
+			"h1",
+			{ action: "handoff", command: ["git", "rebase", "-i"], prompt: "Finish rebase" },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(notes.some((n) => n.msg.includes("Finish rebase"))).toBe(true);
+	});
 });
