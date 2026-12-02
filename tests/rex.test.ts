@@ -11,7 +11,9 @@ import {
 	parseResumeRecords,
 	parseRexConfigCheck,
 	resolveOmpBinPath,
+	OMP_TRUST_ENV_VARS,
 	resolveOmpSessionsDir,
+	supportsResumeEnvRules,
 	writeRexRuleFile,
 } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
@@ -276,5 +278,100 @@ describe("rex trust rules for omp >= 19.3.0", () => {
 		const client = createRexClient({ processPort: proc });
 		expect(await client.queryTrustRule()).toEqual({ ok: true, rule: null });
 		expect(proc.calls.map((c) => c.bin)).toEqual(["rex", MAC_APP_REX_BIN]);
+	});
+
+	test("detects Rex server env-rule support across versions and API revisions", () => {
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-preview.25", apiRevision: 24 })).toBe(false);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-preview.26", apiRevision: 25 })).toBe(false);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-preview.26+sha", apiRevision: 25 })).toBe(false);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-e6592f7", apiRevision: 25 })).toBe(false);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-alpha.1", apiRevision: 25 })).toBe(false);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-rc.1", apiRevision: 25 })).toBe(false);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-preview.abc", apiRevision: 25 })).toBe(false);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-preview.27", apiRevision: 30 })).toBe(true);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0-preview.27", apiRevision: 24 })).toBe(true);
+		expect(supportsResumeEnvRules({ rexVersion: "v0.1.0-preview.27+abc", apiRevision: 24 })).toBe(true);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0", apiRevision: 24 })).toBe(true);
+		expect(supportsResumeEnvRules({ rexVersion: "0.1.0+build123", apiRevision: 24 })).toBe(true);
+		expect(supportsResumeEnvRules({ rexVersion: "0.2.0-preview.1", apiRevision: 24 })).toBe(true);
+		expect(supportsResumeEnvRules({ rexVersion: "unknown", apiRevision: 30 })).toBe(true);
+		expect(supportsResumeEnvRules({ rexVersion: "unknown", apiRevision: 24 })).toBe(false);
+	});
+
+	test("generates, parses, and drift-checks Rex preview.27+ env trust rules", () => {
+		const withEnv = generateRexRuleLua("full", {
+			ompBinPath: "/Users/u/.local/bin/omp",
+			sessionsDir: "~/.omp/agent/sessions",
+			includeEnvRules: true,
+		});
+		for (const envVar of OMP_TRUST_ENV_VARS) {
+			expect(withEnv).toContain(`rex.set("resume.trust.omp.env.${envVar}", "keep")`);
+		}
+
+		const withoutEnv = generateRexRuleLua("full", {
+			ompBinPath: "/Users/u/.local/bin/omp",
+			sessionsDir: "~/.omp/agent/sessions",
+			includeEnvRules: false,
+		});
+		expect(withoutEnv).not.toContain(`\nrex.set("resume.trust.omp.env.`);
+
+		const parsed = parseRexConfigCheck(
+			JSON.stringify({
+				resume_rules: [
+					{
+						name: "omp",
+						kept_env: ["PI_CODING_AGENT_DIR"],
+						rule: {
+							command: [
+								"/Users/u/.local/bin/omp",
+								"--restore",
+								{ match: "under", dir: "~/.omp/agent/sessions" },
+							],
+						},
+					},
+				],
+			}),
+		);
+		expect(parsed.ok).toBe(true);
+		if (!parsed.ok || !parsed.rule) throw new Error("expected rule");
+		expect(parsed.rule.keptEnv).toEqual(["PI_CODING_AGENT_DIR"]);
+
+		expect(
+			detectRuleDrift(parsed.rule, {
+				ompBinPath: "/Users/u/.local/bin/omp",
+				sessionsDir: "~/.omp/agent/sessions",
+				includeEnvRules: false,
+			}),
+		).toEqual([]);
+
+		const envDrift = detectRuleDrift(parsed.rule, {
+			ompBinPath: "/Users/u/.local/bin/omp",
+			sessionsDir: "~/.omp/agent/sessions",
+			includeEnvRules: true,
+		});
+		expect(envDrift.some((d) => d.includes("OMP_PROFILE"))).toBe(true);
+		expect(envDrift.some((d) => d.includes("PI_CODING_AGENT_DIR"))).toBe(false);
+
+		// Fallback nested rule.env object format (when kept_env array is omitted)
+		const parsedEnvObj = parseRexConfigCheck(
+			JSON.stringify({
+				resume_rules: [
+					{
+						name: "omp",
+						rule: {
+							command: ["/Users/u/.local/bin/omp", "--restore", { match: "any" }],
+							env: {
+								PI_CODING_AGENT_DIR: "keep",
+								OMP_PROFILE: "keep",
+								IGNORED_VAR: "drop",
+							},
+						},
+					},
+				],
+			}),
+		);
+		expect(parsedEnvObj.ok).toBe(true);
+		if (!parsedEnvObj.ok || !parsedEnvObj.rule) throw new Error("expected rule");
+		expect(parsedEnvObj.rule.keptEnv).toEqual(["PI_CODING_AGENT_DIR", "OMP_PROFILE"]);
 	});
 });

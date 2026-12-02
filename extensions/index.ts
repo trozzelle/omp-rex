@@ -1,5 +1,5 @@
 import { hasNoToolsFlag } from "../src/cli-flags.ts";
-import { loadConfig, resolveConfigPath, type OmpRexConfig } from "../src/config.ts";
+import { loadConfig, resolveConfigPath, type AutoRenameMode, type OmpRexConfig } from "../src/config.ts";
 import {
 	PANES_ENTRY_TYPE,
 	createPaneRegistry,
@@ -8,9 +8,22 @@ import {
 } from "../src/pane-registry.ts";
 import { createPaneWatcher } from "../src/pane-watcher.ts";
 import { getRexArgumentCompletions, runRexCommand } from "../src/rex-commands.ts";
-import { appendRexContext } from "../src/rex-context.ts";
+import {
+	appendRexContext,
+	type RexSiblingPaneSummary,
+	type RexWorkspaceTopology,
+} from "../src/rex-context.ts";
 import { createRexPaneTool, type RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
-import { asRecord, createRexClient, isValidRexBlock, type RexProcessPort } from "../src/rex.ts";
+import {
+	REX_TERMINAL_CREATOR,
+	asRecord,
+	createRexClient,
+	isValidRexBlock,
+	sanitizeRexLabel,
+	type RexBlockInfo,
+	type RexProcessPort,
+	type RexSimpleResult,
+} from "../src/rex.ts";
 
 export interface OmpExtensionContext {
 	hasUI?: boolean;
@@ -18,6 +31,7 @@ export interface OmpExtensionContext {
 	sessionManager?: {
 		getBranch?: () => readonly unknown[];
 		getEntries?: () => readonly unknown[];
+		getSessionName?: () => string | undefined;
 	};
 	ui?: {
 		notify?: (message: string, level: "info" | "warning" | "error") => void;
@@ -49,6 +63,7 @@ export interface OmpExtensionApi {
 	registerTool?: (tool: RexPaneToolDefinition) => void;
 	appendEntry?: (customType: string, data: unknown) => void;
 	sendMessage?: (message: OmpCustomMessage, options?: OmpSendMessageOptions) => void;
+	getSessionName?: () => string | undefined;
 }
 
 export interface ExtensionOptions {
@@ -94,6 +109,15 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		let resolvingSession: Promise<string | null> | null = null;
 		let reconcileGeneration = 0;
 		let reconcileAbort: AbortController | null = null;
+		let workspaceTopology: {
+			sessionLabel?: string;
+			windowCount?: number;
+			siblingPanes: readonly RexSiblingPaneSummary[];
+		} = { siblingPanes: [] };
+		let lastAppliedRename: string | null = null;
+		let sessionRenameEpoch = 0;
+		let renameQueue: Promise<void> = Promise.resolve();
+		const shutdownAbort = new AbortController();
 		let latestNotify: ((message: string, level: "info" | "warning" | "error") => void) | null =
 			null;
 
@@ -101,6 +125,39 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			if (ctx?.ui?.notify) {
 				latestNotify = ctx.ui.notify;
 			}
+		}
+
+		function notifyUi(message: string, level: "info" | "warning" | "error"): void {
+			latestNotify?.(message, level);
+		}
+
+		function updateSiblingTopology(blocks: readonly RexBlockInfo[]): void {
+			workspaceTopology = {
+				...workspaceTopology,
+				siblingPanes: blocks
+					.filter((b) => b.blockId !== rexBlock && b.creatorName === REX_TERMINAL_CREATOR)
+					.map((b) => ({ blockId: b.blockId, label: b.label })),
+			};
+		}
+
+		function pruneSiblingTopology(blockIds: readonly string[]): void {
+			if (blockIds.length === 0 || workspaceTopology.siblingPanes.length === 0) return;
+			const closedSet = new Set(blockIds);
+			const next = workspaceTopology.siblingPanes.filter((p) => !closedSet.has(p.blockId));
+			if (next.length !== workspaceTopology.siblingPanes.length) {
+				workspaceTopology = { ...workspaceTopology, siblingPanes: next };
+			}
+		}
+
+		function getTopologyForContext(): RexWorkspaceTopology | undefined {
+			if (
+				workspaceTopology.sessionLabel === undefined &&
+				workspaceTopology.windowCount === undefined &&
+				workspaceTopology.siblingPanes.length === 0
+			) {
+				return undefined;
+			}
+			return workspaceTopology;
 		}
 
 		function persistPanes(): void {
@@ -117,9 +174,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			registry,
 			wakeCooldownMs: loaded.config.wakeCooldownMs,
 			nowMs,
-			notify(message, level) {
-				latestNotify?.(message, level);
-			},
+			notify: notifyUi,
 			wake(payload) {
 				try {
 					pi.sendMessage?.(
@@ -136,6 +191,8 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 				}
 			},
 			persist: persistPanes,
+			onBlocksClosed: pruneSiblingTopology,
+			onSessionBlocksListed: updateSiblingTopology,
 		});
 
 		async function resolveSessionId(): Promise<string | null> {
@@ -159,6 +216,54 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			return resolvingSession;
 		}
 
+		async function runSyncAutoRename(
+			ctx: OmpExtensionContext,
+			mode: Exclude<AutoRenameMode, "off">,
+			activeRexBlock: string,
+		): Promise<void> {
+			if (shutdownAbort.signal.aborted) return;
+			try {
+				const rawName = ctx.sessionManager?.getSessionName?.() ?? pi.getSessionName?.();
+				if (!rawName) return;
+				const label = sanitizeRexLabel(rawName);
+				if (!label) return;
+
+				let key: string;
+				let runRename: (signal: AbortSignal) => Promise<RexSimpleResult>;
+				if (mode === "block") {
+					key = `block:${activeRexBlock}:${label}`;
+					runRename = (signal) => rex.renameBlock(activeRexBlock, label, signal);
+				} else {
+					const sessionId = await resolveSessionId();
+					if (shutdownAbort.signal.aborted || !sessionId) return;
+					key = `session:${sessionId}:${label}`;
+					runRename = (signal) => rex.renameSession(sessionId, label, signal);
+				}
+
+				if (lastAppliedRename === key) return;
+				const res = await runRename(shutdownAbort.signal);
+				if (res.ok && !shutdownAbort.signal.aborted) {
+					lastAppliedRename = key;
+					if (mode === "session") {
+						sessionRenameEpoch++;
+						workspaceTopology = { ...workspaceTopology, sessionLabel: label };
+					}
+				}
+			} catch {
+				// Best-effort auto-rename; never fail lifecycle hooks or fire-and-forget syncs.
+			}
+		}
+
+		function syncAutoRename(ctx: OmpExtensionContext | undefined): Promise<void> {
+			const mode = loaded.config.autoRename;
+			if (!ctx?.hasUI || shutdownAbort.signal.aborted || mode === "off" || !rexBlock) {
+				return Promise.resolve();
+			}
+			const task = () => runSyncAutoRename(ctx, mode, rexBlock);
+			renameQueue = renameQueue.then(task, task);
+			return renameQueue;
+		}
+
 		function onRegistryChanged(): void {
 			persistPanes();
 			watcher.sync();
@@ -180,28 +285,45 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			const entries =
 				ctx?.sessionManager?.getBranch?.() ?? ctx?.sessionManager?.getEntries?.() ?? [];
 			const persisted = extractLatestPersistedPanes(entries, sessionId);
-			if (!persisted) {
-				watcher.sync();
-				return;
-			}
 
-			const listed = await rex.listBlocks(sessionId, abortController.signal);
-			if (generation !== reconcileGeneration || !listed.ok) return;
-
-			const result = registry.reconcileFromPersisted(persisted, listed.blocks, {
-				preserveExisting: true,
-			});
-			await Promise.all(
-				result.restored.map((blockId) =>
-					refreshPaneMetadata(rex, registry, blockId, nowMs(), abortController.signal),
-				),
-			);
+			const renameEpochBeforeInspect = sessionRenameEpoch;
+			const [sessionInfo, listed] = await Promise.all([
+				rex.inspectSession(sessionId, abortController.signal),
+				rex.listBlocks(sessionId, abortController.signal),
+			]);
 			if (generation !== reconcileGeneration) return;
 
-			if (result.pruned.length > 0) {
-				persistPanes();
+			if (sessionInfo.ok) {
+				workspaceTopology = {
+					...workspaceTopology,
+					...(sessionRenameEpoch === renameEpochBeforeInspect
+						? { sessionLabel: sessionInfo.label || undefined }
+						: {}),
+					windowCount: sessionInfo.windowCount,
+				};
 			}
+
+			if (listed.ok) {
+				updateSiblingTopology(listed.blocks);
+				if (persisted) {
+					const result = registry.reconcileFromPersisted(persisted, listed.blocks, {
+						preserveExisting: true,
+					});
+					await Promise.all(
+						result.restored.map((blockId) =>
+							refreshPaneMetadata(rex, registry, blockId, nowMs(), abortController.signal),
+						),
+					);
+					if (generation !== reconcileGeneration) return;
+
+					if (result.pruned.length > 0) {
+						persistPanes();
+					}
+				}
+			}
+
 			watcher.sync();
+			await syncAutoRename(ctx);
 		}
 
 		for (const eventName of RECONCILE_EVENTS) {
@@ -210,13 +332,19 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			});
 		}
 
+		pi.on("agent_end", async (_event, ctx) => {
+			rememberUi(ctx);
+			await syncAutoRename(ctx);
+		});
+
 		pi.on("before_agent_start", (event, ctx) => {
 			rememberUi(ctx);
-			if (!ctx?.hasUI || !loaded.config.sessionContext || !rexBlock || noTools) {
+			const eventRec = asRecord(event);
+			if (!ctx?.hasUI || eventRec?.reason === "revive") {
 				return;
 			}
-			const eventRec = asRecord(event);
-			if (eventRec?.reason === "revive") {
+			void syncAutoRename(ctx);
+			if (!loaded.config.sessionContext || !rexBlock || noTools) {
 				return;
 			}
 			const rawPrompt = eventRec?.systemPrompt;
@@ -234,6 +362,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 				sessionId: cachedSessionId,
 				panes: registry.list(),
 				recentEvents,
+				topology: getTopologyForContext(),
 			});
 			if (next !== undefined && next !== currentPrompt) {
 				return { systemPrompt: next };
@@ -241,6 +370,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		});
 
 		pi.on("session_shutdown", async (_event, ctx) => {
+			shutdownAbort.abort();
 			reconcileGeneration++;
 			reconcileAbort?.abort();
 			reconcileAbort = null;
@@ -257,6 +387,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 						for (const id of ownedIds) {
 							registry.remove(id);
 						}
+						pruneSiblingTopology(ownedIds);
 					}
 				}
 			}
@@ -271,6 +402,10 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					rexBlock,
 					resolveSessionId,
 					onRegistryChanged,
+					notify: notifyUi,
+					onSessionBlocksListed: updateSiblingTopology,
+					onBlocksClosed: pruneSiblingTopology,
+					suppressBlockEvents: watcher.suppressBlockEvents,
 					nowMs,
 				}),
 			);
@@ -294,6 +429,9 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					watcherStatus: () => watcher.status(),
 					resolveSessionId,
 					onRegistryChanged,
+					onSessionBlocksListed: updateSiblingTopology,
+					onBlocksClosed: pruneSiblingTopology,
+					suppressBlockEvents: watcher.suppressBlockEvents,
 					nowMs,
 				});
 				ctx.ui?.notify?.(note.message, note.level);
