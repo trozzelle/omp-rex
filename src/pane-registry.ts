@@ -9,6 +9,7 @@ import {
 	type RexProgramStatus,
 } from "./rex.ts";
 import { describeProgramStatus, formatProgramState, normalizeProgramState } from "./program-status.ts";
+import type { PaneReadCursor } from "./pane-output.ts";
 import { sanitizeSingleLine } from "./text.ts";
 
 export const PANES_ENTRY_TYPE = "omp-rex:panes";
@@ -78,6 +79,8 @@ export interface PaneEntry {
 	readonly lastDispatchedStatusAt?: string;
 	readonly ports: readonly RexListeningPort[];
 	readonly unreadEvents: readonly PaneEventRecord[];
+	/** In-memory only; never persisted into `omp-rex:panes`. */
+	readonly readCursor?: PaneReadCursor;
 }
 
 export interface PersistedPaneItemV1 {
@@ -160,6 +163,7 @@ export interface PaneRegistry {
 	): PaneEventRecord | null;
 	recordDispatched(blockId: string, at: number): void;
 	recordPorts(blockId: string, ports: readonly RexListeningPort[]): void;
+	recordReadCursor(blockId: string, cursor: PaneReadCursor): void;
 	drainUnreadEvents(): readonly DrainedPaneEvent[];
 	toPersistedEntry(sessionId: string): PersistedPanesEntryV1;
 	reconcileFromPersisted(
@@ -375,6 +379,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				lastDispatchedStatusAt: prev?.lastDispatchedStatusAt,
 				ports: prev?.ports ?? [],
 				unreadEvents: prev?.unreadEvents ?? [],
+				...(prev?.readCursor ? { readCursor: prev.readCursor } : {}),
 			};
 			entries.set(input.blockId, entry);
 			return entry;
@@ -546,6 +551,12 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			const prev = entries.get(blockId);
 			if (!prev) return;
 			entries.set(blockId, { ...prev, ports: [...ports] });
+		},
+
+		recordReadCursor(blockId: string, cursor: PaneReadCursor): void {
+			const prev = entries.get(blockId);
+			if (!prev) return;
+			entries.set(blockId, { ...prev, readCursor: cursor });
 		},
 
 		drainUnreadEvents(): readonly DrainedPaneEvent[] {

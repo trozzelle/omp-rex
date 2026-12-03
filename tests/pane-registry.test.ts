@@ -659,3 +659,57 @@ describe("PaneRegistry", () => {
 		);
 	});
 });
+
+describe("PaneRegistry read cursor", () => {
+	const cursor = { tailAnchor: ["a", "b", "c"], totalLines: 3, truncated: false };
+
+	test("recordReadCursor updates tracked entries, ignores unknown ids, and is not persisted", () => {
+		const reg = createPaneRegistry();
+		reg.addOwned({
+			blockId: "block:o1",
+			label: "dev",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		reg.recordReadCursor("block:o1", cursor);
+		reg.recordReadCursor("block:missing", cursor);
+		expect(reg.get("block:o1")?.readCursor).toEqual(cursor);
+		expect(reg.has("block:missing")).toBe(false);
+
+		const persisted = reg.toPersistedEntry("s1");
+		expect(persisted.panes).toHaveLength(1);
+		expect("readCursor" in persisted.panes[0]!).toBe(false);
+		expect(JSON.stringify(persisted)).not.toContain("tailAnchor");
+	});
+
+	test("upsertWatched and preserveExisting reconcile keep the read cursor", () => {
+		const reg = createPaneRegistry();
+		reg.upsertWatched({ blockId: "block:w1", label: "tests", createdAt: 1 });
+		reg.recordReadCursor("block:w1", cursor);
+		reg.upsertWatched({ blockId: "block:w1", label: "tests renamed", createdAt: 2 });
+		expect(reg.get("block:w1")?.readCursor).toEqual(cursor);
+
+		const persisted = reg.toPersistedEntry("s1");
+		reg.reconcileFromPersisted(
+			persisted,
+			[{ blockId: "block:w1", label: "tests renamed" } as never],
+			{ preserveExisting: true },
+		);
+		expect(reg.get("block:w1")?.readCursor).toEqual(cursor);
+	});
+
+	test("remove and clear drop the read cursor", () => {
+		const reg = createPaneRegistry();
+		reg.upsertWatched({ blockId: "block:w1", label: "a", createdAt: 1 });
+		reg.recordReadCursor("block:w1", cursor);
+		reg.remove("block:w1");
+		expect(reg.get("block:w1")).toBeUndefined();
+		reg.upsertWatched({ blockId: "block:w1", label: "a", createdAt: 2 });
+		expect(reg.get("block:w1")?.readCursor).toBeUndefined();
+
+		reg.recordReadCursor("block:w1", cursor);
+		reg.clear();
+		reg.upsertWatched({ blockId: "block:w1", label: "a", createdAt: 3 });
+		expect(reg.get("block:w1")?.readCursor).toBeUndefined();
+	});
+});
