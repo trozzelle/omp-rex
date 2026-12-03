@@ -1196,6 +1196,27 @@ describe("runMultiPaneWait", () => {
 			expect(report.text).toContain("exited with code 2");
 		});
 
+		test("a pane's suppression is released and its ports recorded as soon as its own wait settles", async () => {
+			const h = createFanInHarness([
+				{ blockId: CMD_A, label: "api" },
+				{ blockId: CMD_B, label: "web" },
+			]);
+			h.listeningPorts[CMD_A] = [tcp(3000)];
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, [CMD_A, CMD_B], { waitFor: "port" }));
+			const tracker = trackSettled(pending);
+			await flushAsync();
+
+			expect(tracker.settled()).toBe(false);
+			expect(h.released).toEqual([{ blockId: CMD_A, exitHandled: false }]);
+			expect(h.registry.get(CMD_A)?.ports).toEqual([tcp(3000)]);
+			expect(h.registry.get(CMD_B)?.ports).toEqual([]);
+
+			h.fireTimeouts();
+			const report = okReport(await pending);
+			expect(resultsOf(report).map((r) => r.outcome)).toEqual(["port_ready", "timed_out"]);
+			expect(h.released.map((r) => r.blockId)).toEqual([CMD_A, CMD_B]);
+		});
+
 		test("a pane that times out reports timed_out next to the real outcome of the others", async () => {
 			const h = createFanInHarness([
 				{ blockId: WORKER, label: "agent", workerMode: "interactive" },
@@ -1433,12 +1454,55 @@ describe("runMultiPaneWait", () => {
 			expect(resultsOf(report)[1]).toMatchObject({ outcome: "exited", exitCode: 0, closed: true });
 			expect(h.closed).toEqual([[CMD_B]]);
 			expect(h.registry.has(CMD_B)).toBe(false);
+			// The winner's own suppression releases as it settles (exit handled), the loser's once
+			// the fan-in completes, and the auto-close runs under its own short-lived suppression.
+			expect(h.suppressed.map((s) => s.blockId)).toEqual([CMD_A, CMD_B, CMD_B]);
 			expect(h.released).toEqual([
-				{ blockId: CMD_A, exitHandled: false },
 				{ blockId: CMD_B, exitHandled: true },
+				{ blockId: CMD_A, exitHandled: false },
+				{ blockId: CMD_B, exitHandled: undefined },
 			]);
 			expect(report.text).toContain("Remaining panes:");
 			expect(report.text).toContain("  - build [cmda01]");
+		});
+
+		test("a losing pane that left the registry is reported as closed, on a win and on a timeout", async () => {
+			const h = createFanInHarness([
+				{ blockId: WORKER, label: "agent", workerMode: "interactive" },
+				{ blockId: CMD_A, label: "build" },
+				{ blockId: CMD_B, label: "lint" },
+			]);
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, [WORKER, CMD_A, CMD_B], { waitMode: "any" }));
+			await flushAsync();
+			h.registry.remove(CMD_A);
+			h.emit(WORKER, statusEvent(WORKER, "done"));
+			const report = okReport(await pending);
+
+			expect(report.text).toContain("  - build [cmda01] (closed)");
+			expect(report.text).toContain("  - lint [cmdb01]");
+			expect(report.text).not.toContain("  - lint [cmdb01] (closed)");
+			expect(resultsOf(report)).toMatchObject([
+				{ blockId: WORKER, outcome: "status_done" },
+				{ blockId: CMD_A, outcome: "closed", state: "closed" },
+				{ blockId: CMD_B, outcome: "pending", state: "running" },
+			]);
+
+			const timed = createFanInHarness([
+				{ blockId: CMD_A, label: "build" },
+				{ blockId: CMD_B, label: "lint" },
+			]);
+			const timedPending = runMultiPaneWait(timed.deps, multiRequest(timed, [CMD_A, CMD_B], { waitMode: "any" }));
+			await flushAsync();
+			timed.registry.remove(CMD_B);
+			timed.settleWait(CMD_A, { ok: true, outcome: "timed_out" });
+			timed.settleWait(CMD_B, { ok: true, outcome: "timed_out" });
+			const timedReport = okReport(await timedPending);
+
+			expect(timedReport.text).toContain("  - lint [cmdb01] (closed)");
+			expect(resultsOf(timedReport)).toMatchObject([
+				{ blockId: CMD_A, outcome: "timed_out", state: "running" },
+				{ blockId: CMD_B, outcome: "closed", state: "closed" },
+			]);
 		});
 
 		test("a ready port wins without closing and stops the other probes", async () => {

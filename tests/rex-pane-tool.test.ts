@@ -2729,7 +2729,7 @@ describe("rex_pane spawn with wait", () => {
 		await expectToolError(h, { ...base, port: 3000, pattern: "ready" }, /either port or pattern/);
 		await expectToolError(h, { ...base, ignoreCase: true }, /ignoreCase requires a pattern/);
 		await expectToolError(h, { ...base, waitFor: "pattern" }, /requires a pattern/);
-		await expectToolError(h, { ...base, pattern: "ready", sinceLastRead: true }, /does not support sinceLastRead/);
+		await expectToolError(h, { ...base, pattern: "ready", sinceLastRead: true }, /spawn does not support sinceLastRead\./);
 		await expectToolError(h, { ...base, wait: "yes" }, /spawn wait must be a boolean/);
 		expect(h.splits()).toBe(0);
 		expect(h.registry.list()).toHaveLength(3);
@@ -2742,7 +2742,6 @@ describe("rex_pane spawn with wait", () => {
 			port: 3000,
 			pattern: "ready",
 			ignoreCase: true,
-			sinceLastRead: true,
 			timeoutSeconds: 10,
 			stopOnBlocked: true,
 			closeOnExit: true,
@@ -2750,9 +2749,10 @@ describe("rex_pane spawn with wait", () => {
 			lines: 10,
 		};
 		for (const [key, value] of Object.entries(waitOnly)) {
-			await expectToolError(h, { action: "spawn", command: ["bun", "dev"], [key]: value }, new RegExp(`spawn .*${key}.* only apply when wait is true`));
+			await expectToolError(h, { action: "spawn", command: ["bun", "dev"], [key]: value }, new RegExp(`spawn ${key} only applies when wait is true`));
 		}
-		await expectToolError(h, { action: "spawn", command: ["bun", "dev"], wait: false, port: 3000 }, /only apply when wait is true/);
+		await expectToolError(h, { action: "spawn", command: ["bun", "dev"], wait: false, port: 3000 }, /spawn port only applies when wait is true/);
+		await expectToolError(h, { action: "spawn", command: ["bun", "dev"], pattern: "x", ignoreCase: true }, /spawn pattern, ignoreCase only apply when wait is true/);
 		expect(h.splits()).toBe(0);
 
 		// Without wait, spawn is unchanged.
@@ -2760,6 +2760,15 @@ describe("rex_pane spawn with wait", () => {
 		expect(plain.isError).toBeFalsy();
 		expect(plain.content[0].text).toContain("Spawned owned Rex pane");
 		expect(h.splits()).toBe(1);
+	});
+
+	test("rejects sinceLastRead on spawn whether or not it waits", async () => {
+		const h = createPhase1Harness();
+		const base = { action: "spawn", command: ["bun", "dev"], sinceLastRead: true };
+		await expectToolError(h, base, /spawn does not support sinceLastRead\./);
+		await expectToolError(h, { ...base, wait: true }, /spawn does not support sinceLastRead\./);
+		await expectToolError(h, { ...base, wait: true, pattern: "ready" }, /spawn does not support sinceLastRead\./);
+		expect(h.splits()).toBe(0);
 	});
 });
 
@@ -2914,10 +2923,10 @@ describe("rex_pane wait: ready waits and fan-in", () => {
 	test("rejects port and pattern on worker without wait, and passes pattern through when waiting", async () => {
 		const h = createPhase1Harness();
 		const base = { action: "worker", prompt: "do it", mode: "print" };
-		await expectToolError(h, { ...base, port: 3000 }, /worker port only apply when wait is true/);
+		await expectToolError(h, { ...base, port: 3000 }, /worker port only applies when wait is true/);
 		await expectToolError(h, { ...base, pattern: "x", ignoreCase: true }, /worker pattern, ignoreCase only apply when wait is true/);
-		await expectToolError(h, { ...base, sinceLastRead: true }, /sinceLastRead/);
-		await expectToolError(h, { ...base, wait: true, pattern: "x", sinceLastRead: true }, /does not support sinceLastRead/);
+		await expectToolError(h, { ...base, sinceLastRead: true }, /worker does not support sinceLastRead\./);
+		await expectToolError(h, { ...base, wait: true, pattern: "x", sinceLastRead: true }, /worker does not support sinceLastRead\./);
 		expect(h.splits()).toBe(0);
 
 		h.spawnQueue.push("block:01a2-wrk001");

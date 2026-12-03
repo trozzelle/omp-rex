@@ -449,7 +449,7 @@ function validateWaitArgs(
 		return invalid(
 			action === "wait"
 				? "wait sinceLastRead applies only to pattern waits; pass pattern."
-				: `${action} does not support sinceLastRead; it applies to read and to pattern waits through wait.`,
+				: `${action} does not support sinceLastRead.`,
 		);
 	}
 
@@ -474,7 +474,7 @@ function rejectParamsWithoutWait(
 ): RexPaneToolResult | null {
 	const present = keys.filter((key) => raw[key] !== undefined);
 	if (present.length === 0) return null;
-	return errorResult(`${action} ${present.join(", ")} only apply when wait is true.`);
+	return errorResult(`${action} ${present.join(", ")} ${present.length === 1 ? "only applies" : "only apply"} when wait is true.`);
 }
 
 const SPAWN_WAIT_ONLY_PARAMS = [
@@ -482,14 +482,13 @@ const SPAWN_WAIT_ONLY_PARAMS = [
 	"port",
 	"pattern",
 	"ignoreCase",
-	"sinceLastRead",
 	"timeoutSeconds",
 	"stopOnBlocked",
 	"closeOnExit",
 	"includeOutput",
 	"lines",
 ] as const;
-const WORKER_READY_ONLY_PARAMS = ["port", "pattern", "ignoreCase", "sinceLastRead"] as const;
+const WORKER_READY_ONLY_PARAMS = ["port", "pattern", "ignoreCase"] as const;
 
 function resolveSpawnLabelAndCwd(
 	args: { readonly command: readonly string[] } & LabelCwdArgs,
@@ -537,6 +536,9 @@ async function handleSpawn(
 	if (!layout.ok) return layout.result;
 	if (!isOptionalBoolean(raw.keepOpen)) return errorResult("spawn keepOpen must be a boolean.");
 	if (!isOptionalBoolean(raw.wait)) return errorResult("spawn wait must be a boolean.");
+
+	// sinceLastRead has no meaning for spawn, with or without wait.
+	if (raw.sinceLastRead !== undefined) return errorResult("spawn does not support sinceLastRead.");
 
 	// Wait arguments are validated before anything is spawned.
 	let waitArgs: WaitArgs | undefined;
@@ -1155,6 +1157,7 @@ async function handleWorker(
 	const layout = validatePlacementArgs(raw, "worker");
 	if (!layout.ok) return layout.result;
 	if (!isOptionalBoolean(raw.wait)) return errorResult("worker wait must be a boolean.");
+	if (raw.sinceLastRead !== undefined) return errorResult("worker does not support sinceLastRead.");
 	if (raw.wait !== true) {
 		const rejected = rejectParamsWithoutWait(raw, "worker", WORKER_READY_ONLY_PARAMS);
 		if (rejected) return rejected;

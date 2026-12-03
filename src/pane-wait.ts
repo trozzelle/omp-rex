@@ -1064,6 +1064,25 @@ interface SettledPane {
 }
 
 /**
+ * Auto-closes an eligible pane after its own wait already released its event suppression. A
+ * short-lived suppression covers the close so the watcher does not announce a close we caused.
+ */
+async function autoCloseUnderSuppression(
+	deps: PaneWaitDeps,
+	entry: PaneEntry,
+	closeOn: PaneWaitRequest["closeOn"],
+	result: PaneWaitResult,
+): Promise<{ readonly closed: boolean; readonly warning?: string }> {
+	if (!shouldAutoClose(entry, closeOn, result)) return { closed: result.outcome === "closed" };
+	const release = deps.suppressBlockEvents?.(entry.blockId);
+	try {
+		return await autoClosePane(deps, entry.blockId, "pane");
+	} finally {
+		release?.();
+	}
+}
+
+/**
  * Applies finished waits to the registry, captures each pane's bounded output (splitting the
  * character budget across the panes that return output), and auto-closes eligible panes.
  * Null when the caller aborted while output was being captured.
@@ -1073,9 +1092,6 @@ async function settlePanes(
 	request: MultiPaneWaitRequest,
 	items: ReadonlyArray<{ readonly planned: PlannedWait; readonly result: PaneWaitResult }>,
 ): Promise<SettledPane[] | null> {
-	for (const { planned, result } of items) {
-		if (!planned.alreadyExited) applyWaitResult(deps, planned.entry.blockId, result, request.timers.nowMs);
-	}
 	const outputEligibleCount = request.includeOutput
 		? items.filter(({ result }) => result.outcome !== "closed").length
 		: 0;
@@ -1089,7 +1105,7 @@ async function settlePanes(
 	if (request.signal?.aborted) return null;
 	return Promise.all(
 		items.map(async ({ planned, result }, i): Promise<SettledPane> => {
-			const close = await autoCloseAfterWait(deps, planned.entry, request.closeOn, result, "pane");
+			const close = await autoCloseUnderSuppression(deps, planned.entry, request.closeOn, result);
 			return {
 				planned,
 				result,
@@ -1152,6 +1168,31 @@ function liveStateDetails(
 	};
 }
 
+/** Summary line for a pane that never settled; one that left the registry is reported as closed. */
+function unsettledPaneLine(deps: PaneWaitDeps, planned: PlannedWait): string {
+	const live = deps.registry.get(planned.entry.blockId);
+	return live
+		? formatPaneSummary(live, "  ")
+		: `  - ${planned.entry.label} [${shortBlockId(planned.entry.blockId)}] (closed)`;
+}
+
+function unsettledPaneDetails(
+	deps: PaneWaitDeps,
+	planned: PlannedWait,
+	outcome: "pending" | "timed_out",
+): Record<string, unknown> {
+	const live = deps.registry.get(planned.entry.blockId);
+	if (live) return liveStateDetails(planned, live, outcome);
+	return {
+		blockId: planned.entry.blockId,
+		label: planned.entry.label,
+		waitFor: planned.waitFor,
+		outcome: "closed",
+		alreadyExited: planned.alreadyExited,
+		state: "closed",
+	};
+}
+
 function settledSectionLines(panes: readonly SettledPane[], request: MultiPaneWaitRequest): string[] {
 	const lines: string[] = [];
 	for (const settled of panes) {
@@ -1192,16 +1233,21 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 		sessionId = resolved;
 	}
 
-	const releases: Array<ReleaseBlockSuppression | undefined> = [];
-	const exitHandled: boolean[] = planned.map(() => false);
+	const releases: Array<ReleaseBlockSuppression | undefined> = planned.map(() => undefined);
+	const release = (i: number, exitHandled: boolean): void => {
+		const fn = releases[i];
+		releases[i] = undefined;
+		fn?.({ exitHandled });
+	};
 	const fanInAbort = new AbortController();
 	const forwardAbort = (): void => fanInAbort.abort();
 	try {
-		for (const p of planned) {
-			releases.push(
-				deps.suppressBlockEvents?.(p.entry.blockId, suppressionOptions(p.entry, p.waitFor, request.stopOnBlocked)),
+		planned.forEach((p, i) => {
+			releases[i] = deps.suppressBlockEvents?.(
+				p.entry.blockId,
+				suppressionOptions(p.entry, p.waitFor, request.stopOnBlocked),
 			);
-		}
+		});
 		if (signal?.aborted) fanInAbort.abort();
 		else signal?.addEventListener("abort", forwardAbort, { once: true });
 
@@ -1225,19 +1271,28 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 					result = { outcome: "error", error: err instanceof Error ? err.message : String(err) };
 				}
 				results[i] = result;
-				if (
-					request.waitMode === "any" &&
-					winnerIndex < 0 &&
-					result.outcome !== "aborted" &&
-					result.outcome !== "timed_out"
-				) {
-					winnerIndex = i;
-					fanInAbort.abort();
+				if (result.outcome === "aborted" || result.outcome === "timed_out") return;
+				const isWinner = request.waitMode === "any" && winnerIndex < 0;
+				if (isWinner) winnerIndex = i;
+				// A pane's wait is settled for good: record it and stop suppressing its events now.
+				// Losing panes in `any` mode are released once the fan-in completes.
+				if (request.waitMode === "all" || isWinner) {
+					let handled = false;
+					if (!p.alreadyExited) {
+						applyWaitResult(deps, p.entry.blockId, result, timers.nowMs);
+						handled = waitHandledExit(result);
+					}
+					release(i, handled);
 				}
+				if (isWinner) fanInAbort.abort();
 			}),
 		);
 
 		if (request.waitMode === "any") {
+			// Losers never settled on their own; let their events flow while the winner is reported.
+			planned.forEach((_, i) => {
+				if (i !== winnerIndex) release(i, false);
+			});
 			if (winnerIndex < 0) {
 				if (signal?.aborted) return { ok: false, error: MULTI_WAIT_ABORTED };
 				const lines = [
@@ -1245,9 +1300,8 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 					"Panes:",
 				];
 				const timedOutResults = planned.map((p) => {
-					const live = deps.registry.get(p.entry.blockId) ?? p.entry;
-					lines.push(formatPaneSummary(live, "  "));
-					return liveStateDetails(p, live, "timed_out");
+					lines.push(unsettledPaneLine(deps, p));
+					return unsettledPaneDetails(deps, p, "timed_out");
 				});
 				return {
 					ok: true,
@@ -1264,7 +1318,6 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 
 			const winner = planned[winnerIndex]!;
 			const winnerResult = results[winnerIndex]!;
-			exitHandled[winnerIndex] = !winner.alreadyExited && waitHandledExit(winnerResult);
 			const settled = await settlePanes(deps, request, [{ planned: winner, result: winnerResult }]);
 			if (!settled) return { ok: false, error: MULTI_WAIT_ABORTED };
 			const winnerSettled = settled[0]!;
@@ -1276,7 +1329,7 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 			const remaining = planned.filter((_, i) => i !== winnerIndex);
 			if (remaining.length > 0) {
 				lines.push("", "Remaining panes:");
-				for (const p of remaining) lines.push(formatPaneSummary(deps.registry.get(p.entry.blockId) ?? p.entry, "  "));
+				for (const p of remaining) lines.push(unsettledPaneLine(deps, p));
 			}
 			return {
 				ok: true,
@@ -1288,18 +1341,13 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 					settledCount: 1,
 					totalCount,
 					results: planned.map((p, i) =>
-						i === winnerIndex
-							? settledPaneDetails(winnerSettled)
-							: liveStateDetails(p, deps.registry.get(p.entry.blockId) ?? p.entry, "pending"),
+						i === winnerIndex ? settledPaneDetails(winnerSettled) : unsettledPaneDetails(deps, p, "pending"),
 					),
 				},
 			};
 		}
 
 		if (signal?.aborted) return { ok: false, error: MULTI_WAIT_ABORTED };
-		planned.forEach((p, i) => {
-			exitHandled[i] = !p.alreadyExited && waitHandledExit(results[i]!);
-		});
 		const settled = await settlePanes(
 			deps,
 			request,
@@ -1326,6 +1374,6 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 		};
 	} finally {
 		signal?.removeEventListener("abort", forwardAbort);
-		releases.forEach((release, i) => release?.({ exitHandled: exitHandled[i] === true }));
+		planned.forEach((_, i) => release(i, false));
 	}
 }
