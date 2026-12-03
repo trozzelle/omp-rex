@@ -8,6 +8,7 @@ import {
 } from "./pane-output.ts";
 import {
 	formatPaneRef,
+	formatPaneSummary,
 	shortBlockId,
 	type PaneEntry,
 	type PaneRegistry,
@@ -25,11 +26,15 @@ import {
 	type NormalizedProgramState,
 } from "./program-status.ts";
 import type { RexClient, RexListeningPort, RexProgramStatus } from "./rex.ts";
-import { formatBoundedCapture, sanitizeSingleLine } from "./text.ts";
+import { MAX_CAPTURE_OUTPUT_CHARS, formatBoundedCapture, sanitizeSingleLine } from "./text.ts";
 
 export const WAIT_FOR_MODES = ["auto", "exit", "status", "port", "pattern"] as const;
 export type WaitForMode = (typeof WAIT_FOR_MODES)[number];
 export type PaneWaitTarget = Exclude<WaitForMode, "auto">;
+
+/** Multi-pane wait: `all` waits for every pane to settle, `any` returns on the first. */
+export const WAIT_MODES = ["all", "any"] as const;
+export type WaitMode = (typeof WAIT_MODES)[number];
 
 /**
  * omp reports `idle` between retries as well as after an interrupt, and Rex drops the root
@@ -764,10 +769,171 @@ function describeResult(
 	}
 }
 
-function shouldAutoClose(request: PaneWaitRequest, result: FinishedWait): boolean {
-	if (request.closeOn === "never" || request.entry.role !== "owned") return false;
-	if (result.outcome === "exited") return request.closeOn === "any_exit" || result.exitCode === 0;
+type DescribeContext = Parameters<typeof describeResult>[4];
+
+function describeEntryResult(
+	paneRef: string,
+	blockId: string,
+	result: PaneWaitResult,
+	context: DescribeContext,
+): string {
+	if (result.outcome === "error") return `Pane ${paneRef} failed: ${sanitizeSingleLine(result.error, 200)}`;
+	if (result.outcome === "aborted") return `Pane ${paneRef} wait was interrupted.`;
+	return describeResult("Pane", paneRef, blockId, result, context);
+}
+
+/** Wait inputs the single-pane primitives need; `PaneWaitRequest` and each multi-pane entry both supply them. */
+interface SingleWaitOptions {
+	readonly waitFor: PaneWaitTarget;
+	readonly timeoutSeconds: number;
+	readonly stopOnBlocked: boolean;
+	readonly port?: number;
+	readonly pattern?: CompiledOutputPattern;
+	readonly sinceLastRead?: boolean;
+	readonly timers: PaneWaitTimers;
+	readonly signal?: AbortSignal;
+}
+
+function isAlreadyExited(entry: PaneEntry): boolean {
+	return entry.state === "exited" && entry.lastExit !== undefined;
+}
+
+function needsSession(entry: PaneEntry, waitFor: PaneWaitTarget): boolean {
+	return !isAlreadyExited(entry) && (waitFor === "exit" || waitFor === "status");
+}
+
+function suppressionOptions(
+	entry: PaneEntry,
+	waitFor: PaneWaitTarget,
+	stopOnBlocked: boolean,
+): SuppressBlockEventsOptions | undefined {
+	return !isAlreadyExited(entry) && waitFor === "status"
+		? { muteStatus: true, keepBlockedNotifications: !stopOnBlocked }
+		: undefined;
+}
+
+/** True when the wait itself observed (and so reported) the pane's exit. */
+function waitHandledExit(result: PaneWaitResult): boolean {
+	return (
+		result.outcome === "exited" ||
+		(result.outcome === "pattern_matched" && result.exitedAfterMatch !== undefined)
+	);
+}
+
+/** Runs the wait primitive for one pane; a pane that already exited short-circuits (after a pattern check). */
+async function executeSingleWait(
+	deps: PaneWaitDeps,
+	sessionId: string | undefined,
+	entry: PaneEntry,
+	options: SingleWaitOptions,
+): Promise<PaneWaitResult> {
+	const { signal, timers, waitFor, pattern } = options;
+	const { lastExit } = entry;
+	if (entry.state === "exited" && lastExit) {
+		const exitedAfter = {
+			exitCode: lastExit.exitCode,
+			...(lastExit.error ? { error: lastExit.error } : {}),
+		};
+		// A fast command can print its ready line and exit before the wait starts.
+		if (waitFor === "pattern" && pattern) {
+			const captured = await deps.rex.captureBlock(entry.blockId, signal);
+			if (signal?.aborted) return { outcome: "aborted" };
+			const line = captured.ok
+				? findPatternMatch(captured, pattern, entry.readCursor, options.sinceLastRead === true)
+				: null;
+			if (line !== null) return patternMatchedResult(pattern, line, exitedAfter);
+		}
+		return { outcome: "exited", ...exitedAfter };
+	}
+	switch (waitFor) {
+		case "exit":
+			return waitForPaneExit(deps.rex, sessionId!, entry.blockId, options.timeoutSeconds, signal);
+		case "port":
+			return waitForPanePort(deps, entry, {
+				timeoutSeconds: options.timeoutSeconds,
+				...(options.port !== undefined ? { targetPort: options.port } : {}),
+				timers,
+				signal,
+			});
+		case "pattern":
+			if (!pattern) return { outcome: "error", error: "a pattern wait requires a pattern." };
+			return waitForPanePattern(deps, entry, {
+				pattern,
+				sinceLastRead: options.sinceLastRead === true,
+				timeoutSeconds: options.timeoutSeconds,
+				timers,
+				signal,
+			});
+		case "status":
+			return waitForPaneStatus(deps, sessionId!, entry, {
+				timeoutSeconds: options.timeoutSeconds,
+				stopOnBlocked: options.stopOnBlocked,
+				timers,
+				signal,
+			});
+	}
+}
+
+/** Bounded tail of a finished pane's output, advancing its read cursor over exactly what is returned. */
+async function captureWaitOutput(
+	deps: PaneWaitDeps,
+	entry: PaneEntry,
+	result: PaneWaitResult,
+	options: { readonly includeOutput: boolean; readonly maxLines: number; readonly signal?: AbortSignal },
+	maxChars?: number,
+): Promise<string> {
+	if (!options.includeOutput || result.outcome === "closed") return "";
+	return captureBoundedTail(deps.rex, entry.blockId, options.maxLines, options.signal, maxChars, (captured) =>
+		deps.registry.recordReadCursor(entry.blockId, buildReadCursor(captured)),
+	);
+}
+
+/** Owned panes close after a clean finish (exit 0 or status=done), or after any exit with `any_exit`. Ready outcomes never close. */
+function shouldAutoClose(
+	entry: PaneEntry,
+	closeOn: PaneWaitRequest["closeOn"],
+	result: PaneWaitResult,
+): boolean {
+	if (closeOn === "never" || entry.role !== "owned") return false;
+	if (result.outcome === "exited") return closeOn === "any_exit" || result.exitCode === 0;
 	return result.outcome === "status_done";
+}
+
+async function autoCloseAfterWait(
+	deps: PaneWaitDeps,
+	entry: PaneEntry,
+	closeOn: PaneWaitRequest["closeOn"],
+	result: PaneWaitResult,
+	subject: string,
+): Promise<{ readonly closed: boolean; readonly warning?: string }> {
+	if (!shouldAutoClose(entry, closeOn, result)) return { closed: result.outcome === "closed" };
+	return autoClosePane(deps, entry.blockId, subject);
+}
+
+function outcomeDetails(result: PaneWaitResult, lastStatus: RexProgramStatus | null): Record<string, unknown> {
+	return {
+		outcome: result.outcome,
+		...("status" in result ? { status: result.status } : {}),
+		...(result.outcome === "timed_out" ? { lastStatus } : {}),
+		...(result.outcome === "exited" ? { exitCode: result.exitCode } : {}),
+		...(result.outcome === "port_ready"
+			? {
+					ports: result.ports,
+					...(result.targetPort !== undefined ? { targetPort: result.targetPort } : {}),
+				}
+			: {}),
+		...(result.outcome === "pattern_matched"
+			? {
+					pattern: result.pattern,
+					ignoreCase: result.ignoreCase,
+					matchedLine: result.matchedLine,
+					...(result.exitedAfterMatch
+						? { exitCode: result.exitedAfterMatch.exitCode, exitedAfterMatch: true }
+						: {}),
+				}
+			: {}),
+		...(result.outcome === "error" ? { error: result.error } : {}),
+	};
 }
 
 /** Runs a wait, worker wait, or handoff wait end to end: wait, registry update, output capture, auto-close, report. */
@@ -783,11 +949,10 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 				: request.action === "handoff"
 					? `Interactive handoff in ${paneRef} was aborted; pane remains open and tracked.`
 					: `rex_pane ${request.action} aborted.`;
-	const alreadyExited = entry.state === "exited" && entry.lastExit !== undefined;
-	const needsSession = request.waitFor === "exit" || request.waitFor === "status";
+	const alreadyExited = isAlreadyExited(entry);
 
 	let sessionId = request.sessionId;
-	if (!alreadyExited && needsSession && !sessionId) {
+	if (!sessionId && needsSession(entry, request.waitFor)) {
 		const resolved = await deps.resolveSessionId();
 		if (signal?.aborted) return { ok: false, error: `rex_pane ${request.action} aborted.` };
 		if (!resolved) return { ok: false, error: "Unable to resolve current Rex session for REX_BLOCK." };
@@ -796,88 +961,31 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 
 	const releaseSuppression = deps.suppressBlockEvents?.(
 		entry.blockId,
-		!alreadyExited && request.waitFor === "status"
-			? { muteStatus: true, keepBlockedNotifications: !request.stopOnBlocked }
-			: undefined,
+		suppressionOptions(entry, request.waitFor, request.stopOnBlocked),
 	);
 	let exitHandled = false;
 	try {
-		let result: PaneWaitResult;
-		if (alreadyExited && entry.lastExit) {
-			result = {
-				outcome: "exited",
-				exitCode: entry.lastExit.exitCode,
-				...(entry.lastExit.error ? { error: entry.lastExit.error } : {}),
-			};
-			// A fast command can print its ready line and exit before the wait starts.
-			if (request.waitFor === "pattern" && request.pattern) {
-				const captured = await deps.rex.captureBlock(entry.blockId, signal);
-				if (signal?.aborted) return { ok: false, error: abortError };
-				const line = captured.ok
-					? findPatternMatch(captured, request.pattern, entry.readCursor, request.sinceLastRead === true)
-					: null;
-				if (line !== null) {
-					result = patternMatchedResult(request.pattern, line, {
-						exitCode: entry.lastExit.exitCode,
-						...(entry.lastExit.error ? { error: entry.lastExit.error } : {}),
-					});
-				}
-			}
-		} else if (request.waitFor === "exit") {
-			result = await waitForPaneExit(deps.rex, sessionId!, entry.blockId, request.timeoutSeconds, signal);
-		} else if (request.waitFor === "port") {
-			result = await waitForPanePort(deps, entry, {
-				timeoutSeconds: request.timeoutSeconds,
-				...(request.port !== undefined ? { targetPort: request.port } : {}),
-				timers,
-				signal,
-			});
-		} else if (request.waitFor === "pattern") {
-			if (!request.pattern) {
-				return { ok: false, error: `Failed waiting for pane ${paneRef}: a pattern wait requires a pattern.` };
-			}
-			result = await waitForPanePattern(deps, entry, {
-				pattern: request.pattern,
-				sinceLastRead: request.sinceLastRead === true,
-				timeoutSeconds: request.timeoutSeconds,
-				timers,
-				signal,
-			});
-		} else {
-			result = await waitForPaneStatus(deps, sessionId!, entry, {
-				timeoutSeconds: request.timeoutSeconds,
-				stopOnBlocked: request.stopOnBlocked,
-				timers,
-				signal,
-			});
-		}
+		const result = await executeSingleWait(deps, sessionId, entry, request);
 		if (result.outcome === "aborted") return { ok: false, error: abortError };
 		if (result.outcome === "error") {
 			return { ok: false, error: `Failed waiting for pane ${paneRef}: ${result.error}` };
 		}
 
 		if (!alreadyExited) {
-			exitHandled =
-				result.outcome === "exited" ||
-				(result.outcome === "pattern_matched" && result.exitedAfterMatch !== undefined);
+			exitHandled = waitHandledExit(result);
 			applyWaitResult(deps, entry.blockId, result, timers.nowMs);
 		}
 
-		const output =
-			request.includeOutput && result.outcome !== "closed"
-				? await captureBoundedTail(deps.rex, entry.blockId, request.maxLines, signal, undefined, (captured) =>
-						deps.registry.recordReadCursor(entry.blockId, buildReadCursor(captured)),
-					)
-				: "";
+		const output = await captureWaitOutput(deps, entry, result, request);
 		if (signal?.aborted) return { ok: false, error: abortError };
 
-		let closed = result.outcome === "closed";
-		let closeWarning: string | undefined;
-		if (shouldAutoClose(request, result)) {
-			const closeRes = await autoClosePane(deps, entry.blockId, subject.toLowerCase());
-			closed = closeRes.closed;
-			closeWarning = closeRes.warning;
-		}
+		const { closed, warning: closeWarning } = await autoCloseAfterWait(
+			deps,
+			entry,
+			request.closeOn,
+			result,
+			subject.toLowerCase(),
+		);
 
 		const lastStatus =
 			result.outcome === "timed_out" ? (deps.registry.get(entry.blockId)?.programStatus ?? null) : null;
@@ -905,26 +1013,7 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 				blockId: entry.blockId,
 				label: entry.label,
 				waitFor: request.waitFor,
-				outcome: result.outcome,
-				...("status" in result ? { status: result.status } : {}),
-				...(result.outcome === "timed_out" ? { lastStatus } : {}),
-				...(result.outcome === "exited" ? { exitCode: result.exitCode } : {}),
-				...(result.outcome === "port_ready"
-					? {
-							ports: result.ports,
-							...(result.targetPort !== undefined ? { targetPort: result.targetPort } : {}),
-						}
-					: {}),
-				...(result.outcome === "pattern_matched"
-					? {
-							pattern: result.pattern,
-							ignoreCase: result.ignoreCase,
-							matchedLine: result.matchedLine,
-							...(result.exitedAfterMatch
-								? { exitCode: result.exitedAfterMatch.exitCode, exitedAfterMatch: true }
-								: {}),
-						}
-					: {}),
+				...outcomeDetails(result, lastStatus),
 				alreadyExited,
 				closed,
 				...(output.length > 0 ? { output } : {}),
@@ -932,5 +1021,311 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 		};
 	} finally {
 		releaseSuppression?.({ exitHandled });
+	}
+}
+
+export interface MultiPaneWaitRequest {
+	readonly entries: readonly PaneEntry[];
+	/** Known session; resolved through deps.resolveSessionId when any pane needs one. */
+	readonly sessionId?: string;
+	/** Resolved per pane, so `auto` mixes interactive workers (status) and commands (exit). */
+	readonly waitFor: WaitForMode;
+	/** `all` waits for every pane to settle or time out; `any` returns on the first pane to settle. */
+	readonly waitMode: WaitMode;
+	readonly port?: number;
+	readonly pattern?: CompiledOutputPattern;
+	readonly sinceLastRead?: boolean;
+	readonly timeoutSeconds: number;
+	readonly stopOnBlocked: boolean;
+	readonly closeOn: "clean" | "any_exit" | "never";
+	readonly includeOutput: boolean;
+	readonly maxLines: number;
+	readonly timers: PaneWaitTimers;
+	readonly signal?: AbortSignal;
+}
+
+const MULTI_WAIT_ABORTED = "rex_pane wait aborted.";
+/** Smallest output budget a pane gets when the shared character cap is split across many panes. */
+const MIN_PANE_OUTPUT_CHARS = 4096;
+
+interface PlannedWait {
+	readonly entry: PaneEntry;
+	readonly waitFor: PaneWaitTarget;
+	readonly alreadyExited: boolean;
+}
+
+interface SettledPane {
+	readonly planned: PlannedWait;
+	readonly result: PaneWaitResult;
+	readonly output: string;
+	readonly closed: boolean;
+	readonly closeWarning?: string;
+	readonly lastStatus: RexProgramStatus | null;
+}
+
+/**
+ * Applies finished waits to the registry, captures each pane's bounded output (splitting the
+ * character budget across the panes that return output), and auto-closes eligible panes.
+ * Null when the caller aborted while output was being captured.
+ */
+async function settlePanes(
+	deps: PaneWaitDeps,
+	request: MultiPaneWaitRequest,
+	items: ReadonlyArray<{ readonly planned: PlannedWait; readonly result: PaneWaitResult }>,
+): Promise<SettledPane[] | null> {
+	for (const { planned, result } of items) {
+		if (!planned.alreadyExited) applyWaitResult(deps, planned.entry.blockId, result, request.timers.nowMs);
+	}
+	const outputEligibleCount = request.includeOutput
+		? items.filter(({ result }) => result.outcome !== "closed").length
+		: 0;
+	const perPaneMaxChars = Math.max(
+		MIN_PANE_OUTPUT_CHARS,
+		Math.floor(MAX_CAPTURE_OUTPUT_CHARS / Math.max(1, outputEligibleCount)),
+	);
+	const outputs = await Promise.all(
+		items.map(({ planned, result }) => captureWaitOutput(deps, planned.entry, result, request, perPaneMaxChars)),
+	);
+	if (request.signal?.aborted) return null;
+	return Promise.all(
+		items.map(async ({ planned, result }, i): Promise<SettledPane> => {
+			const close = await autoCloseAfterWait(deps, planned.entry, request.closeOn, result, "pane");
+			return {
+				planned,
+				result,
+				output: outputs[i] ?? "",
+				closed: close.closed,
+				...(close.warning ? { closeWarning: close.warning } : {}),
+				lastStatus:
+					result.outcome === "timed_out"
+						? (deps.registry.get(planned.entry.blockId)?.programStatus ?? null)
+						: null,
+			};
+		}),
+	);
+}
+
+function describeSettledPane(settled: SettledPane, request: MultiPaneWaitRequest): string {
+	const { entry, waitFor, alreadyExited } = settled.planned;
+	return describeEntryResult(formatPaneRef(entry.label, entry.blockId), entry.blockId, settled.result, {
+		waitFor,
+		timeoutSeconds: request.timeoutSeconds,
+		closed: settled.closed,
+		alreadyExited,
+		lastStatus: settled.lastStatus,
+		noteKeptOpen: false,
+		...(request.port !== undefined ? { port: request.port } : {}),
+		...(request.pattern ? { pattern: request.pattern } : {}),
+	});
+}
+
+function settledPaneDetails(settled: SettledPane): Record<string, unknown> {
+	const { entry, waitFor, alreadyExited } = settled.planned;
+	return {
+		blockId: entry.blockId,
+		label: entry.label,
+		waitFor,
+		...outcomeDetails(settled.result, settled.lastStatus),
+		alreadyExited,
+		closed: settled.closed,
+		...(settled.output.length > 0 ? { output: settled.output } : {}),
+		...(settled.closeWarning ? { closeWarning: settled.closeWarning } : {}),
+	};
+}
+
+/** Compact live registry state of a pane that has not (yet) settled. */
+function liveStateDetails(
+	planned: PlannedWait,
+	live: PaneEntry,
+	outcome: "pending" | "timed_out",
+): Record<string, unknown> {
+	return {
+		blockId: planned.entry.blockId,
+		label: planned.entry.label,
+		waitFor: planned.waitFor,
+		outcome,
+		alreadyExited: planned.alreadyExited,
+		state: live.state,
+		...(live.lastExit ? { exitCode: live.lastExit.exitCode } : {}),
+		...(live.programStatus ? { status: live.programStatus } : {}),
+		...(live.ports.length > 0 ? { ports: live.ports } : {}),
+	};
+}
+
+function settledSectionLines(panes: readonly SettledPane[], request: MultiPaneWaitRequest): string[] {
+	const lines: string[] = [];
+	for (const settled of panes) {
+		lines.push(describeSettledPane(settled, request));
+		if (settled.closeWarning) lines.push(`warning: ${settled.closeWarning}`);
+	}
+	for (const settled of panes) {
+		if (settled.output.length === 0) continue;
+		const { entry } = settled.planned;
+		lines.push("", `Output from ${formatPaneRef(entry.label, entry.blockId)}:`, settled.output);
+	}
+	return lines;
+}
+
+/**
+ * Waits on several panes at once under one shared timeout. `all` lets every pane run to its own
+ * outcome; `any` stops as soon as the first pane settles and aborts the rest. Panes are only
+ * auto-closed after owned clean finishes, never after ready outcomes, and never when watched.
+ */
+export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWaitRequest): Promise<PaneWaitReport> {
+	const { signal, timers } = request;
+	const planned: PlannedWait[] = request.entries.map((entry) => ({
+		entry,
+		waitFor: resolveWaitFor(request.waitFor, {
+			workerMode: entry.workerMode,
+			port: request.port,
+			pattern: request.pattern?.source,
+		}),
+		alreadyExited: isAlreadyExited(entry),
+	}));
+	const totalCount = planned.length;
+
+	let sessionId = request.sessionId;
+	if (!sessionId && planned.some((p) => needsSession(p.entry, p.waitFor))) {
+		const resolved = await deps.resolveSessionId();
+		if (signal?.aborted) return { ok: false, error: MULTI_WAIT_ABORTED };
+		if (!resolved) return { ok: false, error: "Unable to resolve current Rex session for REX_BLOCK." };
+		sessionId = resolved;
+	}
+
+	const releases: Array<ReleaseBlockSuppression | undefined> = [];
+	const exitHandled: boolean[] = planned.map(() => false);
+	const fanInAbort = new AbortController();
+	const forwardAbort = (): void => fanInAbort.abort();
+	try {
+		for (const p of planned) {
+			releases.push(
+				deps.suppressBlockEvents?.(p.entry.blockId, suppressionOptions(p.entry, p.waitFor, request.stopOnBlocked)),
+			);
+		}
+		if (signal?.aborted) fanInAbort.abort();
+		else signal?.addEventListener("abort", forwardAbort, { once: true });
+
+		const results: PaneWaitResult[] = planned.map(() => ({ outcome: "aborted" }));
+		let winnerIndex = -1;
+		await Promise.all(
+			planned.map(async (p, i) => {
+				let result: PaneWaitResult;
+				try {
+					result = await executeSingleWait(deps, sessionId, p.entry, {
+						waitFor: p.waitFor,
+						timeoutSeconds: request.timeoutSeconds,
+						stopOnBlocked: request.stopOnBlocked,
+						...(request.port !== undefined ? { port: request.port } : {}),
+						...(request.pattern ? { pattern: request.pattern } : {}),
+						...(request.sinceLastRead !== undefined ? { sinceLastRead: request.sinceLastRead } : {}),
+						timers,
+						signal: fanInAbort.signal,
+					});
+				} catch (err) {
+					result = { outcome: "error", error: err instanceof Error ? err.message : String(err) };
+				}
+				results[i] = result;
+				if (
+					request.waitMode === "any" &&
+					winnerIndex < 0 &&
+					result.outcome !== "aborted" &&
+					result.outcome !== "timed_out"
+				) {
+					winnerIndex = i;
+					fanInAbort.abort();
+				}
+			}),
+		);
+
+		if (request.waitMode === "any") {
+			if (winnerIndex < 0) {
+				if (signal?.aborted) return { ok: false, error: MULTI_WAIT_ABORTED };
+				const lines = [
+					`Timed out after ${request.timeoutSeconds}s waiting for any of ${totalCount} panes.`,
+					"Panes:",
+				];
+				const timedOutResults = planned.map((p) => {
+					const live = deps.registry.get(p.entry.blockId) ?? p.entry;
+					lines.push(formatPaneSummary(live, "  "));
+					return liveStateDetails(p, live, "timed_out");
+				});
+				return {
+					ok: true,
+					text: lines.join("\n"),
+					details: {
+						waitMode: "any",
+						timedOut: true,
+						settledCount: 0,
+						totalCount,
+						results: timedOutResults,
+					},
+				};
+			}
+
+			const winner = planned[winnerIndex]!;
+			const winnerResult = results[winnerIndex]!;
+			exitHandled[winnerIndex] = !winner.alreadyExited && waitHandledExit(winnerResult);
+			const settled = await settlePanes(deps, request, [{ planned: winner, result: winnerResult }]);
+			if (!settled) return { ok: false, error: MULTI_WAIT_ABORTED };
+			const winnerSettled = settled[0]!;
+
+			const lines = [
+				`Waited on ${totalCount} panes (any): ${formatPaneRef(winner.entry.label, winner.entry.blockId)} settled first.`,
+				...settledSectionLines(settled, request),
+			];
+			const remaining = planned.filter((_, i) => i !== winnerIndex);
+			if (remaining.length > 0) {
+				lines.push("", "Remaining panes:");
+				for (const p of remaining) lines.push(formatPaneSummary(deps.registry.get(p.entry.blockId) ?? p.entry, "  "));
+			}
+			return {
+				ok: true,
+				text: lines.join("\n"),
+				details: {
+					waitMode: "any",
+					timedOut: false,
+					winnerBlockId: winner.entry.blockId,
+					settledCount: 1,
+					totalCount,
+					results: planned.map((p, i) =>
+						i === winnerIndex
+							? settledPaneDetails(winnerSettled)
+							: liveStateDetails(p, deps.registry.get(p.entry.blockId) ?? p.entry, "pending"),
+					),
+				},
+			};
+		}
+
+		if (signal?.aborted) return { ok: false, error: MULTI_WAIT_ABORTED };
+		planned.forEach((p, i) => {
+			exitHandled[i] = !p.alreadyExited && waitHandledExit(results[i]!);
+		});
+		const settled = await settlePanes(
+			deps,
+			request,
+			planned.map((p, i) => ({ planned: p, result: results[i]! })),
+		);
+		if (!settled) return { ok: false, error: MULTI_WAIT_ABORTED };
+
+		const timedOutCount = settled.filter((s) => s.result.outcome === "timed_out").length;
+		const settledCount = totalCount - timedOutCount;
+		const header =
+			`Waited on ${totalCount} panes (all): ${settledCount} settled` +
+			(timedOutCount > 0 ? `, ${timedOutCount} timed out after ${request.timeoutSeconds}s` : "") +
+			".";
+		return {
+			ok: true,
+			text: [header, ...settledSectionLines(settled, request)].join("\n"),
+			details: {
+				waitMode: "all",
+				timedOut: timedOutCount > 0,
+				settledCount,
+				totalCount,
+				results: settled.map(settledPaneDetails),
+			},
+		};
+	} finally {
+		signal?.removeEventListener("abort", forwardAbort);
+		releases.forEach((release, i) => release?.({ exitHandled: exitHandled[i] === true }));
 	}
 }
