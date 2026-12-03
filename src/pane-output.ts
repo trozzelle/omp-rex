@@ -34,7 +34,7 @@ export interface FormattedPaneRead {
 	readonly matchCount?: number;
 }
 
-export function formatPatternDisplay(pattern: CompiledOutputPattern): string {
+export function formatPatternDisplay(pattern: Pick<CompiledOutputPattern, "source" | "ignoreCase">): string {
 	const flags = pattern.ignoreCase ? "i" : "";
 	return `/${sanitizeSingleLine(pattern.source, 80)}/${flags}`;
 }

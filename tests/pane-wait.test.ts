@@ -510,7 +510,11 @@ describe("waitForPanePattern", () => {
 		expect(captures.calls()).toBe(1);
 		h.emit({ kind: "child_exited", blockId: BLOCK, exitCode: 0 });
 		const result = await pending;
-		expect(result).toMatchObject({ outcome: "pattern_matched", matchedLine: "server ready" });
+		expect(result).toMatchObject({
+			outcome: "pattern_matched",
+			matchedLine: "server ready",
+			exitedAfterMatch: { exitCode: 0 },
+		});
 		expect(captures.calls()).toBe(2);
 		expect(h.timers.pending()).toHaveLength(0);
 		expect(h.liveListeners()).toBe(0);
@@ -525,6 +529,21 @@ describe("waitForPanePattern", () => {
 		expect(await pending).toEqual({ outcome: "exited", exitCode: 2, error: "boom" });
 		expect(captures.calls()).toBe(2);
 		expect(h.timers.pending()).toHaveLength(0);
+	});
+
+	test("a timeout during the final exit capture settles the known exit, not timed_out", async () => {
+		const captures = scripted<Promise<RexCaptureResult> | RexCaptureResult>([
+			captureOk("booting\n"),
+			hang<RexCaptureResult>(),
+		]);
+		const h = createHarness({ capture: captures.next });
+		const pending = waitForPanePattern(h.deps, h.entry(), patternOptions(h, compile("ready")));
+		await flushAsync();
+		h.emit({ kind: "child_exited", blockId: BLOCK, exitCode: 4, error: "boom" });
+		await flushAsync();
+		h.timers.fire(TIMEOUT_MS);
+		expect(await pending).toEqual({ outcome: "exited", exitCode: 4, error: "boom" });
+		expect(h.captureSignals[1]?.aborted).toBe(true);
 	});
 
 	test("child_exited honors sinceLastRead in the final capture", async () => {
@@ -759,7 +778,8 @@ describe("runPaneWait ready waits", () => {
 			alreadyExited: true,
 			closed: false,
 		});
-		expect(report.text).toContain("matched /server ready/ (pane had already exited): server ready");
+		expect(report.text).toContain("matched /server ready/ (pane had already exited with code 0): server ready");
+		expect(report.details).toMatchObject({ exitCode: 0, exitedAfterMatch: true });
 		expect(h.closed).toEqual([]);
 		expect(h.log).toEqual(["capture"]);
 	});
@@ -776,7 +796,7 @@ describe("runPaneWait ready waits", () => {
 		expect(report.text).toContain("already exited with code 3");
 	});
 
-	test("a pattern wait that exits after printing the line reports the match, not the exit", async () => {
+	test("a pattern wait that exits after printing the line reports the match and the clean exit", async () => {
 		const captures = scripted([captureOk("booting\n"), captureOk("booting\nserver ready\n")]);
 		const h = createHarness({ capture: captures.next });
 		const pending = runPaneWait(
@@ -787,8 +807,36 @@ describe("runPaneWait ready waits", () => {
 		h.emit({ kind: "child_exited", blockId: BLOCK, exitCode: 0 });
 		const report = await pending;
 		if (!report.ok) throw new Error(report.error);
-		expect(report.details.outcome).toBe("pattern_matched");
+		expect(report.details).toMatchObject({ outcome: "pattern_matched", exitCode: 0, exitedAfterMatch: true });
+		expect(report.text).toContain("matched /server ready/ (pane exited with code 0): server ready");
 		expect(h.closed).toEqual([]);
+		expect(h.entry().state).toBe("exited");
+		expect(h.entry().lastExit).toMatchObject({ exitCode: 0 });
+	});
+
+	test("a non-zero exit after the match is recorded and surfaced, not hidden", async () => {
+		const captures = scripted([captureOk("booting\n"), captureOk("booting\nserver ready\ncrash\n")]);
+		const h = createHarness({ capture: captures.next });
+		const suppressions: Array<{ exitHandled?: boolean } | undefined> = [];
+		const deps: PaneWaitDeps = {
+			...h.deps,
+			suppressBlockEvents: () => (opts) => {
+				suppressions.push(opts);
+			},
+		};
+		const pending = runPaneWait(
+			deps,
+			request(h, { waitFor: "pattern", pattern: compile("server ready"), closeOn: "clean" }),
+		);
+		await flushAsync();
+		h.emit({ kind: "child_exited", blockId: BLOCK, exitCode: 139, error: "segfault" });
+		const report = await pending;
+		if (!report.ok) throw new Error(report.error);
+		expect(report.details).toMatchObject({ outcome: "pattern_matched", exitCode: 139, exitedAfterMatch: true });
+		expect(report.text).toContain("(pane exited with code 139: segfault)");
+		expect(h.entry().lastExit).toMatchObject({ exitCode: 139, error: "segfault" });
+		expect(h.closed).toEqual([]);
+		expect(suppressions).toEqual([{ exitHandled: true }]);
 	});
 
 	test("port waits fail fast on exit and still honor closeOn for the exit", async () => {

@@ -59,6 +59,8 @@ export type PaneWaitResult =
 			readonly pattern: string;
 			readonly ignoreCase: boolean;
 			readonly matchedLine: string;
+			/** Set when the pane exited before the wait settled (its output still matched). */
+			readonly exitedAfterMatch?: { readonly exitCode: number; readonly error?: string };
 	  }
 	| { readonly outcome: "exited"; readonly exitCode: number; readonly error?: string }
 	| { readonly outcome: "closed" }
@@ -164,6 +166,9 @@ export function applyWaitResult(
 			deps.registry.recordPorts(blockId, result.ports);
 			return;
 		case "pattern_matched":
+			if (result.exitedAfterMatch && deps.registry.get(blockId)?.state !== "exited") {
+				deps.registry.hydrateExit(blockId, { ...result.exitedAfterMatch, at: nowMs() });
+			}
 			return;
 		default:
 			return;
@@ -379,12 +384,17 @@ function findPatternMatch(
 	return null;
 }
 
-function patternMatchedResult(pattern: CompiledOutputPattern, line: string): PaneWaitResult {
+function patternMatchedResult(
+	pattern: CompiledOutputPattern,
+	line: string,
+	exitedAfterMatch?: { readonly exitCode: number; readonly error?: string },
+): PaneWaitResult {
 	return {
 		outcome: "pattern_matched",
 		pattern: pattern.source,
 		ignoreCase: pattern.ignoreCase,
 		matchedLine: sanitizeSingleLine(line, 200),
+		...(exitedAfterMatch ? { exitedAfterMatch } : {}),
 	};
 }
 
@@ -537,6 +547,7 @@ export async function waitForPanePattern(
 	const baselineCursor = sinceLastRead ? entry.readCursor : undefined;
 	let settled = false;
 	let exiting = false;
+	let pendingExit: PaneWaitResult | null = null;
 	let pollInFlight = false;
 	let timeoutTimer: { readonly handle: unknown } | null = null;
 	let pollTimer: { readonly handle: unknown } | null = null;
@@ -593,10 +604,15 @@ export async function waitForPanePattern(
 			exitCode: ev.exitCode,
 			...(ev.error !== undefined ? { error: ev.error } : {}),
 		};
+		pendingExit = exited;
+		const exitInfo = {
+			exitCode: ev.exitCode,
+			...(ev.error !== undefined ? { error: ev.error } : {}),
+		};
 		try {
 			const captured = await deps.rex.captureBlock(entry.blockId, finalAbort.signal);
 			const line = captured.ok ? findPatternMatch(captured, pattern, baselineCursor, sinceLastRead) : null;
-			settle(line !== null ? patternMatchedResult(pattern, line) : exited);
+			settle(line !== null ? patternMatchedResult(pattern, line, exitInfo) : exited);
 		} catch {
 			settle(exited);
 		}
@@ -622,7 +638,14 @@ export async function waitForPanePattern(
 		signal?.addEventListener("abort", onAbort, { once: true });
 		unsubscribe = deps.subscribeBlockEvents(entry.blockId, onEvent);
 		timeoutTimer = {
-			handle: timers.setTimer(() => settle({ outcome: "timed_out" }), options.timeoutSeconds * 1000),
+			handle: timers.setTimer(() => {
+				if (exiting && pendingExit) {
+					finalAbort.abort();
+					settle(pendingExit);
+					return;
+				}
+				settle({ outcome: "timed_out" });
+			}, options.timeoutSeconds * 1000),
 		};
 		void poll();
 		return await waitPromise;
@@ -702,9 +725,13 @@ function describeResult(
 				: `${subject} ${paneRef} is listening on ${list}.`;
 		}
 		case "pattern_matched": {
-			const display = `/${sanitizeSingleLine(result.pattern, 80)}/${result.ignoreCase ? "i" : ""}`;
-			const note = context.alreadyExited ? " (pane had already exited)" : "";
-			return `${subject} ${paneRef} matched ${display}${note}: ${result.matchedLine}`;
+			const exit = result.exitedAfterMatch;
+			const exitNote = exit
+				? ` (pane ${context.alreadyExited ? "had already exited" : "exited"} with code ${exit.exitCode}${
+						exit.error ? `: ${sanitizeSingleLine(exit.error, 160)}` : ""
+					})`
+				: "";
+			return `${subject} ${paneRef} matched ${formatPatternDisplay({ source: result.pattern, ignoreCase: result.ignoreCase })}${exitNote}: ${result.matchedLine}`;
 		}
 		case "status_done":
 			return `${subject} ${paneRef} reported status=${describeProgramStatus(result.status)}${closePart}.`;
@@ -789,7 +816,12 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 				const line = captured.ok
 					? findPatternMatch(captured, request.pattern, entry.readCursor, request.sinceLastRead === true)
 					: null;
-				if (line !== null) result = patternMatchedResult(request.pattern, line);
+				if (line !== null) {
+					result = patternMatchedResult(request.pattern, line, {
+						exitCode: entry.lastExit.exitCode,
+						...(entry.lastExit.error ? { error: entry.lastExit.error } : {}),
+					});
+				}
 			}
 		} else if (request.waitFor === "exit") {
 			result = await waitForPaneExit(deps.rex, sessionId!, entry.blockId, request.timeoutSeconds, signal);
@@ -825,7 +857,9 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 		}
 
 		if (!alreadyExited) {
-			exitHandled = result.outcome === "exited";
+			exitHandled =
+				result.outcome === "exited" ||
+				(result.outcome === "pattern_matched" && result.exitedAfterMatch !== undefined);
 			applyWaitResult(deps, entry.blockId, result, timers.nowMs);
 		}
 
@@ -886,6 +920,9 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 							pattern: result.pattern,
 							ignoreCase: result.ignoreCase,
 							matchedLine: result.matchedLine,
+							...(result.exitedAfterMatch
+								? { exitCode: result.exitedAfterMatch.exitCode, exitedAfterMatch: true }
+								: {}),
 						}
 					: {}),
 				alreadyExited,
