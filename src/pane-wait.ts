@@ -1,4 +1,12 @@
 import {
+	buildReadCursor,
+	computeIncrementalCapture,
+	formatPatternDisplay,
+	normalizeCaptureLines,
+	type CompiledOutputPattern,
+	type PaneReadCursor,
+} from "./pane-output.ts";
+import {
 	formatPaneRef,
 	shortBlockId,
 	type PaneEntry,
@@ -16,10 +24,10 @@ import {
 	normalizeProgramState,
 	type NormalizedProgramState,
 } from "./program-status.ts";
-import type { RexClient, RexProgramStatus } from "./rex.ts";
+import type { RexClient, RexListeningPort, RexProgramStatus } from "./rex.ts";
 import { formatBoundedCapture, sanitizeSingleLine } from "./text.ts";
 
-export const WAIT_FOR_MODES = ["auto", "exit", "status"] as const;
+export const WAIT_FOR_MODES = ["auto", "exit", "status", "port", "pattern"] as const;
 export type WaitForMode = (typeof WAIT_FOR_MODES)[number];
 export type PaneWaitTarget = Exclude<WaitForMode, "auto">;
 
@@ -30,12 +38,28 @@ export type PaneWaitTarget = Exclude<WaitForMode, "auto">;
  */
 export const IDLE_SETTLE_MS = 15_000;
 
+/** Fallback probe cadence for a port wait; Rex's own background scan is far slower on idle terminals. */
+export const PORT_FALLBACK_POLL_MS = 1000;
+/** Capture cadence for a pattern wait, which has no output event to subscribe to. */
+export const PATTERN_POLL_MS = 250;
+
 export type PaneWaitResult =
 	| {
 			readonly outcome: "status_done" | "status_error" | "status_blocked";
 			readonly status: RexProgramStatus;
 	  }
 	| { readonly outcome: "status_idle"; readonly status: RexProgramStatus | null }
+	| {
+			readonly outcome: "port_ready";
+			readonly ports: readonly RexListeningPort[];
+			readonly targetPort?: number;
+	  }
+	| {
+			readonly outcome: "pattern_matched";
+			readonly pattern: string;
+			readonly ignoreCase: boolean;
+			readonly matchedLine: string;
+	  }
 	| { readonly outcome: "exited"; readonly exitCode: number; readonly error?: string }
 	| { readonly outcome: "closed" }
 	| { readonly outcome: "timed_out" }
@@ -51,7 +75,7 @@ export interface PaneWaitTimers {
 export interface PaneWaitDeps {
 	readonly rex: Pick<
 		RexClient,
-		"waitBlock" | "captureBlock" | "closeBlocks" | "queryBlockProgramStatus"
+		"waitBlock" | "captureBlock" | "closeBlocks" | "queryBlockProgramStatus" | "queryBlockPorts"
 	>;
 	readonly registry: PaneRegistry;
 	readonly resolveSessionId: () => Promise<string | null>;
@@ -66,10 +90,19 @@ export interface PaneWaitDeps {
 	readonly recordProbedStatus: (blockId: string, status: RexProgramStatus | null) => void;
 }
 
-/** `auto` waits on status for interactive workers (they never exit on their own), else on exit. */
-export function resolveWaitFor(requested: WaitForMode, workerMode?: WorkerMode): PaneWaitTarget {
+/**
+ * `auto` resolves to `port` or `pattern` when one was supplied, `status` for interactive workers
+ * (they never exit on their own), else `exit`. A bare worker mode is accepted for legacy callers.
+ */
+export function resolveWaitFor(
+	requested: WaitForMode,
+	options?: WorkerMode | { readonly workerMode?: WorkerMode; readonly port?: number; readonly pattern?: string },
+): PaneWaitTarget {
 	if (requested !== "auto") return requested;
-	return workerMode === "interactive" ? "status" : "exit";
+	const resolved = typeof options === "string" ? { workerMode: options } : options;
+	if (resolved?.port !== undefined) return "port";
+	if (resolved?.pattern !== undefined) return "pattern";
+	return resolved?.workerMode === "interactive" ? "status" : "exit";
 }
 
 export function removeClosedBlock(
@@ -81,15 +114,22 @@ export function removeClosedBlock(
 	deps.onRegistryChanged();
 }
 
+/**
+ * Captures a pane and formats its bounded tail. `onCaptured` sees every successful raw capture
+ * so callers can advance a read cursor over exactly the output they return.
+ */
 export async function captureBoundedTail(
 	rex: Pick<RexClient, "captureBlock">,
 	blockId: string,
 	maxLines: number,
 	signal?: AbortSignal,
+	maxChars?: number,
+	onCaptured?: (captured: { readonly text: string; readonly truncated?: boolean }) => void,
 ): Promise<string> {
 	const captured = await rex.captureBlock(blockId, signal);
 	if (!captured.ok) return "";
-	const formatted = formatBoundedCapture(captured, maxLines);
+	onCaptured?.(captured);
+	const formatted = formatBoundedCapture(captured, maxLines, maxChars);
 	const parts: string[] = [];
 	if (formatted.banner) parts.push(formatted.banner);
 	if (formatted.text.length > 0) parts.push(formatted.text);
@@ -119,6 +159,11 @@ export function applyWaitResult(
 		case "status_blocked":
 		case "status_idle":
 			deps.registry.recordProgramStatus(blockId, result.status, nowMs(), { suppressUnread: true });
+			return;
+		case "port_ready":
+			deps.registry.recordPorts(blockId, result.ports);
+			return;
+		case "pattern_matched":
 			return;
 		default:
 			return;
@@ -318,18 +363,298 @@ export async function waitForPaneStatus(
 	}
 }
 
+/** First line of the capture (or of its delta since `baseline`) that matches, else null. */
+function findPatternMatch(
+	captured: { readonly text: string; readonly truncated?: boolean },
+	pattern: CompiledOutputPattern,
+	baseline: PaneReadCursor | undefined,
+	sinceLastRead: boolean,
+): string | null {
+	const lines = sinceLastRead
+		? computeIncrementalCapture(baseline, captured).lines
+		: normalizeCaptureLines(captured.text);
+	for (const line of lines) {
+		if (pattern.regex.test(line)) return line;
+	}
+	return null;
+}
+
+function patternMatchedResult(pattern: CompiledOutputPattern, line: string): PaneWaitResult {
+	return {
+		outcome: "pattern_matched",
+		pattern: pattern.source,
+		ignoreCase: pattern.ignoreCase,
+		matchedLine: sanitizeSingleLine(line, 200),
+	};
+}
+
+/**
+ * Waits for the pane to listen on a TCP port (any port, or `targetPort`), failing fast on exit or
+ * close. Subscribes before probing so a bind between probe and subscribe is never missed; probes
+ * are serialized and repeat every PORT_FALLBACK_POLL_MS while unsettled, because a quiet terminal
+ * produces no `ports_changed` event for a long time.
+ */
+export async function waitForPanePort(
+	deps: Pick<PaneWaitDeps, "rex" | "subscribeBlockEvents">,
+	entry: Pick<PaneEntry, "blockId">,
+	options: {
+		readonly timeoutSeconds: number;
+		readonly targetPort?: number;
+		readonly timers: PaneWaitTimers;
+		readonly signal?: AbortSignal;
+	},
+): Promise<PaneWaitResult> {
+	const { timers, signal, targetPort } = options;
+	if (signal?.aborted) return { outcome: "aborted" };
+
+	let settled = false;
+	let probeInFlight = false;
+	let probeRequested = false;
+	let timeoutTimer: { readonly handle: unknown } | null = null;
+	let pollTimer: { readonly handle: unknown } | null = null;
+	let unsubscribe: (() => void) | null = null;
+	const probeAbort = new AbortController();
+
+	const { promise: waitPromise, resolve: resolveWait } = Promise.withResolvers<PaneWaitResult>();
+	const settle = (result: PaneWaitResult): void => {
+		if (settled) return;
+		settled = true;
+		resolveWait(result);
+	};
+	const clearPollTimer = (): void => {
+		if (pollTimer) {
+			timers.clearTimer(pollTimer.handle);
+			pollTimer = null;
+		}
+	};
+	const matches = (ports: readonly RexListeningPort[]): boolean =>
+		targetPort === undefined ? ports.length > 0 : ports.some((p) => p.port === targetPort);
+	const ready = (ports: readonly RexListeningPort[]): PaneWaitResult => ({
+		outcome: "port_ready",
+		ports,
+		...(targetPort !== undefined ? { targetPort } : {}),
+	});
+
+	const probe = async (): Promise<void> => {
+		if (settled) return;
+		if (probeInFlight) {
+			probeRequested = true;
+			return;
+		}
+		probeInFlight = true;
+		clearPollTimer();
+		try {
+			const res = await deps.rex.queryBlockPorts(entry.blockId, probeAbort.signal);
+			if (settled) return;
+			if (res.ok && matches(res.ports)) {
+				settle(ready(res.ports));
+				return;
+			}
+		} catch {
+			// Probe failures are not fatal: events, the next probe, timeout, or abort settle the wait.
+		} finally {
+			probeInFlight = false;
+		}
+		if (settled) return;
+		if (probeRequested) {
+			probeRequested = false;
+			void probe();
+			return;
+		}
+		pollTimer = {
+			handle: timers.setTimer(() => {
+				pollTimer = null;
+				void probe();
+			}, PORT_FALLBACK_POLL_MS),
+		};
+	};
+
+	const onEvent = (ev: BlockStreamEvent): void => {
+		if (settled) return;
+		switch (ev.kind) {
+			case "ports_changed":
+				if (matches(ev.ports)) settle(ready(ev.ports));
+				return;
+			case "child_exited":
+				settle({
+					outcome: "exited",
+					exitCode: ev.exitCode,
+					...(ev.error !== undefined ? { error: ev.error } : {}),
+				});
+				return;
+			case "block_closed":
+				settle({ outcome: "closed" });
+				return;
+			case "stream_resumed":
+				void probe();
+				return;
+			default:
+				return;
+		}
+	};
+
+	const onAbort = (): void => settle({ outcome: "aborted" });
+
+	try {
+		signal?.addEventListener("abort", onAbort, { once: true });
+		unsubscribe = deps.subscribeBlockEvents(entry.blockId, onEvent);
+		timeoutTimer = {
+			handle: timers.setTimer(() => settle({ outcome: "timed_out" }), options.timeoutSeconds * 1000),
+		};
+		void probe();
+		return await waitPromise;
+	} finally {
+		settled = true;
+		probeAbort.abort();
+		if (timeoutTimer) timers.clearTimer(timeoutTimer.handle);
+		clearPollTimer();
+		signal?.removeEventListener("abort", onAbort);
+		unsubscribe?.();
+	}
+}
+
+/**
+ * Waits for a captured output line to match `pattern`, failing fast on close. With
+ * `sinceLastRead`, only output after the pane's read cursor at wait start is considered. An exit
+ * runs one last capture first, so a command that prints the line and exits between polls still
+ * matches. The read cursor itself is never advanced here.
+ */
+export async function waitForPanePattern(
+	deps: Pick<PaneWaitDeps, "rex" | "subscribeBlockEvents">,
+	entry: Pick<PaneEntry, "blockId" | "readCursor">,
+	options: {
+		readonly pattern: CompiledOutputPattern;
+		readonly sinceLastRead?: boolean;
+		readonly timeoutSeconds: number;
+		readonly timers: PaneWaitTimers;
+		readonly signal?: AbortSignal;
+	},
+): Promise<PaneWaitResult> {
+	const { timers, signal, pattern } = options;
+	if (signal?.aborted) return { outcome: "aborted" };
+
+	const sinceLastRead = options.sinceLastRead === true;
+	const baselineCursor = sinceLastRead ? entry.readCursor : undefined;
+	let settled = false;
+	let exiting = false;
+	let pollInFlight = false;
+	let timeoutTimer: { readonly handle: unknown } | null = null;
+	let pollTimer: { readonly handle: unknown } | null = null;
+	let unsubscribe: (() => void) | null = null;
+	const pollAbort = new AbortController();
+	const finalAbort = new AbortController();
+
+	const { promise: waitPromise, resolve: resolveWait } = Promise.withResolvers<PaneWaitResult>();
+	const settle = (result: PaneWaitResult): void => {
+		if (settled) return;
+		settled = true;
+		resolveWait(result);
+	};
+	const clearPollTimer = (): void => {
+		if (pollTimer) {
+			timers.clearTimer(pollTimer.handle);
+			pollTimer = null;
+		}
+	};
+
+	const poll = async (): Promise<void> => {
+		if (settled || exiting || pollInFlight) return;
+		pollInFlight = true;
+		try {
+			const captured = await deps.rex.captureBlock(entry.blockId, pollAbort.signal);
+			if (settled || exiting) return;
+			if (captured.ok) {
+				const line = findPatternMatch(captured, pattern, baselineCursor, sinceLastRead);
+				if (line !== null) {
+					settle(patternMatchedResult(pattern, line));
+					return;
+				}
+			}
+		} catch {
+			// Capture failures are not fatal: the next poll, an event, timeout, or abort settles the wait.
+		} finally {
+			pollInFlight = false;
+		}
+		if (settled || exiting) return;
+		pollTimer = {
+			handle: timers.setTimer(() => {
+				pollTimer = null;
+				void poll();
+			}, PATTERN_POLL_MS),
+		};
+	};
+
+	const settleExited = async (ev: Extract<BlockStreamEvent, { kind: "child_exited" }>): Promise<void> => {
+		exiting = true;
+		clearPollTimer();
+		pollAbort.abort();
+		const exited: PaneWaitResult = {
+			outcome: "exited",
+			exitCode: ev.exitCode,
+			...(ev.error !== undefined ? { error: ev.error } : {}),
+		};
+		try {
+			const captured = await deps.rex.captureBlock(entry.blockId, finalAbort.signal);
+			const line = captured.ok ? findPatternMatch(captured, pattern, baselineCursor, sinceLastRead) : null;
+			settle(line !== null ? patternMatchedResult(pattern, line) : exited);
+		} catch {
+			settle(exited);
+		}
+	};
+
+	const onEvent = (ev: BlockStreamEvent): void => {
+		if (settled || exiting) return;
+		switch (ev.kind) {
+			case "child_exited":
+				void settleExited(ev);
+				return;
+			case "block_closed":
+				settle({ outcome: "closed" });
+				return;
+			default:
+				return;
+		}
+	};
+
+	const onAbort = (): void => settle({ outcome: "aborted" });
+
+	try {
+		signal?.addEventListener("abort", onAbort, { once: true });
+		unsubscribe = deps.subscribeBlockEvents(entry.blockId, onEvent);
+		timeoutTimer = {
+			handle: timers.setTimer(() => settle({ outcome: "timed_out" }), options.timeoutSeconds * 1000),
+		};
+		void poll();
+		return await waitPromise;
+	} finally {
+		settled = true;
+		pollAbort.abort();
+		finalAbort.abort();
+		if (timeoutTimer) timers.clearTimer(timeoutTimer.handle);
+		clearPollTimer();
+		signal?.removeEventListener("abort", onAbort);
+		unsubscribe?.();
+	}
+}
+
 export interface PaneWaitRequest {
-	readonly action: "wait" | "worker" | "handoff";
+	readonly action: "spawn" | "wait" | "worker" | "handoff";
 	readonly entry: PaneEntry;
-	/** Known session; resolved through deps.resolveSessionId when absent. */
+	/** Known session; resolved through deps.resolveSessionId when absent (exit and status waits only). */
 	readonly sessionId?: string;
 	readonly waitFor: PaneWaitTarget;
 	readonly timeoutSeconds: number;
 	readonly stopOnBlocked: boolean;
-	/** Auto-close an owned pane after a clean finish (exit 0 or status=done), after any exit, or never. */
+	/** Auto-close an owned pane after a clean finish (exit 0 or status=done), after any exit, or never. Ready outcomes never close. */
 	readonly closeOn: "clean" | "any_exit" | "never";
 	readonly includeOutput: boolean;
 	readonly maxLines: number;
+	/** Specific port for a `port` wait; any listening port when absent. */
+	readonly port?: number;
+	/** Required for a `pattern` wait. */
+	readonly pattern?: CompiledOutputPattern;
+	/** Pattern waits only: ignore output at or before the pane's read cursor at wait start. */
+	readonly sinceLastRead?: boolean;
 	/** Shown as `warning:` lines after the outcome (e.g. from spawning the pane). */
 	readonly warnings?: readonly string[];
 	readonly extraDetails?: Record<string, unknown>;
@@ -356,6 +681,8 @@ function describeResult(
 		readonly lastStatus: RexProgramStatus | null;
 		/** Handoffs say whether the pane stayed open, since they close on exit by default. */
 		readonly noteKeptOpen: boolean;
+		readonly port?: number;
+		readonly pattern?: CompiledOutputPattern;
 	},
 ): string {
 	const closePart = context.closed ? " (closed)" : context.noteKeptOpen ? " (kept open)" : "";
@@ -368,6 +695,17 @@ function describeResult(
 		}
 		case "closed":
 			return `${subject} ${paneRef} closed.`;
+		case "port_ready": {
+			const list = result.ports.map((p) => `${p.address}:${p.port}`).join(", ");
+			return result.targetPort !== undefined
+				? `${subject} ${paneRef} is listening on port ${result.targetPort} (${list}).`
+				: `${subject} ${paneRef} is listening on ${list}.`;
+		}
+		case "pattern_matched": {
+			const display = `/${sanitizeSingleLine(result.pattern, 80)}/${result.ignoreCase ? "i" : ""}`;
+			const note = context.alreadyExited ? " (pane had already exited)" : "";
+			return `${subject} ${paneRef} matched ${display}${note}: ${result.matchedLine}`;
+		}
 		case "status_done":
 			return `${subject} ${paneRef} reported status=${describeProgramStatus(result.status)}${closePart}.`;
 		case "status_error":
@@ -380,6 +718,14 @@ function describeResult(
 		}
 		case "timed_out": {
 			const target = `${subject.toLowerCase()} ${paneRef}`;
+			if (context.waitFor === "port") {
+				const what = context.port !== undefined ? `port ${context.port}` : "any port";
+				return `Timed out waiting for ${target} to listen on ${what} after ${context.timeoutSeconds}s.`;
+			}
+			if (context.waitFor === "pattern") {
+				const what = context.pattern ? formatPatternDisplay(context.pattern) : "the requested pattern";
+				return `Timed out waiting for ${target} output to match ${what} after ${context.timeoutSeconds}s.`;
+			}
 			const waited = context.waitFor === "status" ? `${target} status` : target;
 			const last = context.lastStatus
 				? ` Last status: ${describeProgramStatus(context.lastStatus)}.`
@@ -405,13 +751,16 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 	const abortError =
 		request.action === "worker"
 			? `rex_pane worker aborted while waiting on ${paneRef} (pane remains open and tracked).`
-			: request.action === "handoff"
-				? `Interactive handoff in ${paneRef} was aborted; pane remains open and tracked.`
-				: `rex_pane ${request.action} aborted.`;
+			: request.action === "spawn"
+				? `rex_pane spawn aborted while waiting on ${paneRef} (pane remains open and tracked).`
+				: request.action === "handoff"
+					? `Interactive handoff in ${paneRef} was aborted; pane remains open and tracked.`
+					: `rex_pane ${request.action} aborted.`;
 	const alreadyExited = entry.state === "exited" && entry.lastExit !== undefined;
+	const needsSession = request.waitFor === "exit" || request.waitFor === "status";
 
 	let sessionId = request.sessionId;
-	if (!alreadyExited && !sessionId) {
+	if (!alreadyExited && needsSession && !sessionId) {
 		const resolved = await deps.resolveSessionId();
 		if (signal?.aborted) return { ok: false, error: `rex_pane ${request.action} aborted.` };
 		if (!resolved) return { ok: false, error: "Unable to resolve current Rex session for REX_BLOCK." };
@@ -433,8 +782,35 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 				exitCode: entry.lastExit.exitCode,
 				...(entry.lastExit.error ? { error: entry.lastExit.error } : {}),
 			};
+			// A fast command can print its ready line and exit before the wait starts.
+			if (request.waitFor === "pattern" && request.pattern) {
+				const captured = await deps.rex.captureBlock(entry.blockId, signal);
+				if (signal?.aborted) return { ok: false, error: abortError };
+				const line = captured.ok
+					? findPatternMatch(captured, request.pattern, entry.readCursor, request.sinceLastRead === true)
+					: null;
+				if (line !== null) result = patternMatchedResult(request.pattern, line);
+			}
 		} else if (request.waitFor === "exit") {
 			result = await waitForPaneExit(deps.rex, sessionId!, entry.blockId, request.timeoutSeconds, signal);
+		} else if (request.waitFor === "port") {
+			result = await waitForPanePort(deps, entry, {
+				timeoutSeconds: request.timeoutSeconds,
+				...(request.port !== undefined ? { targetPort: request.port } : {}),
+				timers,
+				signal,
+			});
+		} else if (request.waitFor === "pattern") {
+			if (!request.pattern) {
+				return { ok: false, error: `Failed waiting for pane ${paneRef}: a pattern wait requires a pattern.` };
+			}
+			result = await waitForPanePattern(deps, entry, {
+				pattern: request.pattern,
+				sinceLastRead: request.sinceLastRead === true,
+				timeoutSeconds: request.timeoutSeconds,
+				timers,
+				signal,
+			});
 		} else {
 			result = await waitForPaneStatus(deps, sessionId!, entry, {
 				timeoutSeconds: request.timeoutSeconds,
@@ -455,7 +831,9 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 
 		const output =
 			request.includeOutput && result.outcome !== "closed"
-				? await captureBoundedTail(deps.rex, entry.blockId, request.maxLines, signal)
+				? await captureBoundedTail(deps.rex, entry.blockId, request.maxLines, signal, undefined, (captured) =>
+						deps.registry.recordReadCursor(entry.blockId, buildReadCursor(captured)),
+					)
 				: "";
 		if (signal?.aborted) return { ok: false, error: abortError };
 
@@ -477,6 +855,8 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 				alreadyExited,
 				lastStatus,
 				noteKeptOpen: request.action === "handoff",
+				...(request.port !== undefined ? { port: request.port } : {}),
+				...(request.pattern ? { pattern: request.pattern } : {}),
 			}),
 		];
 		for (const warning of request.warnings ?? []) lines.push(`warning: ${warning}`);
@@ -495,6 +875,19 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 				...("status" in result ? { status: result.status } : {}),
 				...(result.outcome === "timed_out" ? { lastStatus } : {}),
 				...(result.outcome === "exited" ? { exitCode: result.exitCode } : {}),
+				...(result.outcome === "port_ready"
+					? {
+							ports: result.ports,
+							...(result.targetPort !== undefined ? { targetPort: result.targetPort } : {}),
+						}
+					: {}),
+				...(result.outcome === "pattern_matched"
+					? {
+							pattern: result.pattern,
+							ignoreCase: result.ignoreCase,
+							matchedLine: result.matchedLine,
+						}
+					: {}),
 				alreadyExited,
 				closed,
 				...(output.length > 0 ? { output } : {}),
