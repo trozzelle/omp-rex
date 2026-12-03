@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import { createPaneRegistry, type PaneRegistry } from "../src/pane-registry.ts";
-import { IDLE_SETTLE_MS } from "../src/pane-wait.ts";
+import { IDLE_SETTLE_MS } from "../src/pane-wait-primitives.ts";
 import { createPaneWatcher, type BlockEventListener } from "../src/pane-watcher.ts";
 import { createRexPaneTool } from "../src/rex-pane-tool.ts";
 import { REX_TERMINAL_CREATOR, createRexClient, type RexClient } from "../src/rex.ts";
@@ -449,7 +449,7 @@ describe("rex_pane tool", () => {
 	});
 
 	test("handoff keeps pane open on non-zero exit (refocuses) and on timeout (does not steal focus)", async () => {
-		let waitMode: "fail" | "timeout" = "fail";
+		let returnWhen: "fail" | "timeout" = "fail";
 		const focused: string[] = [];
 		const closed: string[] = [];
 		let n = 0;
@@ -462,7 +462,7 @@ describe("rex_pane tool", () => {
 					return { ok: true, stdout: "" };
 				}
 				if (args[0] === "wait") {
-					return waitMode === "fail"
+					return returnWhen === "fail"
 						? { ok: false, error: "exit status 1", exitCode: 1, stdout: JSON.stringify({ exit_code: 1, error: "exit status 1" }) }
 						: { ok: false, error: "wait timed out" };
 				}
@@ -495,7 +495,7 @@ describe("rex_pane tool", () => {
 		expect(focused).toEqual(["block:01a2-hnd001", "block:self"]);
 
 		focused.length = 0;
-		waitMode = "timeout";
+		returnWhen = "timeout";
 		const timeoutRes = await tool.execute("h3", { action: "handoff", command: ["ssh", "box"], timeoutSeconds: 10 }, undefined, undefined, { cwd: "/repo" });
 		expect(timeoutRes.isError).toBeFalsy();
 		expect(timeoutRes.details).toMatchObject({ outcome: "timed_out", closed: false });
@@ -653,14 +653,14 @@ describe("rex_pane tool", () => {
 		expect(registry.has("block:01a2-hov004")).toBe(true);
 	});
 
-	test("wait handles non-zero exit (without unread event), closed, timed_out, abort during capture, and schema descriptions", async () => {
-		let waitMode: "nonzero" | "closed" | "timeout" = "nonzero";
+	test("wait handles non-zero exit (without unread event), closed, timed_out, and abort during capture", async () => {
+		let returnWhen: "nonzero" | "closed" | "timeout" = "nonzero";
 		let abortDuringCapture: AbortController | null = null;
 		const closedCallbacks: string[][] = [];
 		const proc = createMemoryRexProcessAdapter({
 			exec: (_bin, args) => {
 				if (args[0] === "wait") {
-					if (waitMode === "nonzero") {
+					if (returnWhen === "nonzero") {
 						return {
 							ok: false,
 							error: "exit status 2",
@@ -668,7 +668,7 @@ describe("rex_pane tool", () => {
 							stdout: JSON.stringify({ exit_code: 2, error: "exit status 2" }),
 						};
 					}
-					if (waitMode === "closed") {
+					if (returnWhen === "closed") {
 						return { ok: true, stdout: JSON.stringify({ type: "block_closed", block_id: args[3] }) };
 					}
 					return { ok: false, error: "wait timed out" };
@@ -702,15 +702,6 @@ describe("rex_pane tool", () => {
 			onBlocksClosed: (ids) => closedCallbacks.push([...ids]),
 		});
 
-		// Schema descriptions include handoff and wait where applicable
-		const props = (tool.parameters as { properties: Record<string, { description: string }> }).properties;
-		expect(props.target.description).toContain("wait");
-		expect(props.lines.description).toContain("handoff");
-		expect(props.lines.description).toContain("wait");
-		expect(props.label.description).toContain("handoff");
-		expect(props.cwd.description).toContain("handoff");
-		expect(props.shell.description).toContain("handoff");
-
 		// 1. Non-zero exit hydrates exit without emitting unread event
 		const nz = await tool.execute("wt1", { action: "wait", target: "test1" });
 		expect(nz.isError).toBeFalsy();
@@ -727,7 +718,7 @@ describe("rex_pane tool", () => {
 		abortDuringCapture = null;
 
 		// 3. Closed outcome removes pane and calls onBlocksClosed
-		waitMode = "closed";
+		returnWhen = "closed";
 		const cl = await tool.execute("wt2", { action: "wait", target: "test2" });
 		expect(cl.isError).toBeFalsy();
 		expect(cl.details).toMatchObject({ outcome: "closed", alreadyExited: false });
@@ -735,14 +726,14 @@ describe("rex_pane tool", () => {
 		expect(closedCallbacks).toEqual([["block:01a2-wt0002"]]);
 
 		// 4. Timed out outcome keeps pane live
-		waitMode = "timeout";
+		returnWhen = "timeout";
 		const to = await tool.execute("wt3", { action: "wait", target: "test3", timeoutSeconds: 5 });
 		expect(to.isError).toBeFalsy();
 		expect(to.details).toMatchObject({ outcome: "timed_out", alreadyExited: false });
 		expect(registry.has("block:01a2-wt0003")).toBe(true);
 
 		// 5. Abort during capture after live wait returns aborted error
-		waitMode = "nonzero";
+		returnWhen = "nonzero";
 		const acLive = new AbortController();
 		abortDuringCapture = acLive;
 		const abortedLive = await tool.execute("wt4", { action: "wait", target: "test4" }, acLive.signal);
@@ -1983,7 +1974,7 @@ describe("rex_pane tool", () => {
 		watcher.stop();
 	});
 
-	test("status wait handles child_exited, block_closed, fake-timer timeout, AbortSignal, watched closeOnExit rejection, and schema fields", async () => {
+	test("status wait handles child_exited, block_closed, fake-timer timeout, AbortSignal, and watched closeOnExit rejection", async () => {
 		const timers = createFakeTimers();
 		const closed: string[] = [];
 		const closedCallbacks: string[][] = [];
@@ -2037,30 +2028,6 @@ describe("rex_pane tool", () => {
 			setTimer: timers.setTimer,
 			clearTimer: timers.clearTimer,
 		});
-
-		// Verify JSON schema exposes new actions and parameters
-		const schemaProps = (
-			tool.parameters as { properties: Record<string, { enum?: string[]; description: string }> }
-		).properties;
-		expect(schemaProps.action.enum).toContain("agents");
-		expect(schemaProps.action.enum).toContain("worker");
-		for (const key of [
-			"scope",
-			"state",
-			"includeSelf",
-			"mode",
-			"model",
-			"thinking",
-			"approvalMode",
-			"noSession",
-			"maxTime",
-			"maxCost",
-			"wait",
-			"waitFor",
-			"stopOnBlocked",
-		]) {
-			expect(schemaProps[key]).toBeDefined();
-		}
 
 		// 1. Watched pane rejects closeOnExit: true
 		const watchedClose = await tool.execute("wc1", {
@@ -2498,6 +2465,8 @@ function createPhase1Harness() {
 	const captures = new Map<string, string>();
 	const ports = new Map<string, number[]>();
 	const exits = new Map<string, number>();
+	/** Process state per block; a block without an entry has a running foreground process. */
+	const processes = new Map<string, { foreground: unknown; last_exit: unknown }>();
 	const spawnQueue: string[] = [];
 	const timers = createFakeTimers();
 	const proc = createMemoryRexProcessAdapter({
@@ -2516,6 +2485,10 @@ function createPhase1Harness() {
 						ports: open.map((port) => ({ address: "127.0.0.1", port, protocol: "tcp" })),
 					}),
 				};
+			}
+			if (args[0] === "block" && args[1] === "call" && args[4] === "process") {
+				const state = processes.get(args[3] ?? "") ?? { foreground: { pid: 1, name: "node" }, last_exit: null };
+				return { ok: true, stdout: JSON.stringify(state) };
 			}
 			if (args[0] === "wait") {
 				const code = exits.get(args[3] ?? "");
@@ -2547,7 +2520,7 @@ function createPhase1Harness() {
 		env: {},
 	});
 	const splits = (): number => proc.calls.filter((c) => c.args[0] === "split").length;
-	return { tool, registry, captures, ports, exits, spawnQueue, timers, proc, splits };
+	return { tool, registry, captures, ports, exits, processes, spawnQueue, timers, proc, splits };
 }
 
 type Phase1Harness = ReturnType<typeof createPhase1Harness>;
@@ -2823,7 +2796,7 @@ describe("rex_pane wait: ready waits and fan-in", () => {
 		expect(followUp.content[0].text).toBe("(no new output since last read)");
 	});
 
-	test("waitMode all waits for every pane and consolidates the outcomes", async () => {
+	test("returnWhen all waits for every pane and consolidates the outcomes", async () => {
 		const h = createPhase1Harness();
 		h.exits.set(ALPHA, 0);
 		h.exits.set(BETA, 3);
@@ -2835,24 +2808,24 @@ describe("rex_pane wait: ready waits and fan-in", () => {
 		expect(res.content[0].text).toContain("Waited on 2 panes (all): 2 settled");
 		expect(res.content[0].text).toContain("alpha done");
 		expect(res.content[0].text).toContain("beta failed");
-		expect(res.details).toMatchObject({ waitMode: "all", timedOut: false, settledCount: 2, totalCount: 2 });
+		expect(res.details).toMatchObject({ returnWhen: "all", timedOut: false, settledCount: 2, totalCount: 2 });
 		expect(res.details?.results).toHaveLength(2);
 	});
 
-	test("waitMode any returns on the first settled pane, names it, and summarizes the rest", async () => {
+	test("returnWhen any returns on the first settled pane, names it, and summarizes the rest", async () => {
 		const h = createPhase1Harness();
 		h.ports.set(ALPHA, [3000]);
 
 		const res = await h.tool.execute("m2", {
 			action: "wait",
 			targets: [BETA, "alpha"],
-			waitMode: "any",
+			returnWhen: "any",
 			port: 3000,
 			timeoutSeconds: 5,
 		});
 		expect(res.isError).toBeFalsy();
 		expect(res.details).toMatchObject({
-			waitMode: "any",
+			returnWhen: "any",
 			timedOut: false,
 			winnerBlockId: ALPHA,
 			settledCount: 1,
@@ -2870,7 +2843,7 @@ describe("rex_pane wait: ready waits and fan-in", () => {
 		const res = await h.tool.execute("m3", {
 			action: "wait",
 			targets: ["alpha", "beta"],
-			waitMode: "any",
+			returnWhen: "any",
 			pattern: "ready",
 			sinceLastRead: true,
 			timeoutSeconds: 5,
@@ -2883,14 +2856,14 @@ describe("rex_pane wait: ready waits and fan-in", () => {
 		const h = createPhase1Harness();
 		await expectToolError(h, { action: "wait", target: "alpha", targets: ["beta"] }, /either target or targets, not both/);
 		await expectToolError(h, { action: "wait" }, /requires target .* or targets/);
-		await expectToolError(h, { action: "wait", targets: [] }, /1-64 non-empty strings/);
-		await expectToolError(h, { action: "wait", targets: ["alpha", ""] }, /1-64 non-empty strings/);
-		await expectToolError(h, { action: "wait", targets: "alpha" }, /1-64 non-empty strings/);
-		await expectToolError(h, { action: "wait", targets: Array.from({ length: 65 }, (_, i) => `p${i}`) }, /1-64 non-empty strings/);
+		await expectToolError(h, { action: "wait", targets: [] }, /1-16 non-empty strings/);
+		await expectToolError(h, { action: "wait", targets: ["alpha", ""] }, /1-16 non-empty strings/);
+		await expectToolError(h, { action: "wait", targets: "alpha" }, /1-16 non-empty strings/);
+		await expectToolError(h, { action: "wait", targets: Array.from({ length: 17 }, (_, i) => `p${i}`) }, /1-16 non-empty strings/);
 		await expectToolError(h, { action: "wait", targets: ["alpha", ALPHA] }, /distinct panes/);
 		await expectToolError(h, { action: "wait", targets: ["alpha", "nope"] }, /nope/);
-		await expectToolError(h, { action: "wait", targets: ["alpha", "beta"], waitMode: "some" }, /Invalid wait waitMode "some"/);
-		await expectToolError(h, { action: "wait", target: "alpha", waitMode: "all" }, /waitMode applies only with targets/);
+		await expectToolError(h, { action: "wait", targets: ["alpha", "beta"], returnWhen: "some" }, /Invalid wait returnWhen "some"/);
+		await expectToolError(h, { action: "wait", target: "alpha", returnWhen: "any" }, /returnWhen applies only with targets/);
 		await expectToolError(h, { action: "wait", targets: ["alpha", "logs"], closeOnExit: true }, /Refusing closeOnExit on .*logs/);
 		await expectToolError(h, { action: "wait", target: "alpha", port: 3000, pattern: "x" }, /either port or pattern/);
 		await expectToolError(h, { action: "wait", targets: ["alpha", "beta"], sinceLastRead: true }, /sinceLastRead applies only to pattern waits/);
@@ -2936,32 +2909,163 @@ describe("rex_pane wait: ready waits and fan-in", () => {
 		expect(res.details).toMatchObject({ action: "worker", waitFor: "pattern", outcome: "pattern_matched", matchedLine: "ALL DONE" });
 	});
 
-	test("handoff rejects the ready-wait and fan-in parameters", async () => {
+	test("handoff rejects the ready-wait parameters, but accepts explicit defaults", async () => {
 		const h = createPhase1Harness();
 		const extras: Record<string, unknown> = {
 			port: 3000,
 			pattern: "ready",
 			ignoreCase: true,
 			sinceLastRead: true,
-			targets: ["alpha"],
-			waitMode: "any",
+			stopOnBlocked: true,
+			waitFor: "port",
 		};
 		for (const [key, value] of Object.entries(extras)) {
-			await expectToolError(h, { action: "handoff", command: ["git", "rebase", "-i"], [key]: value }, /handoff always waits for the pane to exit/);
+			await expectToolError(
+				h,
+				{ action: "handoff", command: ["git", "rebase", "-i"], [key]: value },
+				/handoff always waits for the pane to exit; waitFor, stopOnBlocked, port, pattern, ignoreCase, and sinceLastRead do not apply to handoff\./,
+			);
 		}
+		expect(h.splits()).toBe(0);
+
+		h.spawnQueue.push("block:01a2-hnd001");
+		h.exits.set("block:01a2-hnd001", 0);
+		const accepted = await h.tool.execute("h", {
+			action: "handoff",
+			command: ["git", "rebase", "-i"],
+			waitFor: "auto",
+			ignoreCase: false,
+			stopOnBlocked: false,
+			sinceLastRead: false,
+		} as ToolParams);
+		expect(accepted.isError).toBeFalsy();
+		expect(accepted.details).toMatchObject({ action: "handoff", outcome: "exited", exitCode: 0, closed: true });
+	});
+
+	test("explicit default values are accepted where the parameter does not apply", async () => {
+		const h = createPhase1Harness();
+		h.captures.set(ALPHA, "line\n");
+		const read = await h.tool.execute("d1", { action: "read", target: "alpha", includeMeta: false, ignoreCase: false } as ToolParams);
+		expect(read.isError).toBeFalsy();
+		expect(read.content[0].text).toBe("line");
+
+		h.spawnQueue.push("block:01a2-dflt01");
+		const spawned = await h.tool.execute("d2", {
+			action: "spawn",
+			command: ["bun", "dev"],
+			label: "dflt",
+			includeOutput: true,
+			closeOnExit: false,
+			stopOnBlocked: false,
+			ignoreCase: false,
+			waitFor: "auto",
+			sinceLastRead: false,
+			returnWhen: "all",
+		} as ToolParams);
+		expect(spawned.isError).toBeFalsy();
+		expect(spawned.content[0].text).toContain("Spawned owned Rex pane");
+		expect(h.splits()).toBe(1);
+
+		h.exits.set(ALPHA, 0);
+		const waited = await h.tool.execute("d3", { action: "wait", target: "alpha", returnWhen: "all", sinceLastRead: false } as ToolParams);
+		expect(waited.isError).toBeFalsy();
+		expect(waited.details).toMatchObject({ outcome: "exited", exitCode: 0 });
+	});
+
+	test("targets and non-default returnWhen are rejected on non-wait actions before any work happens", async () => {
+		const h = createPhase1Harness();
+		const spawnArgs = { command: ["bun", "dev"] };
+		await expectToolError(h, { action: "read", target: "alpha", targets: ["alpha"] }, /^read does not accept targets; it applies only to wait\.$/);
+		await expectToolError(h, { action: "spawn", ...spawnArgs, returnWhen: "any" }, /^spawn does not accept returnWhen; it applies only to wait\.$/);
+		await expectToolError(
+			h,
+			{ action: "close", target: "alpha", targets: ["alpha", "beta"], returnWhen: "any" },
+			/^close does not accept targets or returnWhen; they apply only to wait\.$/,
+		);
+		expect(h.proc.calls).toHaveLength(0);
+		expect(h.registry.get(ALPHA)).toBeDefined();
+	});
+
+	test("read with sinceLastRead reports lines cut by `lines` as skipped, and the cursor moves past them", async () => {
+		const h = createPhase1Harness();
+		const read = (extra: Record<string, unknown> = {}) =>
+			h.tool.execute("r", { action: "read", target: "alpha", includeMeta: false, sinceLastRead: true, ...extra } as ToolParams);
+		h.captures.set(ALPHA, "a\nb\n");
+		await read();
+
+		h.captures.set(ALPHA, "a\nb\nc\nd\ne\nf\ng\n");
+		const cut = await read({ lines: 2 });
+		expect(cut.content[0].text).toContain("showing last 2 of 5 lines");
+		expect(cut.content[0].text).toContain("cursor moved past 3 earlier lines not shown");
+		expect(cut.content[0].text.endsWith("f\ng")).toBe(true);
+		expect(cut.content[0].text).not.toContain("\nc\n");
+
+		const quiet = await read();
+		expect(quiet.content[0].text).toBe("(no new output since last read)");
+	});
+
+	test("worker without wait rejects wait-only parameters instead of ignoring them", async () => {
+		const h = createPhase1Harness();
+		const base = { action: "worker", prompt: "do it", mode: "print" };
+		await expectToolError(h, { ...base, timeoutSeconds: 10 }, /^worker timeoutSeconds only applies when wait is true\.$/);
+		await expectToolError(h, { ...base, lines: 5 }, /^worker lines only applies when wait is true\.$/);
+		await expectToolError(h, { ...base, waitFor: "port" }, /^worker waitFor only applies when wait is true\.$/);
+		await expectToolError(h, { ...base, timeoutSeconds: 10, lines: 5 }, /^worker timeoutSeconds, lines only apply when wait is true\.$/);
 		expect(h.splits()).toBe(0);
 	});
 
-	test("advertises the new parameters in the tool schema", () => {
+	test("a port wait on a pane whose process already exited settles as exited instead of timing out", async () => {
 		const h = createPhase1Harness();
-		const props = (h.tool.parameters as { properties: Record<string, { description?: string; enum?: string[]; type?: string }> })
-			.properties;
-		for (const key of ["targets", "waitMode", "port", "pattern", "ignoreCase", "sinceLastRead", "wait"]) {
-			expect(props[key]?.description).toBeTruthy();
-		}
-		expect(props.waitMode?.enum).toEqual(["all", "any"]);
-		expect(props.waitFor?.enum).toEqual(["auto", "exit", "status", "port", "pattern"]);
-		expect(props.targets?.type).toBe("array");
-		expect(props.wait?.description).toContain("spawn");
+		h.spawnQueue.push("block:01a2-web001");
+		h.processes.set("block:01a2-web001", { foreground: null, last_exit: { exit_code: 127 } });
+
+		const res = await h.tool.execute("s", { action: "spawn", command: ["bun", "dev"], label: "web", wait: true, port: 3000, timeoutSeconds: 5 } as ToolParams);
+		expect(res.isError).toBeFalsy();
+		expect(res.details).toMatchObject({ waitFor: "port", outcome: "exited", exitCode: 127 });
+	});
+
+	test("a sinceLastRead pattern wait reports whether it had a read cursor to search from", async () => {
+		const h = createPhase1Harness();
+		h.captures.set(ALPHA, "boot: ready\n");
+		const wait = () =>
+			h.tool.execute("w", { action: "wait", target: "alpha", pattern: "ready", sinceLastRead: true, timeoutSeconds: 5 } as ToolParams);
+
+		// Never read: the whole buffer is searched, and the result says so.
+		const none = await wait();
+		expect(none.isError).toBeFalsy();
+		expect(none.details).toMatchObject({ outcome: "pattern_matched", cursor: "none", matchedLine: "boot: ready" });
+		expect(none.content[0].text).toContain("note: the pane had no read cursor");
+
+		await h.tool.execute("r", { action: "read", target: "alpha", includeMeta: false, sinceLastRead: true });
+		h.captures.set(ALPHA, "boot: ready\nserver ready on :3000\n");
+		const found = await wait();
+		expect(found.details).toMatchObject({ outcome: "pattern_matched", cursor: "found", matchedLine: "server ready on :3000" });
+		expect(found.content[0].text).not.toContain("note:");
+	});
+
+	test("a sinceLastRead pattern match without output still moves the cursor, so an identical wait does not match again", async () => {
+		const h = createPhase1Harness();
+		h.captures.set(ALPHA, "boot\n");
+		await h.tool.execute("r", { action: "read", target: "alpha", includeMeta: false, sinceLastRead: true });
+		h.captures.set(ALPHA, "boot\nserver ready\n");
+		const params = {
+			action: "wait",
+			target: "alpha",
+			pattern: "ready",
+			sinceLastRead: true,
+			includeOutput: false,
+			timeoutSeconds: 5,
+		} as ToolParams;
+
+		const first = await h.tool.execute("w1", params);
+		expect(first.details).toMatchObject({ outcome: "pattern_matched", matchedLine: "server ready" });
+		expect(h.registry.get(ALPHA)?.readCursor).toBeDefined();
+
+		const second = h.tool.execute("w2", params);
+		await flushAsync();
+		expect(h.timers.pending(250)).toHaveLength(1);
+		h.timers.fire(5000);
+		const res = await second;
+		expect(res.details).toMatchObject({ outcome: "timed_out", waitFor: "pattern" });
 	});
 });

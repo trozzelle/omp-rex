@@ -1,26 +1,29 @@
 import { describe, expect, test } from "bun:test";
-import { buildReadCursor, compileOutputPattern, type CompiledOutputPattern } from "../src/pane-output.ts";
-import { createPaneRegistry, type PaneEntry, type PaneRegistry } from "../src/pane-registry.ts";
 import {
+	compileOutputPattern,
+	cursorFromLines,
+	normalizeCaptureLines,
+	type CompiledOutputPattern,
+	type PaneReadCursor,
+} from "../src/pane-output.ts";
+import { createPaneRegistry, type PaneEntry, type PaneRegistry } from "../src/pane-registry.ts";
+import { runMultiPaneWait, type MultiPaneWaitRequest } from "../src/pane-wait-fanin.ts";
+import {
+	PATTERN_MAX_POLL_MS,
 	PATTERN_POLL_MS,
 	PORT_FALLBACK_POLL_MS,
-	WAIT_FOR_MODES,
-	WAIT_MODES,
-	captureBoundedTail,
-	resolveWaitFor,
-	runMultiPaneWait,
-	runPaneWait,
+	defaultWaitTimeoutSeconds,
+	resolveWaitCondition,
 	waitForPanePattern,
 	waitForPanePort,
-	type MultiPaneWaitRequest,
-	type PaneWaitDeps,
-	type PaneWaitReport,
-	type PaneWaitRequest,
+	waitForPaneStatus,
 	type PaneWaitTimers,
-} from "../src/pane-wait.ts";
-import type { BlockEventListener, BlockStreamEvent } from "../src/pane-watcher.ts";
-import type { RexBlockPortsResult, RexCaptureResult, RexListeningPort } from "../src/rex.ts";
-import { flushAsync } from "./helpers.ts";
+	type WaitCondition,
+} from "../src/pane-wait-primitives.ts";
+import { captureBoundedTail, runPaneWait, type PaneWaitDeps, type PaneWaitReport, type PaneWaitRequest } from "../src/pane-wait.ts";
+import { createPaneWatcher, type BlockEventListener, type BlockStreamEvent } from "../src/pane-watcher.ts";
+import type { RexBlockPortsResult, RexBlockProcessResult, RexCaptureResult, RexListeningPort } from "../src/rex.ts";
+import { blockEventLine, flushAsync } from "./helpers.ts";
 
 const BLOCK = "block:01a2-dev001";
 const TIMEOUT_SECONDS = 120;
@@ -82,11 +85,37 @@ interface HarnessOptions {
 	readonly ports?: () => RexBlockPortsResult | Promise<RexBlockPortsResult>;
 	readonly capture?: (signal: AbortSignal | undefined) => RexCaptureResult | Promise<RexCaptureResult>;
 	readonly waitBlock?: () => Promise<unknown>;
+	/** What `rex block process` reports; defaults to a running foreground process. */
+	readonly process?: () => RexBlockProcessResult | Promise<RexBlockProcessResult>;
+	/** Wires suppressBlockEvents into the call log as `suppress` and `release:<exitHandled>`. */
+	readonly trackSuppression?: boolean;
+}
+
+/** A pane whose process is still running: the exit probe must not end a wait. */
+const RUNNING: RexBlockProcessResult = { ok: true, foreground: { pid: 1, name: "node" }, lastExit: null };
+
+/** A pane that exited before the wait looked: a recorded exit and no foreground process. */
+function exitedProcess(exitCode: number, error?: string): RexBlockProcessResult {
+	return { ok: true, foreground: null, lastExit: { exitCode, ...(error !== undefined ? { error } : {}) } };
 }
 
 /** A promise that never settles: an in-flight probe/capture the test must abort or outlive. */
 function hang<T>(): Promise<T> {
 	return Promise.withResolvers<T>().promise;
+}
+
+/** The read cursor `rex_pane read` would leave behind after returning `text`. */
+function cursorOf(text: string, truncated = false): PaneReadCursor {
+	return cursorFromLines(normalizeCaptureLines(text), truncated);
+}
+
+/** Lets a test observe, without awaiting, whether a wait has settled yet. */
+function trackSettled<T>(promise: Promise<T>): { readonly settled: () => boolean } {
+	let done = false;
+	void promise.then(() => {
+		done = true;
+	});
+	return { settled: () => done };
 }
 
 interface Harness {
@@ -120,6 +149,10 @@ function createHarness(options: HarnessOptions = {}): Harness {
 			portSignals.push(signal);
 			return options.ports ? options.ports() : ({ ok: true, ports: [] } as RexBlockPortsResult);
 		},
+		queryBlockProcess: async () => {
+			log.push("process");
+			return options.process ? options.process() : RUNNING;
+		},
 		captureBlock: async (_blockId: string, signal?: AbortSignal) => {
 			log.push("capture");
 			captureSignals.push(signal);
@@ -149,6 +182,16 @@ function createHarness(options: HarnessOptions = {}): Harness {
 			};
 		},
 		recordProbedStatus: () => {},
+		...(options.trackSuppression
+			? {
+					suppressBlockEvents: () => {
+						log.push("suppress");
+						return (release?: { readonly exitHandled?: boolean }) => {
+							log.push(`release:${release?.exitHandled === true}`);
+						};
+					},
+				}
+			: {}),
 	};
 
 	return {
@@ -174,33 +217,55 @@ function compile(pattern: string, ignoreCase = false): CompiledOutputPattern {
 	return res.compiled;
 }
 
-describe("resolveWaitFor", () => {
-	test("exposes port and pattern modes", () => {
-		expect(WAIT_FOR_MODES).toEqual(["auto", "exit", "status", "port", "pattern"]);
+function patternCondition(
+	pattern: CompiledOutputPattern,
+	sinceLastRead = false,
+): Extract<WaitCondition, { kind: "pattern" }> {
+	return { kind: "pattern", pattern, sinceLastRead };
+}
+
+describe("resolveWaitCondition", () => {
+	test("auto becomes a status wait for interactive workers, keeping stopOnBlocked", () => {
+		expect(resolveWaitCondition({ kind: "auto", stopOnBlocked: true }, "interactive")).toEqual({
+			kind: "status",
+			stopOnBlocked: true,
+		});
+		expect(resolveWaitCondition({ kind: "auto", stopOnBlocked: false }, "interactive")).toEqual({
+			kind: "status",
+			stopOnBlocked: false,
+		});
 	});
 
-	test("explicit modes win over every hint", () => {
-		expect(resolveWaitFor("exit", { workerMode: "interactive", port: 3000, pattern: "x" })).toBe("exit");
-		expect(resolveWaitFor("status", { port: 3000 })).toBe("status");
-		expect(resolveWaitFor("port")).toBe("port");
-		expect(resolveWaitFor("pattern", "interactive")).toBe("pattern");
+	test("auto becomes an exit wait for print workers, plain commands, and unknown panes", () => {
+		const auto = { kind: "auto", stopOnBlocked: true } as const;
+		expect(resolveWaitCondition(auto, "print")).toEqual({ kind: "exit" });
+		expect(resolveWaitCondition(auto, undefined)).toEqual({ kind: "exit" });
 	});
 
-	test("auto infers port, then pattern, then status for interactive workers, else exit", () => {
-		expect(resolveWaitFor("auto", { port: 3000 })).toBe("port");
-		expect(resolveWaitFor("auto", { pattern: "ready" })).toBe("pattern");
-		expect(resolveWaitFor("auto", { workerMode: "interactive", port: 3000 })).toBe("port");
-		expect(resolveWaitFor("auto", { workerMode: "interactive", pattern: "ready" })).toBe("pattern");
-		expect(resolveWaitFor("auto", { workerMode: "interactive" })).toBe("status");
-		expect(resolveWaitFor("auto", { workerMode: "print" })).toBe("exit");
-		expect(resolveWaitFor("auto", {})).toBe("exit");
-		expect(resolveWaitFor("auto")).toBe("exit");
+	test("explicit conditions pass through unchanged, even for interactive workers", () => {
+		const conditions: WaitCondition[] = [
+			{ kind: "exit" },
+			{ kind: "status", stopOnBlocked: false },
+			{ kind: "port", port: 3000 },
+			patternCondition(compile("ready"), true),
+		];
+		for (const condition of conditions) {
+			expect(resolveWaitCondition(condition, "interactive")).toBe(condition);
+		}
+	});
+});
+
+describe("defaultWaitTimeoutSeconds", () => {
+	test("status waits follow a whole agent turn, so any status wait raises the default to 300s", () => {
+		const status: WaitCondition = { kind: "status", stopOnBlocked: false };
+		expect(defaultWaitTimeoutSeconds([status])).toBe(300);
+		expect(defaultWaitTimeoutSeconds([{ kind: "exit" }, status, { kind: "port" }])).toBe(300);
 	});
 
-	test("legacy bare worker mode still resolves", () => {
-		expect(resolveWaitFor("auto", "interactive")).toBe("status");
-		expect(resolveWaitFor("auto", "print")).toBe("exit");
-		expect(resolveWaitFor("auto", undefined)).toBe("exit");
+	test("exit, port, and pattern waits default to 120s", () => {
+		expect(defaultWaitTimeoutSeconds([{ kind: "exit" }])).toBe(120);
+		expect(defaultWaitTimeoutSeconds([{ kind: "port", port: 80 }, patternCondition(compile("x"))])).toBe(120);
+		expect(defaultWaitTimeoutSeconds([])).toBe(120);
 	});
 });
 
@@ -215,7 +280,7 @@ describe("waitForPanePort", () => {
 		const h = createHarness({ ports: () => ({ ok: true, ports: [tcp(3000)] }) });
 		const result = await waitForPanePort(h.deps, h.entry(), portOptions(h));
 		expect(result).toEqual({ outcome: "port_ready", ports: [tcp(3000)] });
-		expect(h.log).toEqual(["subscribe", "ports"]);
+		expect(h.log).toEqual(["subscribe", "ports", "process"]);
 		expect(h.liveListeners()).toBe(0);
 		expect(h.timers.pending()).toHaveLength(0);
 		expect(h.portSignals[0]?.aborted).toBe(true);
@@ -396,14 +461,65 @@ describe("waitForPanePort", () => {
 		expect(result).toEqual({ outcome: "aborted" });
 		expect(h.log).toEqual([]);
 	});
+
+	test("an exit recorded before the wait subscribed settles exited on the start probe, with no event", async () => {
+		const h = createHarness({ process: () => exitedProcess(2, "boom") });
+		const result = await waitForPanePort(h.deps, h.entry(), portOptions(h));
+		expect(result).toEqual({ outcome: "exited", exitCode: 2, error: "boom" });
+		expect(h.liveListeners()).toBe(0);
+		expect(h.timers.pending()).toHaveLength(0);
+	});
+
+	test("a recorded exit with a foreground process (a new command in the shell) is not an exit", async () => {
+		const probes = scripted<RexBlockPortsResult>([
+			{ ok: true, ports: [] },
+			{ ok: true, ports: [tcp(3000)] },
+		]);
+		const h = createHarness({
+			ports: probes.next,
+			process: () => ({ ok: true, foreground: { pid: 9, name: "zsh" }, lastExit: { exitCode: 1 } }),
+		});
+		const pending = waitForPanePort(h.deps, h.entry(), portOptions(h));
+		await flushAsync();
+		h.timers.fire(PORT_FALLBACK_POLL_MS);
+		expect(await pending).toEqual({ outcome: "port_ready", ports: [tcp(3000)] });
+	});
+
+	test("failed and throwing process probes are ignored", async () => {
+		const failures: Array<() => RexBlockProcessResult> = [
+			() => {
+				throw new Error("spawn failed");
+			},
+			() => ({ ok: false, error: "rex_unavailable" }),
+		];
+		for (const process of failures) {
+			const probes = scripted<RexBlockPortsResult>([
+				{ ok: true, ports: [] },
+				{ ok: true, ports: [tcp(3000)] },
+			]);
+			const h = createHarness({ ports: probes.next, process });
+			const pending = waitForPanePort(h.deps, h.entry(), portOptions(h));
+			await flushAsync();
+			h.timers.fire(PORT_FALLBACK_POLL_MS);
+			expect(await pending).toMatchObject({ outcome: "port_ready" });
+		}
+	});
 });
 
 describe("waitForPanePattern", () => {
 	const patternOptions = (
 		h: Harness,
 		pattern: CompiledOutputPattern,
-		extra: { sinceLastRead?: boolean; signal?: AbortSignal } = {},
-	) => ({ pattern, timeoutSeconds: TIMEOUT_SECONDS, timers: h.timers, ...extra });
+		extra: { sinceLastRead?: boolean; signal?: AbortSignal; onCursorReset?: () => void } = {},
+	) => {
+		const { sinceLastRead, ...rest } = extra;
+		return {
+			condition: patternCondition(pattern, sinceLastRead),
+			timeoutSeconds: TIMEOUT_SECONDS,
+			timers: h.timers,
+			...rest,
+		};
+	};
 
 	test("settles on the immediate capture with the first matching line, sanitized and bounded", async () => {
 		const long = `ready ${"x".repeat(400)}`;
@@ -414,7 +530,7 @@ describe("waitForPanePattern", () => {
 		expect(result.pattern).toBe("ready");
 		expect(result.ignoreCase).toBe(false);
 		expect(result.matchedLine).toBe("ready one");
-		expect(h.log).toEqual(["subscribe", "capture"]);
+		expect(h.log).toEqual(["subscribe", "capture", "process"]);
 		expect(h.liveListeners()).toBe(0);
 		expect(h.timers.pending()).toHaveLength(0);
 	});
@@ -473,27 +589,44 @@ describe("waitForPanePattern", () => {
 
 	test("without sinceLastRead, scrollback from before the wait matches", async () => {
 		const h = createHarness({ capture: () => captureOk("ready (old)\n") });
-		h.registry.recordReadCursor(BLOCK, buildReadCursor({ text: "ready (old)\n" }));
+		h.registry.recordReadCursor(BLOCK, cursorOf("ready (old)\n"));
 		const result = await waitForPanePattern(h.deps, h.entry(), patternOptions(h, compile("ready")));
 		expect(result).toMatchObject({ outcome: "pattern_matched", matchedLine: "ready (old)" });
 	});
 
-	test("sinceLastRead ignores pre-cursor lines and matches newly appended ones", async () => {
+	test("sinceLastRead ignores pre-cursor lines, matches newly appended ones, and returns the cursor after the match", async () => {
 		const before = "ready (stale)\nline 2\nline 3\n";
 		const captures = scripted([captureOk(before), captureOk(`${before}ready (fresh)\n`)]);
 		const h = createHarness({ capture: captures.next });
-		h.registry.recordReadCursor(BLOCK, buildReadCursor({ text: before }));
+		h.registry.recordReadCursor(BLOCK, cursorOf(before));
+		let resets = 0;
 		const pending = waitForPanePattern(
 			h.deps,
 			h.entry(),
-			patternOptions(h, compile("ready"), { sinceLastRead: true }),
+			patternOptions(h, compile("ready"), { sinceLastRead: true, onCursorReset: () => resets++ }),
 		);
 		await flushAsync();
 		expect(h.timers.pending(PATTERN_POLL_MS)).toHaveLength(1);
 		h.timers.fire(PATTERN_POLL_MS);
-		expect(await pending).toMatchObject({ outcome: "pattern_matched", matchedLine: "ready (fresh)" });
-		// The wait must not move the cursor; the caller advances it with the output it returns.
+		expect(await pending).toMatchObject({
+			outcome: "pattern_matched",
+			matchedLine: "ready (fresh)",
+			readCursor: cursorOf(`${before}ready (fresh)\n`),
+		});
+		expect(resets).toBe(0);
+		// The primitive never writes the registry; the caller records the returned cursor.
 		expect(h.entry().readCursor?.totalLines).toBe(3);
+	});
+
+	test("a sinceLastRead cursor stops right after the matched line, not at the end of the capture", async () => {
+		const h = createHarness({ capture: () => captureOk("noise\nready\ntail one\ntail two\n") });
+		const result = await waitForPanePattern(
+			h.deps,
+			h.entry(),
+			patternOptions(h, compile("ready"), { sinceLastRead: true }),
+		);
+		if (result.outcome !== "pattern_matched") throw new Error("expected match");
+		expect(result.readCursor).toEqual(cursorFromLines(["noise", "ready", "tail one", "tail two"], false, 2));
 	});
 
 	test("sinceLastRead with no prior cursor scans the whole capture", async () => {
@@ -504,6 +637,70 @@ describe("waitForPanePattern", () => {
 			patternOptions(h, compile("ready"), { sinceLastRead: true }),
 		);
 		expect(result.outcome).toBe("pattern_matched");
+	});
+
+	test("a cursor that cannot be located becomes the new baseline: stale lines never match, later ones do", async () => {
+		const before = "compile a\ncompile b\ncompile c\n";
+		const replaced = "Build complete\nnew session\nprompt\n";
+		const captures = scripted([captureOk(replaced), captureOk(replaced), captureOk(`${replaced}Build complete\n`)]);
+		const h = createHarness({ capture: captures.next });
+		h.registry.recordReadCursor(BLOCK, cursorOf(before));
+		let resets = 0;
+		const pending = waitForPanePattern(
+			h.deps,
+			h.entry(),
+			patternOptions(h, compile("Build complete"), { sinceLastRead: true, onCursorReset: () => resets++ }),
+		);
+		const tracker = trackSettled(pending);
+		await flushAsync();
+		expect(resets).toBe(1);
+		expect(tracker.settled()).toBe(false);
+
+		// The replaced buffer is now the baseline, so re-reading it is unchanged rather than another reset.
+		h.timers.fire(PATTERN_POLL_MS);
+		await flushAsync();
+		expect(resets).toBe(1);
+		expect(tracker.settled()).toBe(false);
+
+		h.timers.fire(2 * PATTERN_POLL_MS);
+		expect(await pending).toMatchObject({
+			outcome: "pattern_matched",
+			matchedLine: "Build complete",
+			readCursor: cursorOf(`${replaced}Build complete\n`),
+		});
+		expect(resets).toBe(1);
+	});
+
+	test("poll interval doubles while the output is unchanged, caps at PATTERN_MAX_POLL_MS, and resets on any change", async () => {
+		let text = "booting\n";
+		const h = createHarness({ capture: () => captureOk(text) });
+		const pending = waitForPanePattern(h.deps, h.entry(), patternOptions(h, compile("never appears")));
+		const nextDelay = (): number => {
+			const polls = h.timers.pending().filter((t) => t.delayMs !== TIMEOUT_MS);
+			expect(polls).toHaveLength(1);
+			return polls[0]!.delayMs;
+		};
+		await flushAsync();
+		const delays: number[] = [];
+		for (let i = 0; i < 5; i++) {
+			const delay = nextDelay();
+			delays.push(delay);
+			h.timers.fire(delay);
+			await flushAsync();
+		}
+		expect(delays).toEqual([PATTERN_POLL_MS, 500, 1000, PATTERN_MAX_POLL_MS, PATTERN_MAX_POLL_MS]);
+
+		text = "booting\nstill going\n";
+		h.timers.fire(nextDelay());
+		await flushAsync();
+		expect(nextDelay()).toBe(PATTERN_POLL_MS);
+		h.timers.fire(PATTERN_POLL_MS);
+		await flushAsync();
+		expect(nextDelay()).toBe(500);
+
+		h.timers.fire(TIMEOUT_MS);
+		expect(await pending).toEqual({ outcome: "timed_out" });
+		expect(h.timers.pending()).toHaveLength(0);
 	});
 
 	test("child_exited runs one final capture so a print-then-exit command still matches", async () => {
@@ -553,7 +750,7 @@ describe("waitForPanePattern", () => {
 	test("child_exited honors sinceLastRead in the final capture", async () => {
 		const before = "ready (stale)\n";
 		const h = createHarness({ capture: () => captureOk(before) });
-		h.registry.recordReadCursor(BLOCK, buildReadCursor({ text: before }));
+		h.registry.recordReadCursor(BLOCK, cursorOf(before));
 		const pending = waitForPanePattern(
 			h.deps,
 			h.entry(),
@@ -645,13 +842,13 @@ describe("waitForPanePattern", () => {
 });
 
 describe("captureBoundedTail", () => {
-	test("reports each raw capture to onCaptured and honors maxChars", async () => {
+	test("reports each capture's lines and truncation flag to onCaptured and honors maxChars", async () => {
 		const rex = { captureBlock: async () => captureOk("aaaa\nbbbb\ncccc\n", true) };
-		const seen: Array<{ text: string; truncated?: boolean }> = [];
-		const out = await captureBoundedTail(rex, BLOCK, 50, undefined, 10, (captured) =>
-			seen.push({ text: captured.text, truncated: captured.truncated }),
-		);
-		expect(seen).toEqual([{ text: "aaaa\nbbbb\ncccc\n", truncated: true }]);
+		const seen: Array<{ lines: readonly string[]; truncated: boolean }> = [];
+		const out = await captureBoundedTail(rex, BLOCK, 50, undefined, 10, (lines, truncated) => {
+			seen.push({ lines, truncated });
+		});
+		expect(seen).toEqual([{ lines: ["aaaa", "bbbb", "cccc"], truncated: true }]);
 		expect(out).toContain("[output truncated to last 10 chars");
 	});
 
@@ -666,16 +863,79 @@ describe("captureBoundedTail", () => {
 	});
 });
 
+describe("exits that never reach the wait as an event", () => {
+	const portWait = (h: Harness) =>
+		waitForPanePort(h.deps, h.entry(), { timeoutSeconds: TIMEOUT_SECONDS, timers: h.timers });
+	const statusWait = (h: Harness) =>
+		waitForPaneStatus(h.deps, "session:s1", h.entry(), {
+			timeoutSeconds: TIMEOUT_SECONDS,
+			stopOnBlocked: false,
+			timers: h.timers,
+		});
+	const patternWait = (h: Harness) =>
+		waitForPanePattern(h.deps, h.entry(), {
+			condition: patternCondition(compile("server ready")),
+			timeoutSeconds: TIMEOUT_SECONDS,
+			timers: h.timers,
+		});
+
+	test("port and status waits settle exited when the process was already gone at the start probe", async () => {
+		for (const start of [portWait, statusWait]) {
+			const h = createHarness({ process: () => exitedProcess(3, "boom") });
+			expect(await start(h)).toEqual({ outcome: "exited", exitCode: 3, error: "boom" });
+			expect(h.liveListeners()).toBe(0);
+			expect(h.timers.pending()).toHaveLength(0);
+		}
+	});
+
+	test("a pattern wait on an already-gone process runs a final capture: a match reports the exit alongside it", async () => {
+		const captures = scripted([captureOk("booting\n"), captureOk("booting\nserver ready\n")]);
+		const h = createHarness({ capture: captures.next, process: () => exitedProcess(0) });
+		expect(await patternWait(h)).toMatchObject({
+			outcome: "pattern_matched",
+			matchedLine: "server ready",
+			exitedAfterMatch: { exitCode: 0 },
+		});
+		expect(h.liveListeners()).toBe(0);
+		expect(h.timers.pending()).toHaveLength(0);
+	});
+
+	test("a pattern wait on an already-gone process without the line settles exited after the final capture", async () => {
+		const h = createHarness({ capture: () => captureOk("booting\n"), process: () => exitedProcess(1, "boom") });
+		expect(await patternWait(h)).toEqual({ outcome: "exited", exitCode: 1, error: "boom" });
+		expect(h.log.filter((entry) => entry === "capture")).toHaveLength(2);
+		expect(h.timers.pending()).toHaveLength(0);
+	});
+
+	test("an exit during an event-stream outage is found when the stream resumes", async () => {
+		const waits = { port: portWait, status: statusWait, pattern: patternWait };
+		for (const [kind, start] of Object.entries(waits)) {
+			const probes = scripted<RexBlockProcessResult>([RUNNING, exitedProcess(5, "died")]);
+			const h = createHarness({ capture: () => captureOk("booting\n"), process: probes.next });
+			const pending = start(h);
+			const tracker = trackSettled(pending);
+			await flushAsync();
+			expect(tracker.settled(), kind).toBe(false);
+			h.emit({ kind: "stream_resumed", blockId: BLOCK });
+			expect(await pending, kind).toEqual({ outcome: "exited", exitCode: 5, error: "died" });
+			expect(h.liveListeners(), kind).toBe(0);
+			expect(h.timers.pending(), kind).toHaveLength(0);
+		}
+	});
+});
+
+function okReport(report: PaneWaitReport): Extract<PaneWaitReport, { ok: true }> {
+	if (!report.ok) throw new Error(report.error);
+	return report;
+}
+
 describe("runPaneWait ready waits", () => {
-	function request(
-		h: Harness,
-		extra: Partial<PaneWaitRequest> & Pick<PaneWaitRequest, "waitFor">,
-	): PaneWaitRequest {
+	function request(h: Harness, condition: WaitCondition, extra: Partial<PaneWaitRequest> = {}): PaneWaitRequest {
 		return {
 			action: "wait",
 			entry: h.entry(),
+			condition,
 			timeoutSeconds: TIMEOUT_SECONDS,
-			stopOnBlocked: false,
 			closeOn: "never",
 			includeOutput: false,
 			maxLines: 50,
@@ -689,11 +949,9 @@ describe("runPaneWait ready waits", () => {
 			ports: () => ({ ok: true, ports: [tcp(3000)] }),
 			capture: () => captureOk("starting\nlistening on 3000\n"),
 		});
-		const report = await runPaneWait(
-			h.deps,
-			request(h, { waitFor: "port", port: 3000, closeOn: "clean", includeOutput: true }),
+		const report = okReport(
+			await runPaneWait(h.deps, request(h, { kind: "port", port: 3000 }, { closeOn: "clean", includeOutput: true })),
 		);
-		if (!report.ok) throw new Error(report.error);
 		expect(report.text).toContain("is listening on port 3000 (127.0.0.1:3000)");
 		expect(report.text).toContain("listening on 3000");
 		expect(report.details).toMatchObject({
@@ -706,14 +964,13 @@ describe("runPaneWait ready waits", () => {
 		});
 		expect(h.closed).toEqual([]);
 		expect(h.entry().ports).toEqual([tcp(3000)]);
-		expect(h.entry().readCursor).toEqual(buildReadCursor({ text: "starting\nlistening on 3000\n" }));
+		expect(h.entry().readCursor).toEqual(cursorOf("starting\nlistening on 3000\n"));
 		expect(h.sessionResolutions()).toBe(0);
 	});
 
 	test("port_ready without a target port lists every listener", async () => {
 		const h = createHarness({ ports: () => ({ ok: true, ports: [tcp(3000), tcp(3001)] }) });
-		const report = await runPaneWait(h.deps, request(h, { waitFor: "port", closeOn: "any_exit" }));
-		if (!report.ok) throw new Error(report.error);
+		const report = okReport(await runPaneWait(h.deps, request(h, { kind: "port" }, { closeOn: "any_exit" })));
 		expect(report.text).toContain("is listening on 127.0.0.1:3000, 127.0.0.1:3001.");
 		expect(report.details).not.toHaveProperty("targetPort");
 		expect(h.closed).toEqual([]);
@@ -722,16 +979,12 @@ describe("runPaneWait ready waits", () => {
 	test("pattern_matched never auto-closes, captures output, and advances the read cursor", async () => {
 		for (const closeOn of ["clean", "any_exit"] as const) {
 			const h = createHarness({ capture: () => captureOk("build ok\nready on :8080\n") });
-			const report = await runPaneWait(
-				h.deps,
-				request(h, {
-					waitFor: "pattern",
-					pattern: compile("READY ON", true),
-					closeOn,
-					includeOutput: true,
-				}),
+			const report = okReport(
+				await runPaneWait(
+					h.deps,
+					request(h, patternCondition(compile("READY ON", true)), { closeOn, includeOutput: true }),
+				),
 			);
-			if (!report.ok) throw new Error(report.error);
 			expect(report.text).toContain("matched /READY ON/i: ready on :8080");
 			expect(report.details).toMatchObject({
 				outcome: "pattern_matched",
@@ -741,41 +994,136 @@ describe("runPaneWait ready waits", () => {
 				closed: false,
 			});
 			expect(h.closed).toEqual([]);
-			expect(h.entry().readCursor).toEqual(buildReadCursor({ text: "build ok\nready on :8080\n" }));
+			expect(h.entry().readCursor).toEqual(cursorOf("build ok\nready on :8080\n"));
 		}
 	});
 
-	test("includeOutput false leaves the read cursor untouched", async () => {
+	test("a plain pattern wait with includeOutput false leaves the read cursor untouched", async () => {
 		const h = createHarness({ capture: () => captureOk("ready\n") });
-		const report = await runPaneWait(h.deps, request(h, { waitFor: "pattern", pattern: compile("ready") }));
-		expect(report.ok).toBe(true);
+		const report = okReport(await runPaneWait(h.deps, request(h, patternCondition(compile("ready")))));
+		expect(report.details).not.toHaveProperty("cursor");
+		expect(report.text).not.toContain("note:");
 		expect(h.entry().readCursor).toBeUndefined();
+	});
+
+	test("a sinceLastRead match moves the read cursor past the matched line even with includeOutput false", async () => {
+		const lines = ["old", "Build complete", "after the match"];
+		const h = createHarness({ capture: () => captureOk(`${lines.join("\n")}\n`) });
+		h.registry.recordReadCursor(BLOCK, cursorOf("old\n"));
+		const report = okReport(
+			await runPaneWait(h.deps, request(h, patternCondition(compile("Build complete"), true))),
+		);
+		expect(report.details).toMatchObject({ outcome: "pattern_matched", cursor: "found" });
+		expect(report.details).not.toHaveProperty("output");
+		// Not the end of the capture: the line after the match stays unread.
+		expect(h.entry().readCursor).toEqual(cursorFromLines(lines, false, 2));
+	});
+
+	test("with includeOutput the returned output, not the match, decides where the cursor ends", async () => {
+		const text = "old\nBuild complete\nafter the match\n";
+		const h = createHarness({ capture: () => captureOk(text) });
+		h.registry.recordReadCursor(BLOCK, cursorOf("old\n"));
+		const report = okReport(
+			await runPaneWait(h.deps, request(h, patternCondition(compile("Build complete"), true), { includeOutput: true })),
+		);
+		expect(report.details).toMatchObject({ outcome: "pattern_matched" });
+		expect(h.entry().readCursor).toEqual(cursorOf(text));
+	});
+
+	test("chained sinceLastRead waits with includeOutput false never rematch the line an earlier wait matched", async () => {
+		let text = "step 0\nstep 1\nBuild complete\nlogs\n";
+		const h = createHarness({ capture: () => captureOk(text) });
+		h.registry.recordReadCursor(BLOCK, cursorOf("step 0\nstep 1\n"));
+		const condition = patternCondition(compile("Build complete"), true);
+
+		const first = okReport(await runPaneWait(h.deps, request(h, condition)));
+		expect(first.details).toMatchObject({ outcome: "pattern_matched", cursor: "found" });
+		expect(h.entry().readCursor?.totalLines).toBe(3);
+
+		// Same unchanged capture: the matched line is behind the cursor now, so this wait must run out its timeout.
+		const second = runPaneWait(h.deps, request(h, condition));
+		const tracker = trackSettled(second);
+		await flushAsync();
+		expect(tracker.settled()).toBe(false);
+		h.timers.fire(TIMEOUT_MS);
+		expect(okReport(await second).details).toMatchObject({ outcome: "timed_out" });
+		expect(h.entry().readCursor?.totalLines).toBe(3);
+
+		text += "Build complete\n";
+		const third = okReport(await runPaneWait(h.deps, request(h, condition)));
+		expect(third.details).toMatchObject({ outcome: "pattern_matched", cursor: "found" });
+		expect(h.entry().readCursor?.totalLines).toBe(5);
 	});
 
 	test("sinceLastRead pattern waits ignore output before the cursor", async () => {
 		const before = "ready (stale)\n";
 		const h = createHarness({ capture: () => captureOk(before) });
-		h.registry.recordReadCursor(BLOCK, buildReadCursor({ text: before }));
-		const pending = runPaneWait(
-			h.deps,
-			request(h, { waitFor: "pattern", pattern: compile("ready"), sinceLastRead: true }),
-		);
+		h.registry.recordReadCursor(BLOCK, cursorOf(before));
+		const pending = runPaneWait(h.deps, request(h, patternCondition(compile("ready"), true)));
 		await flushAsync();
 		h.timers.fire(TIMEOUT_MS);
-		const report = await pending;
-		if (!report.ok) throw new Error(report.error);
-		expect(report.details.outcome).toBe("timed_out");
+		const report = okReport(await pending);
+		expect(report.details).toMatchObject({ outcome: "timed_out", cursor: "found" });
+	});
+
+	test("a redrawn multi-line progress block above the cursor neither hides new output nor revives old matches", async () => {
+		const before = ["Build complete", "compile ok", "[#  ] 1/3", "[## ] 2/3", "[###] 3/3"];
+		// The last two lines of the cursor's anchor are redrawn in place, as a status block repaints.
+		const redrawn = ["Build complete", "compile ok", "[#  ] 1/3", "[###] finalizing", "[###] 3/3 (0.4s)"];
+		const appended = [...redrawn, "Build complete"];
+		const captures = scripted([captureOk(`${redrawn.join("\n")}\n`), captureOk(`${appended.join("\n")}\n`)]);
+		const h = createHarness({ capture: captures.next });
+		h.registry.recordReadCursor(BLOCK, cursorOf(`${before.join("\n")}\n`));
+		const pending = runPaneWait(h.deps, request(h, patternCondition(compile("Build complete"), true)));
+		const tracker = trackSettled(pending);
+		await flushAsync();
+		// The previous run's "Build complete" sits above the cursor and must not match.
+		expect(captures.calls()).toBe(1);
+		expect(tracker.settled()).toBe(false);
+
+		h.timers.fire(PATTERN_POLL_MS);
+		const report = okReport(await pending);
+		expect(report.details).toMatchObject({ outcome: "pattern_matched", matchedLine: "Build complete", cursor: "found" });
+		expect(report.text).not.toContain("note:");
+		expect(h.entry().readCursor).toEqual(cursorFromLines(appended, false));
+	});
+
+	test("a cursor that cannot be located reports reset, ignores the stale match, and finds later output", async () => {
+		const replaced = ["Build complete", "new session", "prompt"];
+		const appended = [...replaced, "Build complete"];
+		const captures = scripted([captureOk(`${replaced.join("\n")}\n`), captureOk(`${appended.join("\n")}\n`)]);
+		const h = createHarness({ capture: captures.next });
+		h.registry.recordReadCursor(BLOCK, cursorOf("compile a\ncompile b\ncompile c\n"));
+		const pending = runPaneWait(h.deps, request(h, patternCondition(compile("Build complete"), true)));
+		const tracker = trackSettled(pending);
+		await flushAsync();
+		expect(captures.calls()).toBe(1);
+		expect(tracker.settled()).toBe(false);
+
+		h.timers.fire(PATTERN_POLL_MS);
+		const report = okReport(await pending);
+		expect(report.details).toMatchObject({ outcome: "pattern_matched", cursor: "reset" });
+		expect(report.text).toContain("note: the read cursor was not found in the pane output");
+		expect(h.entry().readCursor).toEqual(cursorFromLines(appended, false));
+	});
+
+	test("a sinceLastRead wait on a pane with no read cursor searches the whole buffer and says so", async () => {
+		const h = createHarness({ capture: () => captureOk("old output\nBuild complete\n") });
+		const report = okReport(await runPaneWait(h.deps, request(h, patternCondition(compile("Build complete"), true))));
+		expect(report.details).toMatchObject({ outcome: "pattern_matched", cursor: "none" });
+		expect(report.text).toContain("note: the pane had no read cursor, so its whole buffer was searched");
 	});
 
 	test("a pattern wait on a pane that already exited still checks its output first", async () => {
 		const h = createHarness({ capture: () => captureOk("compiled\nserver ready\n") });
 		h.registry.hydrateExit(BLOCK, { exitCode: 0, at: 5 });
 		expect(h.entry().state).toBe("exited");
-		const report = await runPaneWait(
-			h.deps,
-			request(h, { action: "spawn", waitFor: "pattern", pattern: compile("server ready"), closeOn: "clean" }),
+		const report = okReport(
+			await runPaneWait(
+				h.deps,
+				request(h, patternCondition(compile("server ready")), { action: "spawn", closeOn: "clean" }),
+			),
 		);
-		if (!report.ok) throw new Error(report.error);
 		expect(report.details).toMatchObject({
 			outcome: "pattern_matched",
 			matchedLine: "server ready",
@@ -791,11 +1139,7 @@ describe("runPaneWait ready waits", () => {
 	test("a pattern wait on an already-exited pane without the pattern reports the exit", async () => {
 		const h = createHarness({ capture: () => captureOk("nothing useful\n") });
 		h.registry.hydrateExit(BLOCK, { exitCode: 3, at: 5 });
-		const report = await runPaneWait(
-			h.deps,
-			request(h, { waitFor: "pattern", pattern: compile("server ready") }),
-		);
-		if (!report.ok) throw new Error(report.error);
+		const report = okReport(await runPaneWait(h.deps, request(h, patternCondition(compile("server ready")))));
 		expect(report.details).toMatchObject({ outcome: "exited", exitCode: 3, alreadyExited: true });
 		expect(report.text).toContain("already exited with code 3");
 	});
@@ -805,12 +1149,11 @@ describe("runPaneWait ready waits", () => {
 		const h = createHarness({ capture: captures.next });
 		const pending = runPaneWait(
 			h.deps,
-			request(h, { waitFor: "pattern", pattern: compile("server ready"), closeOn: "any_exit" }),
+			request(h, patternCondition(compile("server ready")), { closeOn: "any_exit" }),
 		);
 		await flushAsync();
 		h.emit({ kind: "child_exited", blockId: BLOCK, exitCode: 0 });
-		const report = await pending;
-		if (!report.ok) throw new Error(report.error);
+		const report = okReport(await pending);
 		expect(report.details).toMatchObject({ outcome: "pattern_matched", exitCode: 0, exitedAfterMatch: true });
 		expect(report.text).toContain("matched /server ready/ (pane exited with code 0): server ready");
 		expect(h.closed).toEqual([]);
@@ -830,12 +1173,11 @@ describe("runPaneWait ready waits", () => {
 		};
 		const pending = runPaneWait(
 			deps,
-			request(h, { waitFor: "pattern", pattern: compile("server ready"), closeOn: "clean" }),
+			request(h, patternCondition(compile("server ready")), { closeOn: "clean" }),
 		);
 		await flushAsync();
 		h.emit({ kind: "child_exited", blockId: BLOCK, exitCode: 139, error: "segfault" });
-		const report = await pending;
-		if (!report.ok) throw new Error(report.error);
+		const report = okReport(await pending);
 		expect(report.details).toMatchObject({ outcome: "pattern_matched", exitCode: 139, exitedAfterMatch: true });
 		expect(report.text).toContain("(pane exited with code 139: segfault)");
 		expect(h.entry().lastExit).toMatchObject({ exitCode: 139, error: "segfault" });
@@ -845,11 +1187,10 @@ describe("runPaneWait ready waits", () => {
 
 	test("port waits fail fast on exit and still honor closeOn for the exit", async () => {
 		const h = createHarness();
-		const pending = runPaneWait(h.deps, request(h, { waitFor: "port", closeOn: "any_exit" }));
+		const pending = runPaneWait(h.deps, request(h, { kind: "port" }, { closeOn: "any_exit" }));
 		await flushAsync();
 		h.emit({ kind: "child_exited", blockId: BLOCK, exitCode: 1 });
-		const report = await pending;
-		if (!report.ok) throw new Error(report.error);
+		const report = okReport(await pending);
 		expect(report.details).toMatchObject({ outcome: "exited", exitCode: 1, closed: true });
 		expect(h.closed).toEqual([[BLOCK]]);
 	});
@@ -858,60 +1199,46 @@ describe("runPaneWait ready waits", () => {
 		const h = createHarness({ waitBlock: async () => ({ ok: true, outcome: "exited", exitCode: 0 }) });
 		h.registry.upsertWatched({ blockId: "block:01a2-watch01", label: "watched", createdAt: 2 });
 		const watched = h.registry.get("block:01a2-watch01")!;
-		const report = await runPaneWait(h.deps, {
-			...request(h, { waitFor: "exit", closeOn: "any_exit" }),
-			entry: watched,
-			sessionId: "session:s1",
-		});
-		if (!report.ok) throw new Error(report.error);
+		const report = okReport(
+			await runPaneWait(h.deps, {
+				...request(h, { kind: "exit" }, { closeOn: "any_exit" }),
+				entry: watched,
+				sessionId: "session:s1",
+			}),
+		);
 		expect(report.details).toMatchObject({ outcome: "exited", closed: false });
 		expect(h.closed).toEqual([]);
 	});
 
 	test("timed-out port and pattern waits say what they were waiting for", async () => {
 		const port = createHarness();
-		const portPending = runPaneWait(port.deps, request(port, { waitFor: "port", port: 3000 }));
+		const portPending = runPaneWait(port.deps, request(port, { kind: "port", port: 3000 }));
 		await flushAsync();
 		port.timers.fire(TIMEOUT_MS);
-		const portReport = await portPending;
-		if (!portReport.ok) throw new Error(portReport.error);
-		expect(portReport.text).toContain("to listen on port 3000 after 120s.");
+		expect(okReport(await portPending).text).toContain("to listen on port 3000 after 120s.");
 
 		const anyPort = createHarness();
-		const anyPending = runPaneWait(anyPort.deps, request(anyPort, { waitFor: "port" }));
+		const anyPending = runPaneWait(anyPort.deps, request(anyPort, { kind: "port" }));
 		await flushAsync();
 		anyPort.timers.fire(TIMEOUT_MS);
-		const anyReport = await anyPending;
-		if (!anyReport.ok) throw new Error(anyReport.error);
-		expect(anyReport.text).toContain("to listen on any port after 120s.");
+		expect(okReport(await anyPending).text).toContain("to listen on any port after 120s.");
 
 		const pattern = createHarness({ capture: () => captureOk("nope\n") });
 		const patternPending = runPaneWait(
 			pattern.deps,
-			request(pattern, { waitFor: "pattern", pattern: compile("server ready", true) }),
+			request(pattern, patternCondition(compile("server ready", true))),
 		);
 		await flushAsync();
 		pattern.timers.fire(TIMEOUT_MS);
-		const patternReport = await patternPending;
-		if (!patternReport.ok) throw new Error(patternReport.error);
+		const patternReport = okReport(await patternPending);
 		expect(patternReport.text).toContain("output to match /server ready/i after 120s.");
 		expect(patternReport.details).toMatchObject({ outcome: "timed_out", waitFor: "pattern" });
-	});
-
-	test("a pattern wait without a compiled pattern is an error rather than a hang", async () => {
-		const h = createHarness();
-		const report = await runPaneWait(h.deps, request(h, { waitFor: "pattern" }));
-		expect(report.ok).toBe(false);
-		expect(h.log).toEqual([]);
 	});
 
 	test("spawn waits abort with the spawn-specific message", async () => {
 		const h = createHarness();
 		const controller = new AbortController();
-		const pending = runPaneWait(
-			h.deps,
-			request(h, { action: "spawn", waitFor: "port", signal: controller.signal }),
-		);
+		const pending = runPaneWait(h.deps, request(h, { kind: "port" }, { action: "spawn", signal: controller.signal }));
 		await flushAsync();
 		controller.abort();
 		const report = await pending;
@@ -927,11 +1254,171 @@ describe("runPaneWait ready waits", () => {
 		const controller = new AbortController();
 		const pending = runPaneWait(
 			h.deps,
-			request(h, { action: "wait", waitFor: "pattern", pattern: compile("x"), signal: controller.signal }),
+			request(h, patternCondition(compile("x")), { action: "wait", signal: controller.signal }),
 		);
 		await flushAsync();
 		controller.abort();
 		expect(await pending).toEqual({ ok: false, error: "rex_pane wait aborted." });
+	});
+
+	test("a ready result releases event suppression before the output capture, so an exit during it is news", async () => {
+		const gate = Promise.withResolvers<RexCaptureResult>();
+		const h = createHarness({
+			ports: () => ({ ok: true, ports: [tcp(3000)] }),
+			capture: () => gate.promise,
+			trackSuppression: true,
+		});
+		const pending = runPaneWait(h.deps, request(h, { kind: "port" }, { includeOutput: true }));
+		const tracker = trackSettled(pending);
+		await flushAsync();
+		expect(tracker.settled()).toBe(false);
+		expect(h.log).toEqual(["suppress", "subscribe", "ports", "process", "release:false", "capture"]);
+
+		gate.resolve(captureOk("listening\n"));
+		const report = okReport(await pending);
+		expect(report.details).toMatchObject({ outcome: "port_ready", output: "listening" });
+		// Released exactly once: the finally block must not release a second time.
+		expect(h.log.filter((entry) => entry.startsWith("release"))).toEqual(["release:false"]);
+	});
+
+	test("a timed-out wait releases suppression before capturing, but a pane about to be auto-closed stays suppressed through it", async () => {
+		const timedOut = createHarness({ trackSuppression: true });
+		const timedOutPending = runPaneWait(
+			timedOut.deps,
+			request(timedOut, { kind: "status", stopOnBlocked: false }, { includeOutput: true, closeOn: "clean" }),
+		);
+		await flushAsync();
+		timedOut.timers.fire(TIMEOUT_MS);
+		okReport(await timedOutPending);
+		expect(timedOut.log).toEqual(["suppress", "subscribe", "process", "release:false", "capture"]);
+		expect(timedOut.closed).toEqual([]);
+
+		const done = createHarness({ trackSuppression: true });
+		const donePending = runPaneWait(
+			done.deps,
+			request(done, { kind: "status", stopOnBlocked: false }, { includeOutput: true, closeOn: "clean" }),
+		);
+		await flushAsync();
+		done.emit({ kind: "program_status_changed", blockId: BLOCK, root: true, status: { state: "done" } });
+		expect(okReport(await donePending).details).toMatchObject({ outcome: "status_done", closed: true });
+		expect(done.closed).toEqual([[BLOCK]]);
+		expect(done.log).toEqual(["suppress", "subscribe", "process", "capture", "release:false"]);
+	});
+});
+
+describe("runPaneWait with the real pane watcher", () => {
+	interface WatcherHarnessOptions {
+		readonly capture?: () => RexCaptureResult | Promise<RexCaptureResult>;
+		readonly process?: () => RexBlockProcessResult;
+		readonly ports?: RexListeningPort[];
+	}
+
+	function createWatcherHarness(options: WatcherHarnessOptions) {
+		const timers = createFakeTimers();
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({ blockId: BLOCK, label: "dev", placement: "split-right", createdAt: 1 });
+		const lineHandlers: Array<(line: string) => void> = [];
+		const notifications: Array<{ message: string; level: string }> = [];
+		const rex = {
+			subscribeSessionEvents: () => ({
+				onLine(cb: (line: string) => void) {
+					lineHandlers.push(cb);
+				},
+				onClose() {},
+				kill() {},
+			}),
+			listBlocks: async () => ({ ok: true as const, blocks: [] }),
+			captureBlock: async () => (options.capture ? options.capture() : captureOk("")),
+			queryBlockProcess: async () => options.process?.() ?? RUNNING,
+			queryBlockPorts: async () => ({ ok: true, ports: options.ports ?? [] }),
+			queryBlockProgramStatus: async () => ({ ok: true, root: null }),
+			waitBlock: async () => ({ ok: true, outcome: "timed_out" }),
+			closeBlocks: async () => ({ ok: true }),
+		};
+		const watcher = createPaneWatcher({
+			rex: rex as unknown as Parameters<typeof createPaneWatcher>[0]["rex"],
+			registry,
+			wakeCooldownMs: 0,
+			nowMs: () => 10_000,
+			notify: (message, level) => notifications.push({ message, level }),
+			wake: () => {},
+			persist: () => {},
+		});
+		watcher.setSessionId("session:s1");
+		watcher.sync();
+		const deps: PaneWaitDeps = {
+			rex: rex as unknown as PaneWaitDeps["rex"],
+			registry,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			subscribeBlockEvents: (blockId, listener) => watcher.subscribeBlockEvents(blockId, listener),
+			suppressBlockEvents: (blockId, suppressOptions) => watcher.suppressBlockEvents(blockId, suppressOptions),
+			recordProbedStatus: (blockId, status) => watcher.recordProbedStatus(blockId, status),
+		};
+		const waitRequest = (condition: WaitCondition, extra: Partial<PaneWaitRequest> = {}): PaneWaitRequest => ({
+			action: "wait",
+			entry: registry.get(BLOCK)!,
+			condition,
+			timeoutSeconds: TIMEOUT_SECONDS,
+			closeOn: "never",
+			includeOutput: false,
+			maxLines: 50,
+			timers,
+			...extra,
+		});
+		return {
+			timers,
+			registry,
+			deps,
+			notifications,
+			watcher,
+			waitRequest,
+			emitLine: (line: string) => lineHandlers.at(-1)!(line),
+		};
+	}
+
+	test("a wait that starts after the child exited still ends with the exit instead of timing out", async () => {
+		// The child_exited event never reaches these waits: it went out before they subscribed, so
+		// only Rex's process state still knows about the exit.
+		const conditions = [
+			{ kind: "port" },
+			{ kind: "status", stopOnBlocked: false },
+			patternCondition(compile("server ready")),
+		] satisfies WaitCondition[];
+		for (const condition of conditions) {
+			const h = createWatcherHarness({ process: () => exitedProcess(7, "exit status 7") });
+			const report = okReport(await runPaneWait(h.deps, h.waitRequest(condition)));
+			expect(report.details, condition.kind).toMatchObject({ outcome: "exited", exitCode: 7, closed: false });
+			expect(h.registry.get(BLOCK), condition.kind).toMatchObject({ state: "exited", lastExit: { exitCode: 7 } });
+			// The wait reported the exit itself, so the watcher must not announce or queue it again.
+			expect(h.notifications, condition.kind).toEqual([]);
+			expect(h.registry.drainUnreadEvents(), condition.kind).toEqual([]);
+			expect(h.timers.pending(), condition.kind).toHaveLength(0);
+			h.watcher.stop();
+		}
+	});
+
+	test("an exit while a ready wait captures its output is announced and queued, not silently absorbed", async () => {
+		const gate = Promise.withResolvers<RexCaptureResult>();
+		const h = createWatcherHarness({ ports: [tcp(3000)], capture: () => gate.promise });
+		const pending = runPaneWait(h.deps, h.waitRequest({ kind: "port", port: 3000 }, { includeOutput: true }));
+		const tracker = trackSettled(pending);
+		await flushAsync();
+		// The wait already settled port_ready and is only capturing output.
+		expect(tracker.settled()).toBe(false);
+		expect(h.registry.get(BLOCK)?.ports).toEqual([tcp(3000)]);
+
+		h.emitLine(blockEventLine(BLOCK, "child_exited", { exit_code: 1, error: "exit status 1" }));
+		gate.resolve(captureOk("listening on 3000\n"));
+		const report = okReport(await pending);
+
+		expect(report.details).toMatchObject({ outcome: "port_ready", output: "listening on 3000" });
+		expect(h.notifications).toHaveLength(1);
+		expect(h.notifications[0]).toMatchObject({ level: "warning" });
+		expect(h.notifications[0]!.message).toContain("exited with code 1");
+		expect(h.registry.get(BLOCK)).toMatchObject({ state: "exited", lastExit: { exitCode: 1 } });
+		expect(h.registry.drainUnreadEvents().map((e) => e.event.kind)).toEqual(["exited"]);
+		h.watcher.stop();
 	});
 });
 
@@ -951,17 +1438,30 @@ describe("runMultiPaneWait", () => {
 		readonly exited?: number;
 	}
 
+	interface FanInControls {
+		/** Returns an error message to fail that `rex block close` call; undefined lets it succeed. */
+		closeError: (ids: readonly string[]) => string | undefined;
+		/** While set, every output capture waits on it. */
+		captureGate: Promise<void> | undefined;
+		/** Most output captures that were ever in flight at once. */
+		peakCaptures: number;
+	}
+
 	interface FanInHarness {
 		readonly timers: FakeTimers;
 		readonly deps: PaneWaitDeps;
 		readonly registry: PaneRegistry;
 		readonly closed: string[][];
+		/** Block ids reported through onBlocksClosed, one entry per call. */
+		readonly closedNotified: string[][];
 		readonly captureText: Record<string, string>;
 		readonly listeningPorts: Record<string, readonly RexListeningPort[]>;
+		readonly processResults: Record<string, RexBlockProcessResult>;
 		readonly suppressed: Array<{ blockId: string; options: unknown }>;
 		readonly released: Array<{ blockId: string; exitHandled: boolean | undefined }>;
 		readonly waitSignals: Record<string, AbortSignal | undefined>;
 		readonly portSignals: Record<string, AbortSignal | undefined>;
+		readonly controls: FanInControls;
 		sessionResolutions(): number;
 		liveListeners(): number;
 		entries(...blockIds: string[]): PaneEntry[];
@@ -977,12 +1477,16 @@ describe("runMultiPaneWait", () => {
 		const listeners = new Map<string, Set<BlockEventListener>>();
 		const gates = new Map<string, ReturnType<typeof Promise.withResolvers<unknown>>>();
 		const closed: string[][] = [];
+		const closedNotified: string[][] = [];
 		const captureText: Record<string, string> = {};
 		const listeningPorts: Record<string, readonly RexListeningPort[]> = {};
+		const processResults: Record<string, RexBlockProcessResult> = {};
 		const suppressed: Array<{ blockId: string; options: unknown }> = [];
 		const released: Array<{ blockId: string; exitHandled: boolean | undefined }> = [];
 		const waitSignals: Record<string, AbortSignal | undefined> = {};
 		const portSignals: Record<string, AbortSignal | undefined> = {};
+		const controls: FanInControls = { closeError: () => undefined, captureGate: undefined, peakCaptures: 0 };
+		let capturesInFlight = 0;
 		let sessionResolutions = 0;
 
 		for (const spec of specs) {
@@ -1019,15 +1523,26 @@ describe("runMultiPaneWait", () => {
 				});
 				return Promise.race([gateFor(blockId).promise, aborted]);
 			},
-			captureBlock: async (blockId: string) => captureOk(captureText[blockId] ?? ""),
+			captureBlock: async (blockId: string) => {
+				capturesInFlight++;
+				controls.peakCaptures = Math.max(controls.peakCaptures, capturesInFlight);
+				try {
+					await controls.captureGate;
+					return captureOk(captureText[blockId] ?? "");
+				} finally {
+					capturesInFlight--;
+				}
+			},
 			queryBlockPorts: async (blockId: string, signal?: AbortSignal) => {
 				portSignals[blockId] = signal;
 				return { ok: true, ports: listeningPorts[blockId] ?? [] } as RexBlockPortsResult;
 			},
+			queryBlockProcess: async (blockId: string) => processResults[blockId] ?? RUNNING,
 			queryBlockProgramStatus: async () => ({ ok: true, root: null }),
 			closeBlocks: async (ids: readonly string[]) => {
 				closed.push([...ids]);
-				return { ok: true };
+				const error = controls.closeError(ids);
+				return error === undefined ? { ok: true } : { ok: false, error };
 			},
 		} as unknown as PaneWaitDeps["rex"];
 
@@ -1039,6 +1554,9 @@ describe("runMultiPaneWait", () => {
 				return "session:s1";
 			},
 			onRegistryChanged: () => {},
+			onBlocksClosed: (blockIds) => {
+				closedNotified.push([...blockIds]);
+			},
 			suppressBlockEvents: (blockId, options) => {
 				suppressed.push({ blockId, options });
 				return (release) => {
@@ -1064,12 +1582,15 @@ describe("runMultiPaneWait", () => {
 			deps,
 			registry,
 			closed,
+			closedNotified,
 			captureText,
 			listeningPorts,
+			processResults,
 			suppressed,
 			released,
 			waitSignals,
 			portSignals,
+			controls,
 			sessionResolutions: () => sessionResolutions,
 			liveListeners: () => [...listeners.values()].reduce((n, set) => n + set.size, 0),
 			entries: (...blockIds) => blockIds.map((id) => registry.get(id)!),
@@ -1100,10 +1621,9 @@ describe("runMultiPaneWait", () => {
 	): MultiPaneWaitRequest {
 		return {
 			entries: h.entries(...blockIds),
-			waitFor: "auto",
-			waitMode: "all",
+			spec: { kind: "auto", stopOnBlocked: false },
+			returnWhen: "all",
 			timeoutSeconds: TIMEOUT_SECONDS,
-			stopOnBlocked: false,
 			closeOn: "never",
 			includeOutput: false,
 			maxLines: 50,
@@ -1112,27 +1632,10 @@ describe("runMultiPaneWait", () => {
 		};
 	}
 
-	function okReport(report: PaneWaitReport): Extract<PaneWaitReport, { ok: true }> {
-		if (!report.ok) throw new Error(report.error);
-		return report;
-	}
-
 	const resultsOf = (report: Extract<PaneWaitReport, { ok: true }>): Array<Record<string, unknown>> =>
 		report.details.results as Array<Record<string, unknown>>;
 
-	function trackSettled<T>(promise: Promise<T>): { readonly settled: () => boolean } {
-		let done = false;
-		void promise.then(() => {
-			done = true;
-		});
-		return { settled: () => done };
-	}
-
-	test("exposes the wait modes", () => {
-		expect(WAIT_MODES).toEqual(["all", "any"]);
-	});
-
-	describe("waitMode all", () => {
+	describe("returnWhen all", () => {
 		test("mixes an interactive worker (status) and a command (exit) under waitFor auto and returns every output", async () => {
 			const h = createFanInHarness([
 				{ blockId: WORKER, label: "agent", workerMode: "interactive" },
@@ -1151,13 +1654,13 @@ describe("runMultiPaneWait", () => {
 			expect(report.text).toContain("exited with code 0");
 			expect(report.text).toContain("agent output");
 			expect(report.text).toContain("build output");
-			expect(report.details).toMatchObject({ waitMode: "all", timedOut: false, settledCount: 2, totalCount: 2 });
+			expect(report.details).toMatchObject({ returnWhen: "all", timedOut: false, settledCount: 2, totalCount: 2 });
 			expect(resultsOf(report)).toMatchObject([
 				{ blockId: WORKER, waitFor: "status", outcome: "status_done", output: "agent output" },
 				{ blockId: CMD_A, waitFor: "exit", outcome: "exited", exitCode: 0, output: "build output" },
 			]);
-			expect(h.registry.get(WORKER)?.readCursor).toEqual(buildReadCursor({ text: "agent output\n" }));
-			expect(h.registry.get(CMD_A)?.readCursor).toEqual(buildReadCursor({ text: "build output\n" }));
+			expect(h.registry.get(WORKER)?.readCursor).toEqual(cursorOf("agent output\n"));
+			expect(h.registry.get(CMD_A)?.readCursor).toEqual(cursorOf("build output\n"));
 			expect(h.registry.get(CMD_A)?.state).toBe("exited");
 			expect(h.sessionResolutions()).toBe(1);
 			expect(h.suppressed).toEqual([
@@ -1189,7 +1692,7 @@ describe("runMultiPaneWait", () => {
 
 			h.settleWait(CMD_B, exitedWait(0));
 			const report = okReport(await pending);
-			expect(report.details).toMatchObject({ waitMode: "all", timedOut: false, settledCount: 3, totalCount: 3 });
+			expect(report.details).toMatchObject({ returnWhen: "all", timedOut: false, settledCount: 3, totalCount: 3 });
 			expect(resultsOf(report).map((r) => r.outcome)).toEqual(["status_error", "exited", "exited"]);
 			expect(resultsOf(report).map((r) => r.exitCode)).toEqual([undefined, 2, 0]);
 			expect(report.text).toContain("reported status=error");
@@ -1202,7 +1705,7 @@ describe("runMultiPaneWait", () => {
 				{ blockId: CMD_B, label: "web" },
 			]);
 			h.listeningPorts[CMD_A] = [tcp(3000)];
-			const pending = runMultiPaneWait(h.deps, multiRequest(h, [CMD_A, CMD_B], { waitFor: "port" }));
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, [CMD_A, CMD_B], { spec: { kind: "port" } }));
 			const tracker = trackSettled(pending);
 			await flushAsync();
 
@@ -1229,7 +1732,7 @@ describe("runMultiPaneWait", () => {
 			h.fireTimeouts();
 			const report = okReport(await pending);
 
-			expect(report.details).toMatchObject({ waitMode: "all", timedOut: true, settledCount: 1, totalCount: 2 });
+			expect(report.details).toMatchObject({ returnWhen: "all", timedOut: true, settledCount: 1, totalCount: 2 });
 			expect(resultsOf(report)).toMatchObject([
 				{ blockId: WORKER, outcome: "timed_out", lastStatus: null },
 				{ blockId: CMD_A, outcome: "exited", exitCode: 0 },
@@ -1239,7 +1742,7 @@ describe("runMultiPaneWait", () => {
 			expect(h.liveListeners()).toBe(0);
 		});
 
-		test("splits the output character budget across panes that return output, with a 4 KiB floor", async () => {
+		test("splits the output character budget evenly across the panes that return output", async () => {
 			const bigLines = `${"x".repeat(99)}\n`.repeat(1000);
 			const run = async (ids: string[], settle: (h: FanInHarness) => void) => {
 				const h = createFanInHarness(ids.map((blockId, i) => ({ blockId, label: `p${i}` })));
@@ -1263,11 +1766,11 @@ describe("runMultiPaneWait", () => {
 				expect((r.output as string).length).toBeGreaterThan(30000);
 			}
 
-			const many = Array.from({ length: 20 }, (_, i) => `block:01a2-many${String(i).padStart(2, "0")}`);
-			const twenty = await run(many, (h) => {
+			const many = Array.from({ length: 16 }, (_, i) => `block:01a2-many${String(i).padStart(2, "0")}`);
+			const sixteen = await run(many, (h) => {
 				for (const id of many) h.settleWait(id, exitedWait(0));
 			});
-			for (const r of twenty) {
+			for (const r of sixteen) {
 				expect(r.output as string).toContain("[output truncated to last 4096 chars");
 				expect((r.output as string).length).toBeLessThan(4096 + 200);
 			}
@@ -1281,6 +1784,24 @@ describe("runMultiPaneWait", () => {
 			expect(closedRun[2]).toMatchObject({ outcome: "closed", closed: true });
 			expect(closedRun[2]).not.toHaveProperty("output");
 			expect(closedRun[0]?.output as string).toContain("[output truncated to last 32768 chars");
+		});
+
+		test("captures pane output at most six panes at a time", async () => {
+			const ids = Array.from({ length: 8 }, (_, i) => `block:01a2-conc${i}`);
+			const h = createFanInHarness(ids.map((blockId, i) => ({ blockId, label: `p${i}` })));
+			for (const id of ids) h.captureText[id] = "out\n";
+			const gate = Promise.withResolvers<void>();
+			h.controls.captureGate = gate.promise;
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, ids, { includeOutput: true }));
+			await flushAsync();
+			for (const id of ids) h.settleWait(id, exitedWait(0));
+			await flushAsync();
+			expect(h.controls.peakCaptures).toBe(6);
+
+			gate.resolve();
+			const report = okReport(await pending);
+			expect(resultsOf(report).map((r) => r.output)).toEqual(ids.map(() => "out"));
+			expect(h.controls.peakCaptures).toBe(6);
 		});
 
 		test("closeOn clean closes eligible owned panes and leaves failed, watched and timed-out panes open", async () => {
@@ -1302,7 +1823,9 @@ describe("runMultiPaneWait", () => {
 			h.fireTimeouts();
 			const report = okReport(await pending);
 
-			expect(h.closed.flat().sort()).toEqual([CMD_A, WORKER].sort());
+			// One `rex block close` for every eligible pane, not one per pane.
+			expect(h.closed).toEqual([[WORKER, CMD_A]]);
+			expect(h.closedNotified).toEqual([[WORKER, CMD_A]]);
 			expect(resultsOf(report).map((r) => [r.blockId, r.outcome, r.closed])).toEqual([
 				[WORKER, "status_done", true],
 				[WORKER2, "timed_out", false],
@@ -1326,7 +1849,7 @@ describe("runMultiPaneWait", () => {
 			exits.settleWait(CMD_A, exitedWait(0));
 			exits.settleWait(CMD_B, exitedWait(1));
 			okReport(await exitPending);
-			expect(exits.closed.flat().sort()).toEqual([CMD_A, CMD_B]);
+			expect(exits.closed).toEqual([[CMD_A, CMD_B]]);
 
 			const ready = createFanInHarness([
 				{ blockId: CMD_A, label: "api" },
@@ -1337,7 +1860,7 @@ describe("runMultiPaneWait", () => {
 			const readyReport = okReport(
 				await runMultiPaneWait(
 					ready.deps,
-					multiRequest(ready, [CMD_A, CMD_B], { waitFor: "port", closeOn: "any_exit" }),
+					multiRequest(ready, [CMD_A, CMD_B], { spec: { kind: "port" }, closeOn: "any_exit" }),
 				),
 			);
 			expect(resultsOf(readyReport).map((r) => [r.outcome, r.closed])).toEqual([
@@ -1348,7 +1871,7 @@ describe("runMultiPaneWait", () => {
 			expect(ready.registry.get(CMD_A)?.ports).toEqual([tcp(3000)]);
 		});
 
-		test("a failing wait is reported for that pane without crashing the batch", async () => {
+		test("a failing wait is reported for that pane without crashing the batch, and is counted as failed, not settled", async () => {
 			const h = createFanInHarness([
 				{ blockId: CMD_A, label: "build" },
 				{ blockId: CMD_B, label: "lint" },
@@ -1363,8 +1886,41 @@ describe("runMultiPaneWait", () => {
 				{ blockId: CMD_A, outcome: "error", error: "rex exploded", closed: false },
 				{ blockId: CMD_B, outcome: "exited", closed: true },
 			]);
+			expect(report.text).toContain("Waited on 2 panes (all): 1 settled, 1 failed.");
 			expect(report.text).toContain("failed: rex exploded");
+			expect(report.details).toMatchObject({
+				returnWhen: "all",
+				timedOut: false,
+				settledCount: 1,
+				failedCount: 1,
+				timedOutCount: 0,
+				totalCount: 2,
+			});
 			expect(h.closed).toEqual([[CMD_B]]);
+		});
+
+		test("the header counts settled, failed, and timed-out panes separately", async () => {
+			const h = createFanInHarness([
+				{ blockId: CMD_A, label: "build" },
+				{ blockId: CMD_B, label: "lint" },
+				{ blockId: WORKER, label: "agent", workerMode: "interactive" },
+			]);
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, [CMD_A, CMD_B, WORKER]));
+			await flushAsync();
+			h.settleWait(CMD_A, { ok: false, error: "rex exploded" });
+			h.settleWait(CMD_B, exitedWait(0));
+			await flushAsync();
+			h.fireTimeouts();
+			const report = okReport(await pending);
+
+			expect(report.text).toContain("Waited on 3 panes (all): 1 settled, 1 failed, 1 timed out after 120s.");
+			expect(report.details).toMatchObject({
+				timedOut: true,
+				settledCount: 1,
+				failedCount: 1,
+				timedOutCount: 1,
+				totalCount: 3,
+			});
 		});
 
 		test("panes that already exited need no session and report alreadyExited", async () => {
@@ -1384,9 +1940,89 @@ describe("runMultiPaneWait", () => {
 				{ blockId: CMD_B, exitHandled: false },
 			]);
 		});
+
+		test("clean owned exits close in one batched call and every closed pane is announced once", async () => {
+			const h = createFanInHarness([
+				{ blockId: CMD_A, label: "build" },
+				{ blockId: CMD_B, label: "lint" },
+			]);
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, [CMD_A, CMD_B], { closeOn: "clean" }));
+			await flushAsync();
+			h.settleWait(CMD_A, exitedWait(0));
+			h.settleWait(CMD_B, exitedWait(0));
+			const report = okReport(await pending);
+
+			expect(h.closed).toEqual([[CMD_A, CMD_B]]);
+			expect(h.closedNotified).toEqual([[CMD_A, CMD_B]]);
+			expect(resultsOf(report)).toMatchObject([
+				{ blockId: CMD_A, outcome: "exited", closed: true },
+				{ blockId: CMD_B, outcome: "exited", closed: true },
+			]);
+			expect(h.registry.has(CMD_A)).toBe(false);
+			expect(h.registry.has(CMD_B)).toBe(false);
+			// Each pane is re-suppressed just for the close, so the watcher does not announce it as news.
+			expect(h.suppressed.map((s) => s.blockId)).toEqual([CMD_A, CMD_B, CMD_A, CMD_B]);
+			expect(h.released.slice(2)).toEqual([
+				{ blockId: CMD_A, exitHandled: undefined },
+				{ blockId: CMD_B, exitHandled: undefined },
+			]);
+		});
+
+		test("when the batched close fails, each pane is retried alone and only a pane that still fails gets a warning", async () => {
+			const h = createFanInHarness([
+				{ blockId: CMD_A, label: "build" },
+				{ blockId: CMD_B, label: "lint" },
+			]);
+			h.controls.closeError = (ids) => {
+				if (ids.length > 1) return "block gone";
+				return ids[0] === CMD_B ? "no such block" : undefined;
+			};
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, [CMD_A, CMD_B], { closeOn: "clean" }));
+			await flushAsync();
+			h.settleWait(CMD_A, exitedWait(0));
+			h.settleWait(CMD_B, exitedWait(0));
+			const report = okReport(await pending);
+
+			expect(h.closed).toEqual([[CMD_A, CMD_B], [CMD_A], [CMD_B]]);
+			const [first, second] = resultsOf(report);
+			expect(first).toMatchObject({ blockId: CMD_A, closed: true });
+			expect(first).not.toHaveProperty("closeWarning");
+			expect(second).toMatchObject({ blockId: CMD_B, closed: false });
+			expect(second!.closeWarning).toBe("Could not auto-close pane (no such block); pane remains tracked.");
+			expect(report.text.match(/warning:/g)).toHaveLength(1);
+			expect(h.registry.has(CMD_A)).toBe(false);
+			expect(h.registry.has(CMD_B)).toBe(true);
+			expect(h.closedNotified).toEqual([[CMD_A]]);
+		});
+
+		test("a sinceLastRead pattern match records the cursor after the matched line even without includeOutput", async () => {
+			const h = createFanInHarness([
+				{ blockId: CMD_A, label: "build" },
+				{ blockId: CMD_B, label: "lint" },
+			]);
+			const lines = ["old", "Build complete", "after"];
+			h.captureText[CMD_A] = `${lines.join("\n")}\n`;
+			h.captureText[CMD_B] = "Build complete\n";
+			h.registry.recordReadCursor(CMD_A, cursorOf("old\n"));
+			const report = okReport(
+				await runMultiPaneWait(
+					h.deps,
+					multiRequest(h, [CMD_A, CMD_B], { spec: patternCondition(compile("Build complete"), true) }),
+				),
+			);
+
+			expect(resultsOf(report)).toMatchObject([
+				{ blockId: CMD_A, outcome: "pattern_matched", cursor: "found" },
+				{ blockId: CMD_B, outcome: "pattern_matched", cursor: "none" },
+			]);
+			expect(resultsOf(report)[0]).not.toHaveProperty("output");
+			expect(h.registry.get(CMD_A)?.readCursor).toEqual(cursorFromLines(lines, false, 2));
+			expect(h.registry.get(CMD_B)?.readCursor).toEqual(cursorOf("Build complete\n"));
+			expect(report.text).toContain("note: the pane had no read cursor");
+		});
 	});
 
-	describe("waitMode any", () => {
+	describe("returnWhen any", () => {
 		test("returns on the first settled pane, aborts the rest, and lists the remaining panes", async () => {
 			const h = createFanInHarness([
 				{ blockId: WORKER, label: "agent", workerMode: "interactive" },
@@ -1397,14 +2033,18 @@ describe("runMultiPaneWait", () => {
 			h.captureText[CMD_A] = "should not be read\n";
 			const pending = runMultiPaneWait(
 				h.deps,
-				multiRequest(h, [WORKER, CMD_A, CMD_B], { waitMode: "any", stopOnBlocked: true, includeOutput: true }),
+				multiRequest(h, [WORKER, CMD_A, CMD_B], {
+					returnWhen: "any",
+					spec: { kind: "auto", stopOnBlocked: true },
+					includeOutput: true,
+				}),
 			);
 			await flushAsync();
 			h.emit(WORKER, statusEvent(WORKER, "blocked"));
 			const report = okReport(await pending);
 
 			expect(report.details).toMatchObject({
-				waitMode: "any",
+				returnWhen: "any",
 				timedOut: false,
 				winnerBlockId: WORKER,
 				settledCount: 1,
@@ -1433,7 +2073,7 @@ describe("runMultiPaneWait", () => {
 				{ blockId: CMD_A, exitHandled: false },
 				{ blockId: CMD_B, exitHandled: false },
 			]);
-			expect(h.registry.get(WORKER)?.readCursor).toEqual(buildReadCursor({ text: "needs approval\n" }));
+			expect(h.registry.get(WORKER)?.readCursor).toEqual(cursorOf("needs approval\n"));
 			expect(h.registry.get(CMD_A)?.readCursor).toBeUndefined();
 		});
 
@@ -1444,7 +2084,7 @@ describe("runMultiPaneWait", () => {
 			]);
 			const pending = runMultiPaneWait(
 				h.deps,
-				multiRequest(h, [CMD_A, CMD_B], { waitMode: "any", closeOn: "clean" }),
+				multiRequest(h, [CMD_A, CMD_B], { returnWhen: "any", closeOn: "clean" }),
 			);
 			await flushAsync();
 			h.settleWait(CMD_B, exitedWait(0));
@@ -1472,7 +2112,7 @@ describe("runMultiPaneWait", () => {
 				{ blockId: CMD_A, label: "build" },
 				{ blockId: CMD_B, label: "lint" },
 			]);
-			const pending = runMultiPaneWait(h.deps, multiRequest(h, [WORKER, CMD_A, CMD_B], { waitMode: "any" }));
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, [WORKER, CMD_A, CMD_B], { returnWhen: "any" }));
 			await flushAsync();
 			h.registry.remove(CMD_A);
 			h.emit(WORKER, statusEvent(WORKER, "done"));
@@ -1491,7 +2131,7 @@ describe("runMultiPaneWait", () => {
 				{ blockId: CMD_A, label: "build" },
 				{ blockId: CMD_B, label: "lint" },
 			]);
-			const timedPending = runMultiPaneWait(timed.deps, multiRequest(timed, [CMD_A, CMD_B], { waitMode: "any" }));
+			const timedPending = runMultiPaneWait(timed.deps, multiRequest(timed, [CMD_A, CMD_B], { returnWhen: "any" }));
 			await flushAsync();
 			timed.registry.remove(CMD_B);
 			timed.settleWait(CMD_A, { ok: true, outcome: "timed_out" });
@@ -1514,7 +2154,7 @@ describe("runMultiPaneWait", () => {
 			const report = okReport(
 				await runMultiPaneWait(
 					h.deps,
-					multiRequest(h, [CMD_A, CMD_B], { waitMode: "any", waitFor: "port", closeOn: "any_exit" }),
+					multiRequest(h, [CMD_A, CMD_B], { returnWhen: "any", spec: { kind: "port" }, closeOn: "any_exit" }),
 				),
 			);
 			expect(report.details).toMatchObject({ winnerBlockId: CMD_B, settledCount: 1 });
@@ -1531,7 +2171,7 @@ describe("runMultiPaneWait", () => {
 				{ blockId: CMD_A, label: "build" },
 				{ blockId: CMD_B, label: "lint" },
 			]);
-			const pending = runMultiPaneWait(h.deps, multiRequest(h, [CMD_A, CMD_B], { waitMode: "any" }));
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, [CMD_A, CMD_B], { returnWhen: "any" }));
 			await flushAsync();
 			h.settleWait(CMD_A, { ok: false, error: "rex exploded" });
 			const report = okReport(await pending);
@@ -1544,7 +2184,7 @@ describe("runMultiPaneWait", () => {
 				{ blockId: WORKER, label: "agent", workerMode: "interactive" },
 				{ blockId: CMD_A, label: "build" },
 			]);
-			const pending = runMultiPaneWait(h.deps, multiRequest(h, [WORKER, CMD_A], { waitMode: "any" }));
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, [WORKER, CMD_A], { returnWhen: "any" }));
 			await flushAsync();
 			h.emit(WORKER, statusEvent(WORKER, "working"));
 			h.registry.recordProgramStatus(WORKER, { state: "working" }, 1, { suppressUnread: true });
@@ -1552,7 +2192,7 @@ describe("runMultiPaneWait", () => {
 			h.settleWait(CMD_A, { ok: true, outcome: "timed_out" });
 			const report = okReport(await pending);
 
-			expect(report.details).toMatchObject({ waitMode: "any", timedOut: true, settledCount: 0, totalCount: 2 });
+			expect(report.details).toMatchObject({ returnWhen: "any", timedOut: true, settledCount: 0, totalCount: 2 });
 			expect(report.details).not.toHaveProperty("winnerBlockId");
 			expect(resultsOf(report)).toMatchObject([
 				{ blockId: WORKER, outcome: "timed_out", state: "running", status: { state: "working" } },
@@ -1564,10 +2204,65 @@ describe("runMultiPaneWait", () => {
 			expect(h.liveListeners()).toBe(0);
 			expect(h.closed).toEqual([]);
 		});
+
+		test("reports every pane that had already finished, winner first, instead of calling them pending", async () => {
+			const h = createFanInHarness([
+				{ blockId: CMD_A, label: "build" },
+				{ blockId: CMD_B, label: "lint", exited: 0 },
+				{ blockId: WORKER2, label: "docs", exited: 3 },
+			]);
+			const report = okReport(
+				await runMultiPaneWait(
+					h.deps,
+					multiRequest(h, [CMD_A, CMD_B, WORKER2], { returnWhen: "any", spec: { kind: "exit" } }),
+				),
+			);
+
+			expect(report.details).toMatchObject({
+				returnWhen: "any",
+				timedOut: false,
+				winnerBlockId: CMD_B,
+				settledCount: 2,
+				totalCount: 3,
+			});
+			expect(resultsOf(report)).toMatchObject([
+				{ blockId: CMD_A, outcome: "pending", state: "running" },
+				{ blockId: CMD_B, outcome: "exited", exitCode: 0, alreadyExited: true },
+				{ blockId: WORKER2, outcome: "exited", exitCode: 3, alreadyExited: true },
+			]);
+			expect(report.text.indexOf("already exited with code 0")).toBeGreaterThan(-1);
+			expect(report.text.indexOf("already exited with code 0")).toBeLessThan(
+				report.text.indexOf("already exited with code 3"),
+			);
+			const remaining = report.text.split("Remaining panes:")[1] ?? "";
+			expect(remaining).toContain("build [cmda01]");
+			expect(remaining).not.toContain("lint");
+			expect(remaining).not.toContain("docs");
+		});
+
+		test("an exit found by the start probe settles the wait, is recorded, and is marked handled", async () => {
+			const h = createFanInHarness([
+				{ blockId: CMD_A, label: "api" },
+				{ blockId: CMD_B, label: "web" },
+			]);
+			h.processResults[CMD_B] = exitedProcess(4, "boom");
+			const report = okReport(
+				await runMultiPaneWait(
+					h.deps,
+					multiRequest(h, [CMD_A, CMD_B], { returnWhen: "any", spec: { kind: "port" } }),
+				),
+			);
+
+			expect(report.details).toMatchObject({ winnerBlockId: CMD_B, settledCount: 1 });
+			expect(resultsOf(report)[1]).toMatchObject({ outcome: "exited", exitCode: 4, alreadyExited: false });
+			expect(h.registry.get(CMD_B)).toMatchObject({ state: "exited", lastExit: { exitCode: 4, error: "boom" } });
+			expect(h.released[0]).toEqual({ blockId: CMD_B, exitHandled: true });
+			expect(h.liveListeners()).toBe(0);
+		});
 	});
 
 	test("an outer abort unwinds every target in both modes and releases all suppressions and listeners", async () => {
-		for (const waitMode of ["all", "any"] as const) {
+		for (const returnWhen of ["all", "any"] as const) {
 			const h = createFanInHarness([
 				{ blockId: WORKER, label: "agent", workerMode: "interactive" },
 				{ blockId: CMD_A, label: "build" },
@@ -1575,7 +2270,7 @@ describe("runMultiPaneWait", () => {
 			const controller = new AbortController();
 			const pending = runMultiPaneWait(
 				h.deps,
-				multiRequest(h, [WORKER, CMD_A], { waitMode, signal: controller.signal, includeOutput: true }),
+				multiRequest(h, [WORKER, CMD_A], { returnWhen, signal: controller.signal, includeOutput: true }),
 			);
 			await flushAsync();
 			expect(h.liveListeners()).toBe(1);
@@ -1597,7 +2292,7 @@ describe("runMultiPaneWait", () => {
 		controller.abort();
 		const report = await runMultiPaneWait(
 			h.deps,
-			multiRequest(h, [CMD_A], { waitMode: "any", signal: controller.signal }),
+			multiRequest(h, [CMD_A], { returnWhen: "any", signal: controller.signal }),
 		);
 		expect(report).toEqual({ ok: false, error: "rex_pane wait aborted." });
 		expect(h.suppressed.length).toBe(h.released.length);
