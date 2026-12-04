@@ -2,11 +2,14 @@ import { isValidPaneSpawnPlacement, type PaneSpawnPlacement } from "./config.ts"
 import {
 	REX_TERMINAL_CREATOR,
 	asRecord,
+	isValidRexBlock,
+	isValidRexHost,
 	type RexBlockInfo,
 	type RexClient,
 	type RexForegroundProcess,
 	type RexListeningPort,
 	type RexProgramStatus,
+	type RexServerScope,
 } from "./rex.ts";
 import { describeProgramStatus, formatProgramState, normalizeProgramState } from "./program-status.ts";
 import type { PaneReadCursor } from "./pane-output.ts";
@@ -70,6 +73,10 @@ export interface PaneEntry {
 	readonly placement: PanePlacement;
 	readonly command?: readonly string[];
 	readonly cwd?: string;
+	/** Rex host the pane runs on; absent for panes in the local OMP session. */
+	readonly host?: string;
+	/** Session on `host` that holds the pane; only ever set together with `host`. */
+	readonly sessionId?: string;
 	readonly createdAt: number;
 	readonly state: "running" | "exited";
 	readonly lastExit?: PaneExitInfo;
@@ -93,6 +100,9 @@ export interface PersistedPaneItemV1 {
 	readonly placement: PanePlacement;
 	readonly command?: readonly string[];
 	readonly cwd?: string;
+	/** Remote panes only; local panes omit both so their persisted shape never changes. */
+	readonly host?: string;
+	readonly sessionId?: string;
 	readonly createdAt: number;
 }
 
@@ -115,6 +125,9 @@ export interface AddOwnedPaneInput {
 	readonly workerMode?: WorkerMode;
 	readonly command?: readonly string[];
 	readonly cwd?: string;
+	/** Where a remote pane lives; `sessionId` only counts together with `host`. */
+	readonly host?: string;
+	readonly sessionId?: string;
 	readonly wakeOnFail?: boolean;
 	readonly createdAt: number;
 }
@@ -125,12 +138,20 @@ export interface UpsertWatchedPaneInput {
 	readonly writable?: boolean;
 	readonly wakeOnFail?: boolean;
 	readonly cwd?: string;
+	/** Where a remote pane lives; `sessionId` only counts together with `host`. */
+	readonly host?: string;
+	readonly sessionId?: string;
 	readonly createdAt: number;
 }
 
 export interface ReconcileResult {
 	readonly restored: string[];
 	readonly pruned: string[];
+	/**
+	 * Persisted panes of remote hosts. A local reconcile can say nothing about them, so it neither
+	 * restores nor prunes them; hand them to `reconcileRemoteGroup` once their host answers.
+	 */
+	readonly pendingRemote: readonly PersistedPaneItemV1[];
 }
 
 export interface PaneRegistry {
@@ -166,11 +187,28 @@ export interface PaneRegistry {
 	recordReadCursor(blockId: string, cursor: PaneReadCursor): void;
 	drainUnreadEvents(): readonly DrainedPaneEvent[];
 	toPersistedEntry(sessionId: string): PersistedPanesEntryV1;
+	/**
+	 * Restores and prunes the persisted panes of the local session. Remote panes are neither
+	 * restored nor pruned here: they come back in `pendingRemote` for `reconcileRemoteGroup`.
+	 * Without `preserveExisting` the whole registry is replaced, remote entries included.
+	 */
 	reconcileFromPersisted(
 		persisted: PersistedPanesEntryV1,
 		liveBlocks: readonly RexBlockInfo[],
 		options?: { readonly preserveExisting?: boolean },
 	): ReconcileResult;
+	/**
+	 * Restores and prunes the persisted panes of one remote `(host, sessionId)` against the blocks
+	 * that session lists. Items of other hosts or sessions are ignored; without `preserveExisting`
+	 * the entries tracked for that group are replaced, and nobody else's are touched.
+	 */
+	reconcileRemoteGroup(
+		items: readonly PersistedPaneItemV1[],
+		host: string,
+		sessionId: string,
+		liveBlocks: readonly RexBlockInfo[],
+		options?: { readonly preserveExisting?: boolean },
+	): { readonly restored: string[]; readonly pruned: string[] };
 }
 export function shortBlockId(blockId: string): string {
 	const cleaned = blockId.replace(/^block:/, "");
@@ -180,6 +218,8 @@ export function shortBlockId(blockId: string): string {
 export function formatPaneRef(label: string, blockId: string): string {
 	return `"${label}" [${shortBlockId(blockId)}]`;
 }
+
+const MAX_HOST_DISPLAY_CHARS = 128;
 
 export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
 	const roleTag =
@@ -197,7 +237,9 @@ export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
 		entry.ports.length > 0
 			? `, ports: ${entry.ports.map((p) => `${p.address}:${p.port}`).join(", ")}`
 			: "";
-	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${roleTag}, ${mode}${wake}, ${state}${statusTag}${ports})`;
+	const hostTag =
+		entry.host !== undefined ? `, host=${sanitizeSingleLine(entry.host, MAX_HOST_DISPLAY_CHARS)}` : "";
+	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${roleTag}, ${mode}${wake}, ${state}${statusTag}${ports}${hostTag})`;
 }
 
 export function getUntrackedSiblingTerminals(
@@ -261,6 +303,11 @@ export function resolveBlockTarget<T extends { readonly blockId: string; readonl
 	return { ok: false, reason: "not_found", error: notFoundError(trimmed) };
 }
 
+/** The `-S` scope that routes Rex calls for a pane to its host; absent for panes in the local session. */
+export function paneServerScope(entry: Pick<PaneEntry, "host"> | undefined): RexServerScope | undefined {
+	return entry?.host !== undefined ? { server: entry.host } : undefined;
+}
+
 export async function refreshPaneMetadata(
 	rex: Pick<RexClient, "queryBlockProcess" | "queryBlockPorts">,
 	registry: PaneRegistry,
@@ -268,9 +315,10 @@ export async function refreshPaneMetadata(
 	at: number,
 	signal?: AbortSignal,
 ): Promise<void> {
+	const scope = paneServerScope(registry.get(blockId));
 	const [procRes, portsRes] = await Promise.all([
-		rex.queryBlockProcess(blockId, signal),
-		rex.queryBlockPorts(blockId, signal),
+		rex.queryBlockProcess(blockId, signal, scope),
+		rex.queryBlockPorts(blockId, signal, scope),
 	]);
 	if (procRes.ok) {
 		registry.recordForeground(blockId, procRes.foreground, at);
@@ -295,6 +343,37 @@ function appendBoundedEvent(
 	return next.slice(next.length - MAX_UNREAD_EVENTS_PER_PANE);
 }
 
+/** `host`/`sessionId` of a remote pane. Local panes carry neither, so their persisted shape never changes. */
+function remoteLocation(
+	host: string | undefined,
+	sessionId: string | undefined,
+): { readonly host?: string; readonly sessionId?: string } {
+	if (host === undefined) return {};
+	return sessionId === undefined ? { host } : { host, sessionId };
+}
+
+/** The entry a persisted pane comes back as: running again, with fresh runtime state. */
+function restoredEntry(item: PersistedPaneItemV1, live: RexBlockInfo): PaneEntry {
+	return {
+		blockId: item.blockId,
+		label: live.label || item.label || shortBlockId(item.blockId),
+		role: item.role,
+		...(item.role === "owned" && isValidWorkerMode(item.workerMode)
+			? { workerMode: item.workerMode }
+			: {}),
+		writable: item.role === "owned" ? true : item.writable,
+		wakeOnFail: item.wakeOnFail,
+		placement: item.placement,
+		...(item.command ? { command: [...item.command] } : {}),
+		...(item.cwd ? { cwd: item.cwd } : {}),
+		...remoteLocation(item.host, item.sessionId),
+		createdAt: item.createdAt,
+		state: "running",
+		ports: [],
+		unreadEvents: [],
+	};
+}
+
 export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 	const entries = new Map<string, PaneEntry>();
 	let orphanedEvents: DrainedPaneEvent[] = [];
@@ -312,6 +391,35 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			orphanedEvents = orphanedEvents.slice(orphanedEvents.length - MAX_ORPHANED_EVENTS);
 		}
 	}
+
+	/** Restores persisted panes that `liveBlocks` still lists and reports the rest as pruned. */
+	function reconcileItems(
+		items: readonly PersistedPaneItemV1[],
+		liveBlocks: readonly RexBlockInfo[],
+		preserveExisting: boolean,
+	): { readonly restored: string[]; readonly pruned: string[] } {
+		const liveMap = new Map<string, RexBlockInfo>(liveBlocks.map((b) => [b.blockId, b]));
+		const restored: string[] = [];
+		const pruned: string[] = [];
+		for (const item of items) {
+			if (selfBlockId && item.blockId === selfBlockId) {
+				pruned.push(item.blockId);
+				continue;
+			}
+			const live = liveMap.get(item.blockId);
+			if (!live) {
+				pruned.push(item.blockId);
+				continue;
+			}
+			if (preserveExisting && entries.has(item.blockId)) {
+				continue;
+			}
+			entries.set(item.blockId, restoredEntry(item, live));
+			restored.push(item.blockId);
+		}
+		return { restored, pruned };
+	}
+
 	return {
 		list(): readonly PaneEntry[] {
 			return [...entries.values()];
@@ -341,6 +449,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				placement: input.placement,
 				...(input.command ? { command: [...input.command] } : {}),
 				...(input.cwd ? { cwd: input.cwd } : {}),
+				...remoteLocation(input.host, input.sessionId),
 				createdAt: input.createdAt,
 				state: "running",
 				ports: [],
@@ -370,6 +479,9 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				wakeOnFail: input.wakeOnFail ?? prev?.wakeOnFail ?? false,
 				placement: "existing",
 				...(input.cwd ?? prev?.cwd ? { cwd: input.cwd ?? prev?.cwd } : {}),
+				...(input.host !== undefined
+					? remoteLocation(input.host, input.sessionId)
+					: remoteLocation(prev?.host, prev?.sessionId)),
 				createdAt: prev?.createdAt ?? input.createdAt,
 				state: prev?.state ?? "running",
 				lastExit: prev?.lastExit,
@@ -588,6 +700,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 					placement: entry.placement,
 					...(entry.command ? { command: [...entry.command] } : {}),
 					...(entry.cwd ? { cwd: entry.cwd } : {}),
+					...remoteLocation(entry.host, entry.sessionId),
 					createdAt: entry.createdAt,
 				});
 			}
@@ -599,49 +712,48 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			liveBlocks: readonly RexBlockInfo[],
 			options?: { readonly preserveExisting?: boolean },
 		): ReconcileResult {
-			const liveMap = new Map<string, RexBlockInfo>(liveBlocks.map((b) => [b.blockId, b]));
-			if (!options?.preserveExisting) {
+			const preserveExisting = options?.preserveExisting === true;
+			if (!preserveExisting) {
 				entries.clear();
 				orphanedEvents = [];
 			}
-			const restored: string[] = [];
-			const pruned: string[] = [];
-
+			const local: PersistedPaneItemV1[] = [];
+			const pendingRemote: PersistedPaneItemV1[] = [];
 			for (const item of persisted.panes) {
-				if (selfBlockId && item.blockId === selfBlockId) {
-					pruned.push(item.blockId);
-					continue;
-				}
-				const live = liveMap.get(item.blockId);
-				if (!live) {
-					pruned.push(item.blockId);
-					continue;
-				}
-				if (options?.preserveExisting && entries.has(item.blockId)) {
-					continue;
-				}
-				entries.set(item.blockId, {
-					blockId: item.blockId,
-					label: live.label || item.label || shortBlockId(item.blockId),
-					role: item.role,
-					...(item.role === "owned" && isValidWorkerMode(item.workerMode)
-						? { workerMode: item.workerMode }
-						: {}),
-					writable: item.role === "owned" ? true : item.writable,
-					wakeOnFail: item.wakeOnFail,
-					placement: item.placement,
-					...(item.command ? { command: [...item.command] } : {}),
-					...(item.cwd ? { cwd: item.cwd } : {}),
-					createdAt: item.createdAt,
-					state: "running",
-					ports: [],
-					unreadEvents: [],
-				});
-				restored.push(item.blockId);
+				if (item.host === undefined) local.push(item);
+				else if (item.sessionId !== undefined) pendingRemote.push(item);
 			}
-			return { restored, pruned };
+			return { ...reconcileItems(local, liveBlocks, preserveExisting), pendingRemote };
+		},
+
+		reconcileRemoteGroup(
+			items: readonly PersistedPaneItemV1[],
+			host: string,
+			sessionId: string,
+			liveBlocks: readonly RexBlockInfo[],
+			options?: { readonly preserveExisting?: boolean },
+		): { readonly restored: string[]; readonly pruned: string[] } {
+			const preserveExisting = options?.preserveExisting === true;
+			if (!preserveExisting) {
+				for (const [blockId, entry] of entries) {
+					if (entry.host === host && entry.sessionId === sessionId) entries.delete(blockId);
+				}
+			}
+			const group = items.filter((item) => item.host === host && item.sessionId === sessionId);
+			return reconcileItems(group, liveBlocks, preserveExisting);
 		},
 	};
+}
+
+/** Where a persisted pane lives: a valid host with its session, or neither. Anything else is corrupt. */
+function parsePersistedLocation(
+	rec: Record<string, unknown>,
+): { readonly host?: string; readonly sessionId?: string } | null {
+	if (rec.host === undefined && rec.sessionId === undefined) return {};
+	if (isValidRexHost(rec.host) && typeof rec.sessionId === "string" && isValidRexBlock(rec.sessionId)) {
+		return { host: rec.host, sessionId: rec.sessionId };
+	}
+	return null;
 }
 
 function parsePersistedPaneItem(raw: unknown): PersistedPaneItemV1 | null {
@@ -649,6 +761,8 @@ function parsePersistedPaneItem(raw: unknown): PersistedPaneItemV1 | null {
 	if (!rec) return null;
 	if (typeof rec.blockId !== "string" || rec.blockId.length === 0) return null;
 	if (rec.role !== "owned" && rec.role !== "watched") return null;
+	const location = parsePersistedLocation(rec);
+	if (!location) return null;
 	const placement: PanePlacement =
 		rec.placement === "existing" || isValidPaneSpawnPlacement(rec.placement)
 			? rec.placement
@@ -665,6 +779,7 @@ function parsePersistedPaneItem(raw: unknown): PersistedPaneItemV1 | null {
 		placement,
 		...(Array.isArray(rec.command) ? { command: rec.command.map(String) } : {}),
 		...(typeof rec.cwd === "string" ? { cwd: rec.cwd } : {}),
+		...location,
 		createdAt: typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0,
 	};
 }

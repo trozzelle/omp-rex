@@ -1,10 +1,12 @@
 import { REX_PROBE_CONCURRENCY, mapBounded } from "./concurrency.ts";
 import { cursorFromLines, formatPaneLines, normalizeCaptureLines } from "./pane-output.ts";
-import { formatPaneRef, type PaneEntry, type PaneRegistry } from "./pane-registry.ts";
+import { formatPaneRef, paneServerScope, type PaneEntry, type PaneRegistry } from "./pane-registry.ts";
 import {
 	isAlreadyExited,
 	needsSession,
+	remoteSessionError,
 	runWaitCondition,
+	waitSessionFor,
 	type PaneWaitResult,
 	type PaneWaitTimers,
 	type WaitCondition,
@@ -17,7 +19,7 @@ import {
 	patternCursorState,
 } from "./pane-wait-report.ts";
 import type { ReleaseBlockSuppression, SuppressBlockEventsOptions } from "./pane-watcher.ts";
-import type { RexClient } from "./rex.ts";
+import type { RexClient, RexServerScope } from "./rex.ts";
 
 export interface PaneWaitDeps extends WaitPrimitiveDeps {
 	readonly rex: WaitPrimitiveDeps["rex"] & Pick<RexClient, "closeBlocks">;
@@ -53,8 +55,9 @@ export async function captureBoundedTail(
 	signal?: AbortSignal,
 	maxChars?: number,
 	onCaptured?: (lines: readonly string[], truncated: boolean) => void,
+	scope?: RexServerScope,
 ): Promise<string> {
-	const captured = await rex.captureBlock(blockId, signal);
+	const captured = await rex.captureBlock(blockId, signal, scope);
 	if (!captured.ok) return "";
 	const lines = normalizeCaptureLines(captured.text);
 	onCaptured?.(lines, captured.truncated === true);
@@ -112,28 +115,49 @@ export function recordMatchCursor(deps: Pick<PaneWaitDeps, "registry">, blockId:
 }
 
 /**
- * Closes owned panes with one `rex block close`. When a batch of several fails (one block may
- * already be gone), each pane is closed on its own so the rest still close. Returns a warning for
- * every pane left open.
+ * Closes owned panes with one `rex block close` per host: a close addresses a single Rex server.
+ * When a batch of several fails (one block may already be gone), each pane of that host is closed
+ * on its own so the rest still close. Returns a warning for every pane left open.
  */
 export async function closeOwnedPanes(
 	deps: Pick<PaneWaitDeps, "rex" | "registry" | "onBlocksClosed" | "onRegistryChanged">,
-	blockIds: readonly string[],
+	panes: readonly Pick<PaneEntry, "blockId" | "host">[],
 	subject: string,
 ): Promise<ReadonlyMap<string, string>> {
 	const warnings = new Map<string, string>();
-	if (blockIds.length === 0) return warnings;
+	const blockIdsByHost = new Map<string | undefined, string[]>();
+	for (const { blockId, host } of panes) {
+		const blockIds = blockIdsByHost.get(host);
+		if (blockIds) blockIds.push(blockId);
+		else blockIdsByHost.set(host, [blockId]);
+	}
+	await Promise.all(
+		[...blockIdsByHost].map(([host, blockIds]) => closeHostPanes(deps, host, blockIds, subject, warnings)),
+	);
+	return warnings;
+}
+
+async function closeHostPanes(
+	deps: Pick<PaneWaitDeps, "rex" | "registry" | "onBlocksClosed" | "onRegistryChanged">,
+	host: string | undefined,
+	blockIds: readonly string[],
+	subject: string,
+	warnings: Map<string, string>,
+): Promise<void> {
+	const scope = paneServerScope({ host });
 	const warn = (blockId: string, error: string): void => {
 		warnings.set(blockId, `Could not auto-close ${subject} (${error}); pane remains tracked.`);
 	};
 	let closedIds: readonly string[] = blockIds;
-	const batch = await deps.rex.closeBlocks(blockIds);
+	const batch = await deps.rex.closeBlocks(blockIds, undefined, undefined, scope);
 	if (!batch.ok) {
 		if (blockIds.length === 1) {
 			warn(blockIds[0]!, batch.error);
 			closedIds = [];
 		} else {
-			const singles = await mapBounded(blockIds, REX_PROBE_CONCURRENCY, (id) => deps.rex.closeBlocks([id]));
+			const singles = await mapBounded(blockIds, REX_PROBE_CONCURRENCY, (id) =>
+				deps.rex.closeBlocks([id], undefined, undefined, scope),
+			);
 			closedIds = blockIds.filter((id, i) => {
 				const res = singles[i];
 				if (res?.ok) return true;
@@ -147,7 +171,6 @@ export async function closeOwnedPanes(
 		deps.onBlocksClosed?.(closedIds);
 		deps.onRegistryChanged();
 	}
-	return warnings;
 }
 
 /** Owned panes close after a clean finish (exit 0 or status=done), or after any exit with `any_exit`. Ready outcomes never close. */
@@ -166,8 +189,14 @@ export async function captureWaitOutput(
 	maxChars?: number,
 ): Promise<string> {
 	if (!options.includeOutput || result.outcome === "closed") return "";
-	return captureBoundedTail(deps.rex, entry.blockId, options.maxLines, options.signal, maxChars, (lines, truncated) =>
-		deps.registry.recordReadCursor(entry.blockId, cursorFromLines(lines, truncated)),
+	return captureBoundedTail(
+		deps.rex,
+		entry.blockId,
+		options.maxLines,
+		options.signal,
+		maxChars,
+		(lines, truncated) => deps.registry.recordReadCursor(entry.blockId, cursorFromLines(lines, truncated)),
+		paneServerScope(entry),
 	);
 }
 
@@ -188,7 +217,10 @@ export function waitHandledExit(result: PaneWaitResult): boolean {
 export interface PaneWaitRequest {
 	readonly action: "spawn" | "wait" | "worker" | "handoff";
 	readonly entry: PaneEntry;
-	/** Known session; resolved through deps.resolveSessionId when absent (exit and status waits only). */
+	/**
+	 * Known local session; resolved through deps.resolveSessionId when absent (exit and status waits
+	 * only). A pane on a remote host always waits in its own session.
+	 */
 	readonly sessionId?: string;
 	readonly condition: WaitCondition;
 	readonly timeoutSeconds: number;
@@ -227,7 +259,9 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 	const abortError = abortErrorFor(request.action, paneRef);
 	const alreadyExited = isAlreadyExited(entry);
 
-	let sessionId = request.sessionId;
+	const missingSession = remoteSessionError(entry, condition);
+	if (missingSession) return { ok: false, error: missingSession };
+	let sessionId = waitSessionFor(entry, request.sessionId);
 	if (!sessionId && needsSession(entry, condition)) {
 		const resolved = await deps.resolveSessionId();
 		if (signal?.aborted) return { ok: false, error: `rex_pane ${request.action} aborted.` };
@@ -274,7 +308,7 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 		let closed = result.outcome === "closed";
 		let closeWarning: string | undefined;
 		if (autoClose) {
-			closeWarning = (await closeOwnedPanes(deps, [entry.blockId], subject.toLowerCase())).get(entry.blockId);
+			closeWarning = (await closeOwnedPanes(deps, [entry], subject.toLowerCase())).get(entry.blockId);
 			closed = closeWarning === undefined;
 		}
 

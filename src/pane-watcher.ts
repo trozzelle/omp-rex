@@ -1,4 +1,10 @@
-import { formatPaneRef, shortBlockId, type PaneRegistry, type PaneRole } from "./pane-registry.ts";
+import {
+	formatPaneRef,
+	paneServerScope,
+	shortBlockId,
+	type PaneRegistry,
+	type PaneRole,
+} from "./pane-registry.ts";
 import { describeProgramStatus, formatStatusDetail, normalizeProgramState } from "./program-status.ts";
 import {
 	parseSessionEventLine,
@@ -34,6 +40,7 @@ export interface PaneWatcherDeps {
 	readonly wake: (payload: PaneWakePayload) => void;
 	readonly persist: () => void;
 	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
+	/** Blocks of the local session, listed when its stream reconnects; remote listings are never reported. */
 	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
 	/** Fires when the watcher status transitions or a tracked pane's state mutates. */
 	readonly onStateChanged?: () => void;
@@ -65,10 +72,21 @@ export type BlockStreamEvent =
 
 export type BlockEventListener = (event: BlockStreamEvent) => void;
 
+/**
+ * Where a subscribed block lives when the registry cannot say (an untracked block). Together the
+ * fields name a session on a remote host; without them the block belongs to the local session.
+ */
+export interface BlockEventScope {
+	readonly host?: string;
+	readonly sessionId?: string;
+}
+
 export interface PaneWatcher {
 	sync(): void;
 	stop(): void;
+	/** `reconnecting` while any stream reconnects, else `running` while any stream runs. */
 	status(): WatcherStatus;
+	/** Sets the local session; panes on remote hosts carry their own `(host, sessionId)`. */
 	setSessionId(sessionId: string | null): void;
 	resetSession(): void;
 	suppressBlockEvents(
@@ -76,10 +94,12 @@ export interface PaneWatcher {
 		options?: SuppressBlockEventsOptions,
 	): ReleaseBlockSuppression;
 	/**
-	 * Subscribers keep the event stream open even when no live pane is tracked, so a status wait
-	 * keeps observing its block after `/rex unwatch` or `/rex clean`.
+	 * Subscribers keep their block's event stream open even when no live pane is tracked, so a
+	 * status wait keeps observing its block after `/rex unwatch` or `/rex clean`. The block of a
+	 * tracked remote pane is followed on its host's stream; pass `scope` for one the registry does
+	 * not know (or may forget before the wait ends).
 	 */
-	subscribeBlockEvents(blockId: string, listener: BlockEventListener): () => void;
+	subscribeBlockEvents(blockId: string, listener: BlockEventListener, scope?: BlockEventScope): () => void;
 	/**
 	 * Applies a probed root status exactly like a live root status event: registry update, toasts
 	 * and wakes under the current suppression. Not delivered to subscribers.
@@ -98,6 +118,21 @@ function safeDisplayLabel(label: string, blockId: string): string {
 	return sanitizeSingleLine(label, MAX_LABEL_DISPLAY_CHARS) || shortBlockId(blockId);
 }
 
+/** The event stream of one Rex session: the local session's stream has no `host`. */
+interface StreamSlot {
+	readonly key: string;
+	readonly host: string | undefined;
+	readonly sessionId: string;
+	stream: RexEventStreamHandle | null;
+	status: WatcherStatus;
+	reconnectTimer: unknown;
+	backoffMs: number;
+}
+
+function streamKey(host: string | undefined, sessionId: string): string {
+	return host ? `${host}\0${sessionId}` : `\0${sessionId}`;
+}
+
 export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	const nowMs = deps.nowMs ?? Date.now;
 	const setTimer = deps.setTimer ?? setUnrefTimer;
@@ -106,13 +141,14 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	let sessionId: string | null = null;
 	let sessionGeneration = 0;
 	let sessionAbort = new AbortController();
-	let stream: RexEventStreamHandle | null = null;
+	// One lazily opened stream per session that has a live pane or a block subscriber.
+	const slots = new Map<string, StreamSlot>();
 	let currentStatus: WatcherStatus = "idle";
 	let stopped = false;
-	let backoffMs = INITIAL_BACKOFF_MS;
-	let reconnectTimer: unknown = null;
-	// Set by resetSession while subscribers exist: the next stream open must tell them to re-read.
-	let resumeOnNextOpen = false;
+	let syncing = false;
+	let resyncRequested = false;
+	// Set by resetSession for the streams subscribers depend on: their next open must tell them to re-read.
+	const resumeOnOpen = new Set<string>();
 	const lastWakeAt = new Map<string, number>();
 	interface SuppressionToken {
 		sawExit: boolean;
@@ -122,6 +158,8 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	const suppressedBlocks = new Map<string, Set<SuppressionToken>>();
 	const handledExitBlocks = new Set<string>();
 	const blockListeners = new Map<string, Set<BlockEventListener>>();
+	// Where subscribers say their blocks live; kept while they listen, though the pane may be dropped.
+	const blockScopes = new Map<string, { readonly host: string; readonly sessionId: string }>();
 
 	function notifyStateChanged(): void {
 		try {
@@ -193,13 +231,23 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		};
 	}
 
-	function subscribeBlockEvents(blockId: string, listener: BlockEventListener): () => void {
+	function subscribeBlockEvents(
+		blockId: string,
+		listener: BlockEventListener,
+		scope?: BlockEventScope,
+	): () => void {
 		let listeners = blockListeners.get(blockId);
 		if (!listeners) {
 			listeners = new Set();
 			blockListeners.set(blockId, listeners);
 		}
 		listeners.add(listener);
+		for (const where of [scope, deps.registry.get(blockId)]) {
+			if (where?.host !== undefined && where.sessionId !== undefined) {
+				blockScopes.set(blockId, { host: where.host, sessionId: where.sessionId });
+				break;
+			}
+		}
 		sync();
 		let unsubscribed = false;
 		return () => {
@@ -210,6 +258,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 				active.delete(listener);
 				if (active.size === 0) {
 					blockListeners.delete(blockId);
+					blockScopes.delete(blockId);
 				}
 			}
 			sync();
@@ -228,26 +277,68 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		}
 	}
 
-	function shouldRun(): boolean {
-		return (
-			!stopped && Boolean(sessionId) && (deps.registry.liveCount() > 0 || blockListeners.size > 0)
-		);
+	/** Where a block lives: its tracked pane's, else what a subscriber declared; local when neither. */
+	function locate(blockId: string): BlockEventScope | undefined {
+		return deps.registry.get(blockId) ?? blockScopes.get(blockId);
 	}
 
-	function clearReconnectTimer(): void {
-		if (reconnectTimer !== null) {
-			clearTimer(reconnectTimer);
-			reconnectTimer = null;
+	/** Whether `where` (undefined: the local session) is a location this slot's stream reports on. */
+	function slotOwns(slot: StreamSlot, where: BlockEventScope | undefined): boolean {
+		if (where?.host === undefined) return slot.host === undefined;
+		return slot.host === where.host && slot.sessionId === where.sessionId;
+	}
+
+	/**
+	 * The streams worth keeping open. Local: any tracked local pane or a subscriber to a local
+	 * block, once the local session is known. Remote: a running pane on that `(host, session)` or a
+	 * subscriber to one of its blocks.
+	 */
+	function desiredStreams(): Map<string, Pick<StreamSlot, "host" | "sessionId">> {
+		const desired = new Map<string, Pick<StreamSlot, "host" | "sessionId">>();
+		if (stopped) return desired;
+		const want = (host: string | undefined, targetSessionId: string | null | undefined): void => {
+			if (!targetSessionId) return;
+			const key = streamKey(host, targetSessionId);
+			if (!desired.has(key)) desired.set(key, { host, sessionId: targetSessionId });
+		};
+		for (const entry of deps.registry.list()) {
+			if (entry.host === undefined) want(undefined, sessionId);
+			else if (entry.state === "running") want(entry.host, entry.sessionId);
+		}
+		for (const blockId of blockListeners.keys()) {
+			const where = locate(blockId);
+			if (where?.host === undefined) want(undefined, sessionId);
+			else want(where.host, where.sessionId);
+		}
+		return desired;
+	}
+
+	function clearSlotTimer(slot: StreamSlot): void {
+		if (slot.reconnectTimer !== null) {
+			clearTimer(slot.reconnectTimer);
+			slot.reconnectTimer = null;
 		}
 	}
 
-	function closeStreamOnly(): void {
-		clearReconnectTimer();
-		const active = stream;
-		stream = null;
-		if (active) {
-			active.kill();
+	function closeSlot(slot: StreamSlot): void {
+		clearSlotTimer(slot);
+		const active = slot.stream;
+		slot.stream = null;
+		slot.status = "idle";
+		slots.delete(slot.key);
+		active?.kill();
+	}
+
+	function refreshStatus(): void {
+		let next: WatcherStatus = "idle";
+		for (const slot of slots.values()) {
+			if (slot.status === "reconnecting") {
+				next = "reconnecting";
+				break;
+			}
+			if (slot.status === "running") next = "running";
 		}
+		setStatus(next);
 	}
 
 	function bumpGeneration(): void {
@@ -273,10 +364,11 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		}
 		lastWakeAt.set(blockId, now);
 
+		const scope = paneServerScope(deps.registry.get(blockId));
 		let tail = "";
 		let truncated = false;
 		try {
-			const captured = await deps.rex.captureBlock(blockId, signal);
+			const captured = await deps.rex.captureBlock(blockId, signal, scope);
 			if (captured.ok) {
 				const bounded = tailBoundedOutput(captured.text, WAKE_TAIL_LINES, MAX_WAKE_TAIL_CHARS);
 				tail = bounded.text;
@@ -317,14 +409,16 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		});
 	}
 
-	function handleLine(line: string): void {
+	function handleLine(slot: StreamSlot, line: string): void {
 		const parsed = parseSessionEventLine(line);
 		if (!parsed) return;
 
 		// Receiving a valid session event indicates healthy stream; reset backoff.
-		backoffMs = INITIAL_BACKOFF_MS;
+		slot.backoffMs = INITIAL_BACKOFF_MS;
 
 		if (parsed.kind === "other") return;
+		// A stream only speaks for the blocks of its own host and session.
+		if (!slotOwns(slot, locate(parsed.blockId))) return;
 
 		deliver(parsed.blockId, parsed);
 
@@ -446,23 +540,24 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		}
 	}
 
-	async function reconcileAfterReconnect(): Promise<void> {
+	async function reconcileAfterReconnect(slot: StreamSlot): Promise<void> {
 		const expectedGen = sessionGeneration;
-		const expectedSessionId = sessionId;
 		const signal = sessionAbort.signal;
-		if (!expectedSessionId || stopped) return;
-		// Subscribed blocks may be untracked (e.g. a status wait after /rex unwatch).
-		const candidateIds = new Set([
-			...deps.registry.list().map((e) => e.blockId),
-			...blockListeners.keys(),
-		]);
+		if (stopped) return;
+		// Only this stream's blocks are candidates. Subscribed blocks may be untracked (e.g. a
+		// status wait after /rex unwatch).
+		const candidateIds = new Set<string>();
+		for (const entry of deps.registry.list()) {
+			if (slotOwns(slot, entry)) candidateIds.add(entry.blockId);
+		}
+		for (const blockId of blockListeners.keys()) {
+			if (slotOwns(slot, locate(blockId))) candidateIds.add(blockId);
+		}
 		if (candidateIds.size === 0) return;
 		try {
-			const listed = await deps.rex.listBlocks(expectedSessionId, signal);
-			if (!listed.ok || stopped || sessionGeneration !== expectedGen || sessionId !== expectedSessionId) {
-				return;
-			}
-			deps.onSessionBlocksListed?.(listed.blocks);
+			const listed = await deps.rex.listBlocks(slot.sessionId, signal, paneServerScope(slot));
+			if (!listed.ok || stopped || sessionGeneration !== expectedGen) return;
+			if (slot.host === undefined) deps.onSessionBlocksListed?.(listed.blocks);
 			const liveIds = new Set(listed.blocks.map((b) => b.blockId));
 			let changed = false;
 			for (const blockId of candidateIds) {
@@ -489,72 +584,103 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		}
 	}
 
-	function openStream(reconcile: boolean): void {
-		if (!shouldRun() || !sessionId) return;
-		closeStreamOnly();
-		const active = deps.rex.subscribeSessionEvents(sessionId);
-		stream = active;
-		setStatus("running");
+	function openStream(slot: StreamSlot, reconcile: boolean): void {
+		const active = deps.rex.subscribeSessionEvents(slot.sessionId, paneServerScope(slot));
+		slot.stream = active;
+		slot.status = "running";
+		refreshStatus();
 
 		active.onLine((line) => {
-			if (stopped || stream !== active) return;
-			handleLine(line);
+			if (stopped || slot.stream !== active) return;
+			handleLine(slot, line);
 		});
 		active.onClose(() => {
-			if (stream !== active) return;
-			stream = null;
-			if (!shouldRun()) {
-				setStatus("idle");
-				backoffMs = INITIAL_BACKOFF_MS;
+			if (slot.stream !== active) return;
+			slot.stream = null;
+			if (!desiredStreams().has(slot.key)) {
+				closeSlot(slot);
+				refreshStatus();
 				return;
 			}
-			setStatus("reconnecting");
-			const delay = backoffMs;
-			backoffMs = Math.min(MAX_BACKOFF_MS, backoffMs * 2);
-			clearReconnectTimer();
-			reconnectTimer = setTimer(() => {
-				reconnectTimer = null;
-				if (!shouldRun()) {
-					setStatus("idle");
-					backoffMs = INITIAL_BACKOFF_MS;
+			slot.status = "reconnecting";
+			refreshStatus();
+			const delay = slot.backoffMs;
+			slot.backoffMs = Math.min(MAX_BACKOFF_MS, slot.backoffMs * 2);
+			clearSlotTimer(slot);
+			slot.reconnectTimer = setTimer(() => {
+				slot.reconnectTimer = null;
+				if (!desiredStreams().has(slot.key)) {
+					closeSlot(slot);
+					refreshStatus();
 					return;
 				}
-				openStream(true);
+				openStream(slot, true);
 			}, delay);
 		});
 
-		const resumed = reconcile || resumeOnNextOpen;
-		resumeOnNextOpen = false;
-		if (resumed) {
-			// Events may have been lost while disconnected: let block subscribers re-read state.
+		const resumePending = resumeOnOpen.delete(slot.key);
+		if (reconcile || resumePending) {
+			// Events may have been lost while disconnected: let this stream's block subscribers re-read state.
 			for (const blockId of [...blockListeners.keys()]) {
-				deliver(blockId, { kind: "stream_resumed", blockId });
+				if (slotOwns(slot, locate(blockId))) deliver(blockId, { kind: "stream_resumed", blockId });
 			}
-			void reconcileAfterReconnect();
+			void reconcileAfterReconnect(slot);
 		}
 	}
 
 	function sync(): void {
 		if (stopped) return;
-		if (!shouldRun()) {
-			closeStreamOnly();
-			setStatus("idle");
-			backoffMs = INITIAL_BACKOFF_MS;
+		// A listener woken by an opening stream may unsubscribe and sync again: apply that on a fresh pass.
+		if (syncing) {
+			resyncRequested = true;
 			return;
 		}
-		if (stream === null && reconnectTimer === null) {
-			openStream(false);
+		syncing = true;
+		try {
+			do {
+				resyncRequested = false;
+				const desired = desiredStreams();
+				for (const slot of [...slots.values()]) {
+					if (!desired.has(slot.key)) closeSlot(slot);
+				}
+				for (const key of resumeOnOpen) {
+					if (!desired.has(key)) resumeOnOpen.delete(key);
+				}
+				for (const [key, target] of desired) {
+					let slot = slots.get(key);
+					if (!slot) {
+						slot = {
+							key,
+							host: target.host,
+							sessionId: target.sessionId,
+							stream: null,
+							status: "idle",
+							reconnectTimer: null,
+							backoffMs: INITIAL_BACKOFF_MS,
+						};
+						slots.set(key, slot);
+					}
+					if (slot.stream === null && slot.reconnectTimer === null) openStream(slot, false);
+				}
+				refreshStatus();
+			} while (resyncRequested && !stopped);
+		} finally {
+			syncing = false;
 		}
 	}
 
 	function resetSession(): void {
 		bumpGeneration();
-		closeStreamOnly();
+		for (const slot of [...slots.values()]) closeSlot(slot);
 		lastWakeAt.clear();
 		handledExitBlocks.clear();
-		backoffMs = INITIAL_BACKOFF_MS;
-		setStatus("idle");
-		resumeOnNextOpen = blockListeners.size > 0;
+		resumeOnOpen.clear();
+		for (const blockId of blockListeners.keys()) {
+			const where = locate(blockId);
+			const targetSessionId = where?.host === undefined ? sessionId : where.sessionId;
+			if (targetSessionId) resumeOnOpen.add(streamKey(where?.host, targetSessionId));
+		}
+		refreshStatus();
 	}
 
 	return {
@@ -562,6 +688,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		stop() {
 			stopped = true;
 			blockListeners.clear();
+			blockScopes.clear();
 			suppressedBlocks.clear();
 			resetSession();
 		},

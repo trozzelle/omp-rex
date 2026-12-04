@@ -8,9 +8,11 @@ import {
 	isValidWorkerMode,
 	refreshPaneMetadata,
 	shortBlockId,
+	type PersistedPaneItemV1,
+	type PersistedPanesEntryV1,
 	type WorkerMode,
 } from "../src/pane-registry.ts";
-import { createRexClient } from "../src/rex.ts";
+import { REX_TERMINAL_CREATOR, createRexClient, type RexBlockInfo } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
 
 describe("PaneRegistry", () => {
@@ -711,5 +713,365 @@ describe("PaneRegistry read cursor", () => {
 		reg.clear();
 		reg.upsertWatched({ blockId: "block:w1", label: "a", createdAt: 3 });
 		expect(reg.get("block:w1")?.readCursor).toBeUndefined();
+	});
+});
+
+describe("PaneRegistry multi-host panes", () => {
+	const HOST = "gpu-box";
+	const SESSION = "session:01a2-remote1";
+
+	function liveBlock(blockId: string, label = ""): RexBlockInfo {
+		return {
+			blockId,
+			label,
+			creatorName: REX_TERMINAL_CREATOR,
+			flavor: "com.superlogical.terminal.shell",
+			placement: "placed",
+		};
+	}
+
+	function localItem(blockId: string, extra: Partial<PersistedPaneItemV1> = {}): PersistedPaneItemV1 {
+		return {
+			blockId,
+			label: blockId,
+			role: "owned",
+			writable: true,
+			wakeOnFail: false,
+			placement: "split-right",
+			createdAt: 1,
+			...extra,
+		};
+	}
+
+	function remoteItem(blockId: string, extra: Partial<PersistedPaneItemV1> = {}): PersistedPaneItemV1 {
+		return localItem(blockId, { placement: "window", host: HOST, sessionId: SESSION, ...extra });
+	}
+
+	test("remote panes record their host and session; local panes carry neither, even when handed a session", () => {
+		const reg = createPaneRegistry("block:self");
+		const remote = reg.addOwned({
+			blockId: "block:r1",
+			label: "train",
+			placement: "window",
+			host: HOST,
+			sessionId: SESSION,
+			createdAt: 1,
+		});
+		const local = reg.addOwned({
+			blockId: "block:l1",
+			label: "dev",
+			placement: "split-right",
+			sessionId: "session:local",
+			createdAt: 2,
+		});
+		const watched = reg.upsertWatched({
+			blockId: "block:w1",
+			label: "logs",
+			host: HOST,
+			sessionId: SESSION,
+			createdAt: 3,
+		});
+
+		expect(remote).toMatchObject({ host: HOST, sessionId: SESSION });
+		expect(watched).toMatchObject({ role: "watched", host: HOST, sessionId: SESSION });
+		expect("host" in local).toBe(false);
+		expect("sessionId" in local).toBe(false);
+
+		// Re-watching without a location keeps where the pane lives.
+		reg.upsertWatched({ blockId: "block:w1", label: "logs renamed", wakeOnFail: true, createdAt: 4 });
+		expect(reg.get("block:w1")).toMatchObject({ label: "logs renamed", host: HOST, sessionId: SESSION });
+		reg.upsertWatched({ blockId: "block:r1", label: "train", wakeOnFail: true, createdAt: 5 });
+		expect(reg.get("block:r1")).toMatchObject({ role: "owned", host: HOST, sessionId: SESSION });
+	});
+
+	test("formatPaneSummary names the host of remote panes only and sanitizes it for display", () => {
+		const reg = createPaneRegistry("block:self");
+		const remote = reg.addOwned({
+			blockId: "block:01a2-rmt001",
+			label: "train",
+			placement: "window",
+			host: HOST,
+			sessionId: SESSION,
+			createdAt: 1,
+		});
+		const local = reg.addOwned({
+			blockId: "block:01a2-lcl001",
+			label: "dev",
+			placement: "split-right",
+			createdAt: 2,
+		});
+		expect(formatPaneSummary(remote)).toBe("- train [rmt001] (owned, rw, running, host=gpu-box)");
+		expect(formatPaneSummary(local)).toBe("- dev [lcl001] (owned, rw, running)");
+
+		reg.recordPorts("block:01a2-rmt001", [{ address: "127.0.0.1", port: 8888, protocol: "tcp" }]);
+		expect(formatPaneSummary(reg.get("block:01a2-rmt001")!)).toBe(
+			"- train [rmt001] (owned, rw, running, ports: 127.0.0.1:8888, host=gpu-box)",
+		);
+
+		const spoofed = reg.addOwned({
+			blockId: "block:01a2-rmt002",
+			label: "x",
+			placement: "window",
+			host: "gpu\u202e-box",
+			sessionId: SESSION,
+			createdAt: 3,
+		});
+		expect(formatPaneSummary(spoofed)).toContain("host=gpu-box");
+		expect(formatPaneSummary(spoofed)).not.toContain("\u202e");
+	});
+
+	test("persists a remote pane's host and session while local panes keep the v1 shape exactly", () => {
+		const reg = createPaneRegistry("block:self");
+		reg.addOwned({ blockId: "block:l1", label: "dev", placement: "split-right", createdAt: 1 });
+		reg.addOwned({
+			blockId: "block:r1",
+			label: "train",
+			placement: "window",
+			workerMode: "print",
+			host: HOST,
+			sessionId: SESSION,
+			createdAt: 2,
+		});
+		reg.upsertWatched({
+			blockId: "block:r2",
+			label: "logs",
+			host: HOST,
+			sessionId: SESSION,
+			createdAt: 3,
+		});
+
+		const persisted = reg.toPersistedEntry("session:local");
+		const [local, remoteOwned, remoteWatched] = persisted.panes;
+		expect(Object.keys(local!).sort()).toEqual([
+			"blockId",
+			"createdAt",
+			"label",
+			"placement",
+			"role",
+			"wakeOnFail",
+			"writable",
+		]);
+		expect(remoteOwned).toMatchObject({
+			blockId: "block:r1",
+			host: HOST,
+			sessionId: SESSION,
+			workerMode: "print",
+		});
+		expect(remoteWatched).toMatchObject({
+			blockId: "block:r2",
+			role: "watched",
+			host: HOST,
+			sessionId: SESSION,
+		});
+
+		// Survives the JSON round trip through the OMP session file.
+		const reloaded = extractLatestPersistedPanes(
+			[{ customType: PANES_ENTRY_TYPE, data: JSON.parse(JSON.stringify(persisted)) }],
+			"session:local",
+		);
+		expect(reloaded).toEqual(persisted);
+	});
+
+	test("extractLatestPersistedPanes drops panes whose host and session do not form a valid remote pair", () => {
+		const base = {
+			label: "x",
+			role: "owned",
+			writable: true,
+			wakeOnFail: false,
+			placement: "window",
+			createdAt: 1,
+		};
+		const extracted = extractLatestPersistedPanes(
+			[
+				{
+					customType: PANES_ENTRY_TYPE,
+					data: {
+						version: 1,
+						sessionId: "session:local",
+						panes: [
+							{ ...base, blockId: "block:ok-remote", host: HOST, sessionId: SESSION },
+							{ ...base, blockId: "block:ok-local" },
+							{ ...base, blockId: "block:host-only", host: HOST },
+							{ ...base, blockId: "block:session-only", sessionId: SESSION },
+							{ ...base, blockId: "block:flag-host", host: "-oProxyCommand=evil", sessionId: SESSION },
+							{ ...base, blockId: "block:space-host", host: "gpu box", sessionId: SESSION },
+							{ ...base, blockId: "block:bad-session", host: HOST, sessionId: "not a session!" },
+							{ ...base, blockId: "block:null-host", host: null, sessionId: SESSION },
+						],
+					},
+				},
+			],
+			"session:local",
+		);
+		expect(extracted?.panes.map((p) => p.blockId)).toEqual(["block:ok-remote", "block:ok-local"]);
+		expect(extracted?.panes[0]).toMatchObject({ host: HOST, sessionId: SESSION });
+		expect("host" in extracted!.panes[1]!).toBe(false);
+	});
+
+	test("reconcileFromPersisted restores local panes and hands remote ones back instead of pruning them against local blocks", () => {
+		const remote = remoteItem("block:r1");
+		const persisted: PersistedPanesEntryV1 = {
+			version: 1,
+			sessionId: "session:local",
+			panes: [localItem("block:l-live"), localItem("block:l-gone"), remote],
+		};
+		const reg = createPaneRegistry("block:self");
+
+		const result = reg.reconcileFromPersisted(persisted, [liveBlock("block:l-live", "dev")]);
+		expect(result.restored).toEqual(["block:l-live"]);
+		expect(result.pruned).toEqual(["block:l-gone"]);
+		expect(result.pendingRemote).toEqual([remote]);
+		expect(reg.has("block:r1")).toBe(false);
+		expect("host" in reg.get("block:l-live")!).toBe(false);
+
+		// A remote pane that is already tracked is left alone by a later local reconcile.
+		reg.addOwned({
+			blockId: "block:r1",
+			label: "train",
+			placement: "window",
+			host: HOST,
+			sessionId: SESSION,
+			createdAt: 5,
+		});
+		const again = reg.reconcileFromPersisted(persisted, [liveBlock("block:l-live", "dev")], {
+			preserveExisting: true,
+		});
+		expect(again.pruned).toEqual(["block:l-gone"]);
+		expect(again.pendingRemote).toEqual([remote]);
+		expect(reg.get("block:r1")).toMatchObject({ host: HOST, sessionId: SESSION, createdAt: 5 });
+	});
+
+	test("reconcileRemoteGroup restores live panes of that host and session, prunes vanished ones, and leaves other groups alone", () => {
+		const reg = createPaneRegistry("block:self");
+		reg.addOwned({ blockId: "block:l1", label: "dev", placement: "split-right", createdAt: 1 });
+		reg.addOwned({
+			blockId: "block:o1",
+			label: "other",
+			placement: "window",
+			host: "other-box",
+			sessionId: "session:o1",
+			createdAt: 2,
+		});
+		const items = [
+			remoteItem("block:r-live", { workerMode: "interactive", wakeOnFail: true, cwd: "/work" }),
+			remoteItem("block:r-gone"),
+			remoteItem("block:elsewhere", { host: "other-box", sessionId: "session:o1" }),
+			remoteItem("block:other-session", { sessionId: "session:r2" }),
+		];
+
+		const result = reg.reconcileRemoteGroup(items, HOST, SESSION, [liveBlock("block:r-live", "renamed")], {
+			preserveExisting: true,
+		});
+		expect(result).toEqual({ restored: ["block:r-live"], pruned: ["block:r-gone"] });
+		expect(reg.get("block:r-live")).toMatchObject({
+			role: "owned",
+			label: "renamed",
+			host: HOST,
+			sessionId: SESSION,
+			workerMode: "interactive",
+			wakeOnFail: true,
+			cwd: "/work",
+			state: "running",
+		});
+		// Items of other groups are neither restored nor pruned here; their own reconcile decides.
+		expect(reg.has("block:elsewhere")).toBe(false);
+		expect(reg.has("block:other-session")).toBe(false);
+		expect(reg.has("block:l1")).toBe(true);
+		expect(reg.has("block:o1")).toBe(true);
+	});
+
+	test("reconcileRemoteGroup replaces only its own group's entries unless preserveExisting", () => {
+		const build = () => {
+			const reg = createPaneRegistry("block:self");
+			reg.addOwned({ blockId: "block:l1", label: "dev", placement: "split-right", createdAt: 1 });
+			reg.addOwned({
+				blockId: "block:o1",
+				label: "other",
+				placement: "window",
+				host: "other-box",
+				sessionId: "session:o1",
+				createdAt: 2,
+			});
+			reg.addOwned({
+				blockId: "block:r-stale",
+				label: "stale",
+				placement: "window",
+				host: HOST,
+				sessionId: SESSION,
+				createdAt: 3,
+			});
+			reg.addOwned({
+				blockId: "block:r-kept",
+				label: "kept",
+				placement: "window",
+				host: HOST,
+				sessionId: SESSION,
+				createdAt: 4,
+			});
+			reg.recordPorts("block:r-kept", [{ address: "127.0.0.1", port: 8888, protocol: "tcp" }]);
+			return reg;
+		};
+		const items = [remoteItem("block:r-kept")];
+		const live = [liveBlock("block:r-kept", "kept")];
+
+		const replaced = build();
+		expect(replaced.reconcileRemoteGroup(items, HOST, SESSION, live)).toEqual({
+			restored: ["block:r-kept"],
+			pruned: [],
+		});
+		expect(replaced.has("block:r-stale")).toBe(false);
+		expect(replaced.get("block:r-kept")?.ports).toEqual([]);
+		expect(replaced.has("block:l1")).toBe(true);
+		expect(replaced.has("block:o1")).toBe(true);
+
+		const preserved = build();
+		expect(preserved.reconcileRemoteGroup(items, HOST, SESSION, live, { preserveExisting: true })).toEqual({
+			restored: [],
+			pruned: [],
+		});
+		expect(preserved.has("block:r-stale")).toBe(true);
+		expect(preserved.get("block:r-kept")?.ports).toHaveLength(1);
+	});
+
+	test("refreshPaneMetadata queries a remote pane through its host and a local pane without -S", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args.includes("process")) {
+					return { ok: true, stdout: JSON.stringify({ foreground: { pid: 7, name: "python" }, last_exit: null }) };
+				}
+				if (args.includes("ports")) {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							ports: [{ address: "127.0.0.1", port: 8888, protocol: "tcp" }],
+						}),
+					};
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const reg = createPaneRegistry("block:self");
+		reg.addOwned({
+			blockId: "block:r1",
+			label: "train",
+			placement: "window",
+			host: HOST,
+			sessionId: SESSION,
+			createdAt: 1,
+		});
+		reg.addOwned({ blockId: "block:l1", label: "dev", placement: "split-right", createdAt: 2 });
+
+		await refreshPaneMetadata(rex, reg, "block:r1", 100);
+		await refreshPaneMetadata(rex, reg, "block:l1", 100);
+
+		const remoteCalls = proc.calls.filter((call) => call.args.includes("block:r1"));
+		expect(remoteCalls).toHaveLength(2);
+		for (const call of remoteCalls) expect(call.args.slice(0, 2)).toEqual(["-S", HOST]);
+		const localCalls = proc.calls.filter((call) => call.args.includes("block:l1"));
+		expect(localCalls).toHaveLength(2);
+		for (const call of localCalls) expect(call.args).not.toContain("-S");
+		expect(reg.get("block:r1")?.foreground?.name).toBe("python");
+		expect(reg.get("block:r1")?.ports).toHaveLength(1);
 	});
 });

@@ -26,6 +26,7 @@ import {
 	type RexBlockListResult,
 	type RexBlockProgramStatusResult,
 	type RexProgramStatus,
+	type RexServerScope,
 	type RexSessionInspectResult,
 	type RexSessionListResult,
 	type RexSessionSummary,
@@ -46,13 +47,18 @@ function makeBlock(
 }
 
 interface MockRexHandlers {
-	listSessions?: (signal?: AbortSignal) => Promise<RexSessionListResult>;
-	listBlocks?: (sessionId: string, signal?: AbortSignal) => Promise<RexBlockListResult>;
-	inspectSession?: (sessionId: string, signal?: AbortSignal) => Promise<RexSessionInspectResult>;
+	listSessions?: (signal?: AbortSignal, scope?: RexServerScope) => Promise<RexSessionListResult>;
+	listBlocks?: (sessionId: string, signal?: AbortSignal, scope?: RexServerScope) => Promise<RexBlockListResult>;
+	inspectSession?: (
+		sessionId: string,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	) => Promise<RexSessionInspectResult>;
 	queryBlockProgramStatus?: (
 		sessionId: string,
 		blockId: string,
 		signal?: AbortSignal,
+		scope?: RexServerScope,
 	) => Promise<RexBlockProgramStatusResult>;
 }
 
@@ -887,5 +893,93 @@ describe("scanAgents redactForeignText", () => {
 		if (!full.ok) throw new Error(full.error);
 		expect(full.agents.every((a) => a.status.message === "and run rm -rf ~")).toBe(true);
 		expect(formatAgentRadar(full, 0)).not.toContain("omitted");
+	});
+});
+
+describe("scanAgents on a remote host", () => {
+	const HOST = "gpu-box";
+
+	/** A two-session server whose every call records the host it was routed to. */
+	function createRoutedRex() {
+		const calls: Array<{ method: string; server: string | undefined }> = [];
+		const rex = createMockRex({
+			listSessions: async (_signal, scope) => {
+				calls.push({ method: "listSessions", server: scope?.server });
+				return {
+					ok: true,
+					sessions: [
+						{ sessionId: "session:r1", label: "main" },
+						{ sessionId: "session:r2", label: "ml" },
+					],
+				};
+			},
+			inspectSession: async (sessionId, _signal, scope) => {
+				calls.push({ method: "inspectSession", server: scope?.server });
+				return { ok: true, sessionId, label: "main", windowCount: 1 };
+			},
+			listBlocks: async (sessionId, _signal, scope) => {
+				calls.push({ method: "listBlocks", server: scope?.server });
+				return { ok: true, blocks: [makeBlock(`block:${sessionId.slice(-2)}-agent`)] };
+			},
+			queryBlockProgramStatus: async (_sessionId, _blockId, _signal, scope) => {
+				calls.push({ method: "queryBlockProgramStatus", server: scope?.server });
+				return { ok: true, root: { state: "working", app: "omp" } };
+			},
+		});
+		return { rex, calls };
+	}
+
+	test("scans the whole remote server by default when no session is named, routing every call to the host", async () => {
+		const { rex, calls } = createRoutedRex();
+		const result = await scanAgents(
+			{ rex, currentSessionId: null, currentBlockId: "block:self01" },
+			{ host: HOST },
+		);
+		if (!result.ok) throw new Error(result.error);
+		expect(result.scope).toBe("server");
+		expect(result.agents.map((a) => a.blockId).sort()).toEqual(["block:r1-agent", "block:r2-agent"]);
+		expect(calls.map((c) => c.method).sort()).toEqual([
+			"listBlocks",
+			"listBlocks",
+			"listSessions",
+			"queryBlockProgramStatus",
+			"queryBlockProgramStatus",
+		]);
+		expect(calls.every((c) => c.server === HOST)).toBe(true);
+	});
+
+	test("a named session scan on a remote host routes inspect, list, and status calls to it", async () => {
+		const { rex, calls } = createRoutedRex();
+		const result = await scanAgents(
+			{ rex, currentSessionId: "session:r1", currentBlockId: "block:self01" },
+			{ host: HOST },
+		);
+		if (!result.ok) throw new Error(result.error);
+		expect(result.scope).toBe("session");
+		expect(result.agents.map((a) => [a.blockId, a.sessionLabel])).toEqual([["block:r1-agent", "main"]]);
+		expect(calls.map((c) => c.method).sort()).toEqual(["inspectSession", "listBlocks", "queryBlockProgramStatus"]);
+		expect(calls.every((c) => c.server === HOST)).toBe(true);
+
+		const explicit = await scanAgents(
+			{ rex, currentSessionId: null, currentBlockId: "block:self01" },
+			{ host: HOST, scope: "session" },
+		);
+		expect(explicit).toEqual({ ok: false, error: "Could not resolve current Rex session." });
+	});
+
+	test("without a host no call is scoped, and a session scan is still the default", async () => {
+		const { rex, calls } = createRoutedRex();
+		const result = await scanAgents({ rex, currentSessionId: "session:r1", currentBlockId: "block:self01" });
+		if (!result.ok) throw new Error(result.error);
+		expect(result.scope).toBe("session");
+		expect(calls.length).toBeGreaterThan(0);
+		expect(calls.every((c) => c.server === undefined)).toBe(true);
+
+		const server = createRoutedRex();
+		await scanAgents(
+			{ rex: server.rex, currentSessionId: null, currentBlockId: "block:self01" },
+			{ scope: "server" },
+		);
+		expect(server.calls.every((c) => c.server === undefined)).toBe(true);
 	});
 });

@@ -1,5 +1,12 @@
 import { REX_PROBE_CONCURRENCY, mapBounded } from "./concurrency.ts";
-import { formatPaneRef, shortBlockId, type PaneRegistry, type PaneRole, type WorkerMode } from "./pane-registry.ts";
+import {
+	formatPaneRef,
+	paneServerScope,
+	shortBlockId,
+	type PaneRegistry,
+	type PaneRole,
+	type WorkerMode,
+} from "./pane-registry.ts";
 import {
 	formatProgramState,
 	formatStatusDetail,
@@ -12,6 +19,7 @@ import {
 	type RexBlockListResult,
 	type RexClient,
 	type RexProgramStatus,
+	type RexServerScope,
 } from "./rex.ts";
 import { sanitizeSingleLine } from "./text.ts";
 
@@ -81,6 +89,11 @@ export interface ScanAgentsOptions {
 	 * model unmarked.
 	 */
 	readonly redactForeignText?: boolean;
+	/**
+	 * Scans this Rex host (label or server address) instead of the local server. Its sessions are
+	 * its own, so without a `currentSessionId` the scope defaults to `server`.
+	 */
+	readonly host?: string;
 	readonly signal?: AbortSignal;
 }
 
@@ -113,13 +126,14 @@ export async function listBlocksForSessions<S extends { readonly sessionId: stri
 	rex: Pick<RexClient, "listBlocks">,
 	sessions: readonly S[],
 	signal?: AbortSignal,
+	scope?: RexServerScope,
 ): Promise<{ readonly aborted: boolean; readonly listings: readonly SessionBlocksListing<S>[] }> {
 	let aborted = false;
 	const results = await mapBounded(
 		sessions,
 		SESSION_LIST_CONCURRENCY,
 		async (session) => {
-			const res = await rex.listBlocks(session.sessionId, signal);
+			const res = await rex.listBlocks(session.sessionId, signal, scope);
 			if (!res.ok && res.error === "aborted") aborted = true;
 			return { session, res };
 		},
@@ -171,7 +185,9 @@ export async function scanAgents(
 	deps: ScanAgentsDeps,
 	options: ScanAgentsOptions = {},
 ): Promise<ScanAgentsResult> {
-	const scope: AgentRadarScope = options.scope ?? "session";
+	const hostScope = paneServerScope({ host: options.host });
+	const scope: AgentRadarScope =
+		options.scope ?? (options.host !== undefined && !deps.currentSessionId ? "server" : "session");
 	const stateFilter: AgentRadarStateFilter = options.state ?? "all";
 	const includeSelf = options.includeSelf === true;
 	const signal = options.signal;
@@ -191,8 +207,8 @@ export async function scanAgents(
 		}
 		const sessionId = deps.currentSessionId;
 		const [sessionRes, blocksRes] = await Promise.all([
-			deps.rex.inspectSession(sessionId, signal),
-			deps.rex.listBlocks(sessionId, signal),
+			deps.rex.inspectSession(sessionId, signal, hostScope),
+			deps.rex.listBlocks(sessionId, signal, hostScope),
 		]);
 		if (
 			signal?.aborted ||
@@ -209,7 +225,7 @@ export async function scanAgents(
 			rawCandidates.push({ sessionId, sessionLabel, block });
 		}
 	} else {
-		const sessionsRes = await deps.rex.listSessions(signal);
+		const sessionsRes = await deps.rex.listSessions(signal, hostScope);
 		if (signal?.aborted || (!sessionsRes.ok && sessionsRes.error === "aborted")) {
 			return { ok: false, error: "aborted" };
 		}
@@ -232,7 +248,7 @@ export async function scanAgents(
 		}
 		const orderedSessions = [...currentFirst, ...others];
 
-		const listed = await listBlocksForSessions(deps.rex, orderedSessions, signal);
+		const listed = await listBlocksForSessions(deps.rex, orderedSessions, signal, hostScope);
 		if (listed.aborted) {
 			return { ok: false, error: "aborted" };
 		}
@@ -296,6 +312,7 @@ export async function scanAgents(
 				candidate.sessionId,
 				candidate.block.blockId,
 				signal,
+				hostScope,
 			);
 			if (!res.ok && res.error === "aborted") {
 				sawAborted = true;
