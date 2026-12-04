@@ -2004,7 +2004,7 @@ function terminal(blockId: string, label: string) {
 }
 
 /** Rex process stub for a session with a self block, one sibling, and spawnable companion panes. */
-function createSessionProc(opts: { capture?: string } = {}) {
+function createSessionProc(opts: { capture?: string; waitExitCode?: number } = {}) {
 	const spawned: string[] = [];
 	const proc = createMemoryRexProcessAdapter({
 		exec: (_bin, args) => {
@@ -2044,6 +2044,16 @@ function createSessionProc(opts: { capture?: string } = {}) {
 			}
 			if (args[0] === "capture") {
 				return { ok: true, stdout: opts.capture ?? "" };
+			}
+			if (args[0] === "wait" && opts.waitExitCode !== undefined) {
+				return opts.waitExitCode === 0
+					? { ok: true, stdout: JSON.stringify({ exit_code: 0 }) }
+					: {
+							ok: false,
+							error: "exit status 1",
+							exitCode: opts.waitExitCode,
+							stdout: JSON.stringify({ exit_code: opts.waitExitCode, error: "exit status 1" }),
+						};
 			}
 			if (args[0] === "block" && args[1] === "close") {
 				return { ok: true, stdout: "" };
@@ -2139,6 +2149,33 @@ describe("omp-rex live status bar", () => {
 		await rexCmd.handler("unwatch sib200", ui.ctx);
 		expect(ui.lastStatus()).toBeUndefined();
 		expect(ui.statuses.at(-1)?.key).toBe("omp-rex");
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+	});
+
+	test("rex_pane wait that hydrates a non-zero exit repaints the bar without a watcher stream event", async () => {
+		const fake = createFakePi();
+		const proc = createSessionProc({ waitExitCode: 1 });
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: { REX_BLOCK: SELF },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+		const ui = createUiCtx();
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		const tool = fake.tools.get("rex_pane")!;
+		await tool.execute(
+			"spawn",
+			{ action: "spawn", command: ["bun", "run", "dev"], label: "dev" },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(ui.lastStatus()).toBe("<dim>rex: 1 pane</dim>");
+
+		const waited = await tool.execute("wait", { action: "wait", target: "dev" });
+		expect(waited.details).toMatchObject({ outcome: "exited", exitCode: 1 });
+		expect(ui.lastStatus()).toBe("<error>rex: 1 pane · 1 error</error>");
 		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
 	});
 
@@ -2411,6 +2448,31 @@ describe("omp-rex /rex interactive and lua wiring", () => {
 			await rexCmd.handler("lua minimal --no-actions", ui.ctx);
 			expect(ui.notes.at(-1)?.msg).toContain("/Users/u/.local/bin/omp");
 			expect(ui.notes.at(-1)?.msg).not.toContain("omp_agents");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test("/rex lua forwards the profile sessions dir and XDG_CONFIG_HOME init.lua hint", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-ext-lua-env-"));
+		try {
+			const { rexCmd } = setup({
+				env: { XDG_CONFIG_HOME: tmpDir, PI_CODING_AGENT_DIR: "/srv/agent" },
+				execPath: "/Users/u/.local/bin/omp",
+			});
+			const ui = createUiCtx();
+			await rexCmd.handler("lua --no-env", ui.ctx);
+			expect(ui.notes.at(-1)?.msg).toContain('rex.match.under("/srv/agent/sessions")');
+			expect(ui.notes.at(-1)?.msg).toContain(path.join(tmpDir, "rex", "init.lua"));
+
+			await rexCmd.handler("lua --write --no-env", ui.ctx);
+			const content = fs.readFileSync(path.join(tmpDir, "rex", "omp.lua"), "utf8");
+			expect(content).toContain('rex.match.under("/srv/agent/sessions")');
+			expect(ui.notes.at(-1)?.msg).toContain(path.join(tmpDir, "rex", "init.lua"));
+
+			const profile = setup({ env: { OMP_PROFILE: "work" } });
+			await profile.rexCmd.handler("lua minimal --no-actions", ui.ctx);
+			expect(ui.notes.at(-1)?.msg).toContain("~/.omp/profiles/work/agent/sessions");
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}

@@ -4,6 +4,7 @@ import {
 	generateRexRuleLua,
 	luaQuote,
 	resolveOmpBinPath,
+	resolveOmpSessionsDir,
 	resolveRexConfigDir,
 	writeRexLuaFileAtomic,
 	type RuleGenerationOptions,
@@ -17,6 +18,10 @@ export interface OmpLuaGenerationOptions extends RuleGenerationOptions {
 	readonly variant?: RuleVariant;
 	/** Defaults to true. False emits only the trust rule. */
 	readonly includeActions?: boolean;
+	/** Environment used to resolve the OMP sessions directory and the init.lua hint. */
+	readonly env?: Readonly<NodeJS.ProcessEnv>;
+	/** Home directory used to resolve an absolute XDG_CONFIG_HOME hint. */
+	readonly homeDir?: string;
 }
 
 export function resolveOmpLuaFilePath(
@@ -537,11 +542,17 @@ export function renderOmpLua(options: OmpLuaGenerationOptions = {}): {
 	readonly lua: string;
 	readonly initLuaHint: string;
 } {
-	const { variant = "full", includeActions, ...ruleOptions } = options;
-	const rule = generateRexRuleLua(variant, ruleOptions)
+	const { variant = "full", includeActions, env, homeDir, ...ruleOptions } = options;
+	const initLuaHint = env?.XDG_CONFIG_HOME?.startsWith("/")
+		? path.join(resolveRexConfigDir(env, homeDir), "init.lua")
+		: INIT_LUA_HINT;
+	const rule = generateRexRuleLua(variant, {
+		...ruleOptions,
+		sessionsDir: ruleOptions.sessionsDir ?? resolveOmpSessionsDir(env),
+	})
 		.replace('require("omp-resume")', 'require("omp")')
 		.replace("`/rex rule --write`", "`/rex lua --write`");
-	if (includeActions === false) return { lua: rule, initLuaHint: INIT_LUA_HINT };
+	if (includeActions === false) return { lua: rule, initLuaHint };
 
 	const ompBin = resolveOmpBinPath(ruleOptions.ompBinPath);
 	const lua = [
@@ -550,23 +561,19 @@ export function renderOmpLua(options: OmpLuaGenerationOptions = {}): {
 		`local OMP_BIN = ${luaQuote(ompBin)}`,
 		OMP_ACTIONS_LUA_BODY,
 	].join("\n");
-	return { lua, initLuaHint: INIT_LUA_HINT };
+	return { lua, initLuaHint };
 }
 
 export function writeOmpLuaFile(
-	options: OmpLuaGenerationOptions & {
-		readonly targetPath?: string;
-		readonly env?: Readonly<NodeJS.ProcessEnv>;
-		readonly homeDir?: string;
-	} = {},
+	options: OmpLuaGenerationOptions & { readonly targetPath?: string } = {},
 ): { readonly path: string; readonly initLuaPath: string } {
 	const { targetPath, env = process.env, homeDir = os.homedir(), ...renderOptions } = options;
 	const destPath = writeRexLuaFileAtomic(
 		targetPath ?? resolveOmpLuaFilePath(env, homeDir),
-		renderOmpLua(renderOptions).lua,
+		renderOmpLua({ ...renderOptions, env, homeDir }).lua,
 	);
 	return {
 		path: destPath,
-		initLuaPath: path.join(resolveRexConfigDir(env, homeDir), "init.lua"),
+		initLuaPath: path.join(path.dirname(destPath), "init.lua"),
 	};
 }

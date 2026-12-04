@@ -378,6 +378,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 
 		pi.on("agent_end", async (_event, ctx) => {
 			rememberUi(ctx);
+			refreshStatusBar();
 			await syncAutoRename(ctx);
 		});
 
@@ -440,27 +441,36 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		});
 
 		if (rexBlock) {
-			pi.registerTool?.(
-				createRexPaneTool({
-					rex,
-					registry,
-					config: loaded.config,
-					rexBlock,
-					resolveSessionId,
-					onRegistryChanged,
-					notify: notifyUi,
-					onSessionBlocksListed: updateSiblingTopology,
-					onBlocksClosed: pruneSiblingTopology,
-					suppressBlockEvents: (blockId, suppressOpts) =>
-						watcher.suppressBlockEvents(blockId, suppressOpts),
-					subscribeBlockEvents: (blockId, listener) =>
-						watcher.subscribeBlockEvents(blockId, listener),
-					recordProbedStatus: (blockId, status) => watcher.recordProbedStatus(blockId, status),
-					ompBinPath,
-					env,
-					nowMs,
-				}),
-			);
+			const paneTool = createRexPaneTool({
+				rex,
+				registry,
+				config: loaded.config,
+				rexBlock,
+				resolveSessionId,
+				onRegistryChanged,
+				notify: notifyUi,
+				onSessionBlocksListed: updateSiblingTopology,
+				onBlocksClosed: pruneSiblingTopology,
+				suppressBlockEvents: (blockId, suppressOpts) =>
+					watcher.suppressBlockEvents(blockId, suppressOpts),
+				subscribeBlockEvents: (blockId, listener) =>
+					watcher.subscribeBlockEvents(blockId, listener),
+				recordProbedStatus: (blockId, status) => watcher.recordProbedStatus(blockId, status),
+				ompBinPath,
+				env,
+				nowMs,
+			});
+			pi.registerTool?.({
+				...paneTool,
+				async execute(...args: Parameters<RexPaneToolDefinition["execute"]>) {
+					try {
+						return await paneTool.execute(...args);
+					} finally {
+						watcher.sync();
+						refreshStatusBar();
+					}
+				},
+			});
 		}
 
 		pi.registerMessageRenderer?.("omp-rex:pane-event", (message, rendererOptions, theme) =>
@@ -492,12 +502,13 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					suppressBlockEvents: watcher.suppressBlockEvents,
 					nowMs,
 					select,
-					renderOmpLua: (luaOptions) => renderOmpLua({ ompBinPath, ...luaOptions }),
+					renderOmpLua: (luaOptions) =>
+						renderOmpLua({ ompBinPath, env, homeDir: options.homeDir, ...luaOptions }),
 					writeOmpLua: (luaOptions) =>
 						writeOmpLuaFile({
 							ompBinPath,
 							env,
-							...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+							homeDir: options.homeDir,
 							...luaOptions,
 						}),
 				});

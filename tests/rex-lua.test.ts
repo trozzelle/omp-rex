@@ -149,6 +149,34 @@ describe("renderOmpLua", () => {
 	});
 });
 
+describe("renderOmpLua profile environment", () => {
+	test("matches the trust rule to the OMP_PROFILE and PI_CODING_AGENT_DIR sessions directory", () => {
+		const profile = renderOmpLua({ ompBinPath: OMP_BIN, env: { OMP_PROFILE: "work" } }).lua;
+		expect(profile).toContain('rex.match.under("~/.omp/profiles/work/agent/sessions")');
+
+		const agentDir = renderOmpLua({
+			ompBinPath: OMP_BIN,
+			env: { PI_CODING_AGENT_DIR: "/srv/agent", OMP_PROFILE: "work" },
+		}).lua;
+		expect(agentDir).toContain('rex.match.under("/srv/agent/sessions")');
+		expect(agentDir).not.toContain("profiles/work");
+
+		const explicit = renderOmpLua({
+			ompBinPath: OMP_BIN,
+			env: { OMP_PROFILE: "work" },
+			sessionsDir: "/explicit/sessions",
+		}).lua;
+		expect(explicit).toContain('rex.match.under("/explicit/sessions")');
+	});
+
+	test("points the init.lua hint at an absolute XDG_CONFIG_HOME only", () => {
+		const xdg = renderOmpLua({ ompBinPath: OMP_BIN, env: { XDG_CONFIG_HOME: "/xdg" } }).initLuaHint;
+		expect(xdg).toContain(path.join("/xdg", "rex", "init.lua"));
+		const relative = renderOmpLua({ ompBinPath: OMP_BIN, env: { XDG_CONFIG_HOME: "rel" } }).initLuaHint;
+		expect(relative).toContain("~/.config/rex/init.lua");
+	});
+});
+
 describe("writeOmpLuaFile", () => {
 	test("writes omp.lua atomically with 0600 under the Rex config dir", () => {
 		const home = mkTmpDir();
@@ -160,6 +188,17 @@ describe("writeOmpLuaFile", () => {
 		expect(fs.readFileSync(expected, "utf8")).toBe(renderOmpLua({ ompBinPath: OMP_BIN }).lua);
 		expect(fs.statSync(expected).mode & 0o777).toBe(0o600);
 		expect(fs.readdirSync(path.dirname(expected))).toEqual(["omp.lua"]);
+	});
+
+	test("derives initLuaPath from a custom targetPath and renders with the supplied env", () => {
+		const target = path.join(mkTmpDir(), "custom", "omp.lua");
+		const result = writeOmpLuaFile({
+			ompBinPath: OMP_BIN,
+			targetPath: target,
+			env: { OMP_PROFILE: "work" },
+		});
+		expect(result.initLuaPath).toBe(path.join(path.dirname(target), "init.lua"));
+		expect(fs.readFileSync(target, "utf8")).toContain("~/.omp/profiles/work/agent/sessions");
 	});
 
 	test("honours targetPath and passes generation options through", () => {

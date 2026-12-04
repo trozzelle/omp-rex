@@ -167,11 +167,12 @@ export function getRexArgumentCompletions(
 	}
 
 	if (sub === "watch") {
-		if (leadingTokens.length >= 2 && (hasTrailingSpace || current.startsWith("-"))) {
+		if (leadingTokens.length >= 2 || current.startsWith("-")) {
+			const flagStart = leadingTokens[1]?.startsWith("-") ? 1 : 2;
 			return completeExclusiveOptions(
 				WATCH_FLAGS,
 				WATCH_CONFLICTS,
-				leadingTokens.slice(2),
+				leadingTokens.slice(flagStart),
 				current,
 				withPrefix,
 			);

@@ -144,8 +144,13 @@ describe("/rex commands", () => {
 		const subs = getRexArgumentCompletions("wa");
 		expect(subs?.map((s) => s.value)).toContain("watch");
 
-		// Must NOT suggest flags in the <target> slot
-		expect(getRexArgumentCompletions("watch -")).toBeNull();
+		// The <target> slot is not completed, but a leading flag is (targetless watch)
+		expect(getRexArgumentCompletions("watch -")?.map((f) => f.label)).toEqual([
+			"--writable",
+			"--readonly",
+			"--wake",
+			"--no-wake",
+		]);
 		expect(getRexArgumentCompletions("watch ")).toBeNull();
 
 		const flags = getRexArgumentCompletions("watch abc --w");
@@ -157,6 +162,14 @@ describe("/rex commands", () => {
 		expect(afterWritable?.map((f) => f.label)).toEqual(["--wake", "--no-wake"]);
 		const afterWake = getRexArgumentCompletions("watch abc --wake ");
 		expect(afterWake?.map((f) => f.label)).toEqual(["--writable", "--readonly"]);
+		// Targetless: already-typed flags and their conflicts are not re-offered
+		expect(getRexArgumentCompletions("watch --writable ")?.map((f) => f.label)).toEqual([
+			"--wake",
+			"--no-wake",
+		]);
+		expect(getRexArgumentCompletions("watch --wake --w")?.map((f) => f.label)).toEqual([
+			"--writable",
+		]);
 
 		const unwatch = getRexArgumentCompletions("unwatch te", reg);
 		expect(unwatch?.map((u) => u.value)).toEqual(["unwatch sib111"]);
