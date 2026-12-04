@@ -1,0 +1,721 @@
+import { describe, expect, test } from "bun:test";
+import {
+	FORWARD_OPEN_STARTUP_MS,
+	FORWARD_TUNNEL_SETTLE_MS,
+	createForwardManager,
+	formatManagedForwardSummary,
+	type ForwardManager,
+	type ForwardManagerDeps,
+	type ManagedForward,
+} from "../src/rex-forwards.ts";
+import type { RexEventStreamHandle, RexForwardListResult, RexSimpleResult } from "../src/rex.ts";
+import { flushAsync } from "./helpers.ts";
+
+interface FakeTimer {
+	readonly fn: () => void;
+	readonly delayMs: number;
+	cleared: boolean;
+}
+
+interface FakeTimers {
+	setTimer(fn: () => void, delayMs: number): unknown;
+	clearTimer(handle: unknown): void;
+	pending(delayMs?: number): FakeTimer[];
+	fire(delayMs: number): void;
+}
+
+function createFakeTimers(): FakeTimers {
+	const all: FakeTimer[] = [];
+	const pending = (delayMs?: number): FakeTimer[] =>
+		all.filter((t) => !t.cleared && (delayMs === undefined || t.delayMs === delayMs));
+	return {
+		setTimer(fn: () => void, delayMs: number): unknown {
+			all.push({ fn, delayMs, cleared: false });
+			return all.length - 1;
+		},
+		clearTimer(handle: unknown): void {
+			const timer = all[handle as number];
+			if (timer) timer.cleared = true;
+		},
+		pending,
+		fire(delayMs: number): void {
+			const timer = pending(delayMs)[0];
+			if (!timer) throw new Error(`no pending ${delayMs}ms timer`);
+			timer.cleared = true;
+			timer.fn();
+		},
+	};
+}
+
+interface FakeHandle extends RexEventStreamHandle {
+	killed: boolean;
+	emitLine(line: string): void;
+	emitClose(code: number | null, error?: string): void;
+}
+
+/** Mirrors the real event stream: `kill()` drops every listener, so no close is reported afterwards. */
+function createFakeHandle(opts: { readonly keepListenersAfterKill?: boolean } = {}): FakeHandle {
+	let lineListeners: Array<(line: string) => void> = [];
+	let closeListeners: Array<(code: number | null, error?: string) => void> = [];
+	const handle: FakeHandle = {
+		killed: false,
+		onLine(cb) {
+			lineListeners.push(cb);
+		},
+		onClose(cb) {
+			closeListeners.push(cb);
+		},
+		kill() {
+			handle.killed = true;
+			if (opts.keepListenersAfterKill !== true) {
+				lineListeners = [];
+				closeListeners = [];
+			}
+		},
+		emitLine(line) {
+			for (const cb of [...lineListeners]) cb(line);
+		},
+		emitClose(code, error) {
+			for (const cb of [...closeListeners]) cb(code, error);
+		},
+	};
+	return handle;
+}
+
+function forwardsOk(...ids: string[]): RexForwardListResult {
+	return { ok: true, forwards: ids.map((id) => ({ id, state: "active" })) };
+}
+
+interface HarnessOptions {
+	/** Successive `listForwards` replies; the last repeats. */
+	readonly lists?: ReadonlyArray<RexForwardListResult | (() => Promise<RexForwardListResult>)>;
+	readonly closeResult?: RexSimpleResult;
+	readonly keepListenersAfterKill?: boolean;
+	readonly spawnError?: string;
+}
+
+interface Harness {
+	readonly manager: ForwardManager;
+	readonly timers: FakeTimers;
+	readonly handles: FakeHandle[];
+	readonly spawns: Array<{ args: readonly string[]; server: string | undefined }>;
+	readonly listCalls: Array<{ server?: string; sessionId?: string; all?: boolean }>;
+	readonly closeCalls: Array<{ server?: string; sessionId?: string; ids?: readonly string[] }>;
+	readonly notifications: Array<{ message: string; level: string }>;
+	stateChanges(): number;
+}
+
+function harness(options: HarnessOptions = {}): Harness {
+	const timers = createFakeTimers();
+	const handles: FakeHandle[] = [];
+	const spawns: Array<{ args: readonly string[]; server: string | undefined }> = [];
+	const listCalls: Array<{ server?: string; sessionId?: string; all?: boolean }> = [];
+	const closeCalls: Array<{ server?: string; sessionId?: string; ids?: readonly string[] }> = [];
+	const notifications: Array<{ message: string; level: string }> = [];
+	let stateChanges = 0;
+	let listIndex = 0;
+	let clock = 5000;
+	const lists = options.lists ?? [forwardsOk()];
+
+	const deps: ForwardManagerDeps = {
+		rex: {
+			spawnForward(args, scope) {
+				spawns.push({ args, server: scope?.server });
+				if (options.spawnError !== undefined) return { ok: false, error: options.spawnError };
+				const handle = createFakeHandle({ keepListenersAfterKill: options.keepListenersAfterKill });
+				handles.push(handle);
+				return { ok: true, handle };
+			},
+			async listForwards(opts) {
+				listCalls.push({ ...opts });
+				const reply = lists[Math.min(listIndex++, lists.length - 1)];
+				return typeof reply === "function" ? reply() : reply;
+			},
+			async closeForwards(opts) {
+				closeCalls.push({ ...opts });
+				return options.closeResult ?? { ok: true };
+			},
+		},
+		notify: (message, level) => notifications.push({ message, level }),
+		onStateChanged: () => {
+			stateChanges++;
+		},
+		nowMs: () => clock++,
+		setTimer: timers.setTimer,
+		clearTimer: timers.clearTimer,
+	};
+	const manager: ForwardManager = createForwardManager(deps);
+	return {
+		manager,
+		timers,
+		handles,
+		spawns,
+		listCalls,
+		closeCalls,
+		notifications,
+		stateChanges: () => stateChanges,
+	};
+}
+
+/** Starts an open forward, lets it spawn, and returns the pending result with its handle. */
+async function startingOpen(h: Harness, opts: Parameters<ForwardManager["startOpen"]>[0], signal?: AbortSignal) {
+	const result = h.manager.startOpen(opts, signal);
+	await flushAsync();
+	return { result, handle: h.handles[h.handles.length - 1] };
+}
+
+async function openForward(h: Harness, target = "http://127.0.0.1:3000", extra: object = {}): Promise<ManagedForward> {
+	const { result, handle } = await startingOpen(h, { target, ...extra });
+	handle.emitLine("http://127.0.0.1:41000");
+	const res = await result;
+	if (!res.ok) throw new Error(res.error);
+	return res.forward;
+}
+
+describe("startOpen", () => {
+	test("settles ready on the first printed URL, builds args, and correlates the server forward id", async () => {
+		const h = harness({ lists: [forwardsOk("block:old"), forwardsOk("block:old", "block:new")] });
+		const { result, handle } = await startingOpen(h, {
+			host: "studio",
+			sessionId: "session:s1",
+			target: "http://127.0.0.1:3000",
+			bind: "127.0.0.1",
+			port: 4000,
+			urlOnly: true,
+			paneBlockId: "block:p1",
+		});
+		expect(h.spawns).toEqual([
+			{
+				args: [
+					"open",
+					"-s",
+					"session:s1",
+					"-b",
+					"127.0.0.1",
+					"-p",
+					"4000",
+					"--url-only",
+					"--",
+					"http://127.0.0.1:3000",
+				],
+				server: "studio",
+			},
+		]);
+		expect(h.timers.pending(FORWARD_OPEN_STARTUP_MS)).toHaveLength(1);
+
+		handle.emitLine("Forwarding http://127.0.0.1:41000/app.");
+		const res = await result;
+
+		expect(res).toEqual({
+			ok: true,
+			forward: {
+				id: "fwd-1",
+				kind: "open",
+				host: "studio",
+				sessionId: "session:s1",
+				serverForwardId: "block:new",
+				target: "http://127.0.0.1:3000",
+				url: "http://127.0.0.1:41000/app",
+				paneBlockId: "block:p1",
+				createdAt: 5000,
+			},
+		});
+		expect(h.timers.pending()).toHaveLength(0);
+		expect(h.listCalls).toEqual([
+			{ server: "studio", all: true },
+			{ server: "studio", all: true },
+		]);
+		expect(h.manager.list()).toHaveLength(1);
+		expect(h.stateChanges()).toBe(1);
+	});
+
+	test("omits optional args and the server scope for a local forward", async () => {
+		const h = harness();
+		await openForward(h, "3000");
+		expect(h.spawns[0]).toEqual({ args: ["open", "--", "3000"], server: undefined });
+		expect(h.listCalls[0]).toEqual({ all: true });
+	});
+
+	test("ignores output without a URL until one appears", async () => {
+		const h = harness();
+		const { result, handle } = await startingOpen(h, { target: "3000" });
+		handle.emitLine("connecting to server");
+		handle.emitLine("see ftp://example.com or http://");
+		await flushAsync();
+		expect(h.manager.list()).toHaveLength(0);
+		handle.emitLine("http://localhost:5555");
+		const res = await result;
+		expect(res.ok && res.forward.url).toBe("http://localhost:5555");
+	});
+
+	test("settles ready without a URL when the startup timer elapses with the process alive", async () => {
+		const h = harness();
+		const { result, handle } = await startingOpen(h, { target: "3000" });
+		h.timers.fire(FORWARD_OPEN_STARTUP_MS);
+		const res = await result;
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.forward.url).toBeUndefined();
+		expect(handle.killed).toBe(false);
+		expect(h.manager.list()).toEqual([res.forward]);
+	});
+
+	test("returns sanitized stderr when the process exits before startup settles", async () => {
+		const h = harness();
+		const { result, handle } = await startingOpen(h, { target: "3000" });
+		handle.emitClose(1, "\u001b[31merror:\u001b[0m no such\nblock\u0007");
+		const res = await result;
+		expect(res).toEqual({ ok: false, error: "error: no such block" });
+		expect(h.manager.list()).toHaveLength(0);
+		expect(h.stateChanges()).toBe(0);
+		expect(h.timers.pending()).toHaveLength(0);
+	});
+
+	test("reports the exit code, or an immediate exit, when there is no stderr", async () => {
+		const withCode = harness();
+		const first = await startingOpen(withCode, { target: "3000" });
+		first.handle.emitClose(3);
+		expect(await first.result).toEqual({ ok: false, error: "rex forward open exited with code 3" });
+
+		const noCode = harness();
+		const second = await startingOpen(noCode, { target: "3000" });
+		second.handle.emitClose(null);
+		expect(await second.result).toEqual({ ok: false, error: "rex forward open exited immediately" });
+	});
+
+	test("kills the process and returns aborted when the signal fires during startup", async () => {
+		const h = harness();
+		const controller = new AbortController();
+		const { result, handle } = await startingOpen(h, { target: "3000" }, controller.signal);
+		controller.abort();
+		expect(await result).toEqual({ ok: false, error: "aborted" });
+		expect(handle.killed).toBe(true);
+		expect(h.manager.list()).toHaveLength(0);
+		expect(h.timers.pending()).toHaveLength(0);
+	});
+
+	test("does not spawn when already aborted, or when aborted while snapshotting forwards", async () => {
+		const pre = harness();
+		const preAborted = AbortSignal.abort();
+		expect(await pre.manager.startOpen({ target: "3000" }, preAborted)).toEqual({ ok: false, error: "aborted" });
+		expect(pre.spawns).toHaveLength(0);
+
+		const controller = new AbortController();
+		const during = harness({
+			lists: [
+				async () => {
+					controller.abort();
+					return forwardsOk();
+				},
+			],
+		});
+		expect(await during.manager.startOpen({ target: "3000" }, controller.signal)).toEqual({
+			ok: false,
+			error: "aborted",
+		});
+		expect(during.spawns).toHaveLength(0);
+	});
+
+	test("closes the server forward it created when aborted after it appeared", async () => {
+		const controller = new AbortController();
+		const h = harness({
+			lists: [
+				forwardsOk(),
+				async () => {
+					controller.abort();
+					return forwardsOk("block:new");
+				},
+			],
+		});
+		const { result, handle } = await startingOpen(h, { host: "studio", sessionId: "session:s1", target: "3000" }, controller.signal);
+		handle.emitLine("http://127.0.0.1:41000");
+		expect(await result).toEqual({ ok: false, error: "aborted" });
+		expect(handle.killed).toBe(true);
+		expect(h.closeCalls).toEqual([{ server: "studio", sessionId: "session:s1", ids: ["block:new"] }]);
+		expect(h.manager.list()).toHaveLength(0);
+	});
+
+	test("fails when the process exits right after the URL, before it is registered", async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const h = harness({
+			lists: [
+				forwardsOk(),
+				async () => {
+					await gate;
+					return forwardsOk("block:new");
+				},
+			],
+		});
+		const { result, handle } = await startingOpen(h, { target: "3000" });
+		handle.emitLine("http://127.0.0.1:41000");
+		await flushAsync();
+		handle.emitClose(1, "bind failed");
+		release();
+		expect(await result).toEqual({ ok: false, error: "bind failed" });
+		expect(h.manager.list()).toHaveLength(0);
+		expect(h.notifications).toHaveLength(0);
+	});
+
+	test("leaves serverForwardId unset when the diff is ambiguous, empty, or the listing fails", async () => {
+		const ambiguous = harness({ lists: [forwardsOk("a"), forwardsOk("a", "b", "c")] });
+		expect((await openForward(ambiguous)).serverForwardId).toBeUndefined();
+
+		const unchanged = harness({ lists: [forwardsOk("a"), forwardsOk("a")] });
+		expect((await openForward(unchanged)).serverForwardId).toBeUndefined();
+
+		const baselineFails = harness({ lists: [{ ok: false, error: "boom" }, forwardsOk("x")] });
+		expect((await openForward(baselineFails)).serverForwardId).toBeUndefined();
+
+		const afterFails = harness({ lists: [forwardsOk("a"), { ok: false, error: "boom" }] });
+		expect((await openForward(afterFails)).serverForwardId).toBeUndefined();
+	});
+
+	test("does not claim a server forward already owned by another managed forward", async () => {
+		const h = harness({
+			lists: [forwardsOk(), forwardsOk("block:f1"), forwardsOk("block:f1"), forwardsOk("block:f1", "block:f2")],
+		});
+		const first = await openForward(h, "3000");
+		const second = await openForward(h, "4000");
+		expect(first.serverForwardId).toBe("block:f1");
+		expect(second.serverForwardId).toBe("block:f2");
+		expect(second.id).toBe("fwd-2");
+	});
+
+	test("runs concurrent starts one at a time so server ids cannot cross", async () => {
+		const h = harness({
+			lists: [forwardsOk(), forwardsOk("block:f1"), forwardsOk("block:f1"), forwardsOk("block:f1", "block:f2")],
+		});
+		const first = h.manager.startOpen({ target: "3000" });
+		const second = h.manager.startOpen({ target: "4000" });
+		await flushAsync();
+		expect(h.spawns).toHaveLength(1);
+		h.handles[0].emitLine("http://127.0.0.1:41000");
+		await flushAsync();
+		expect(h.spawns).toHaveLength(2);
+		h.handles[1].emitLine("http://127.0.0.1:41001");
+		const [a, b] = await Promise.all([first, second]);
+		expect(a.ok && a.forward.serverForwardId).toBe("block:f1");
+		expect(b.ok && b.forward.serverForwardId).toBe("block:f2");
+	});
+
+	test("rejects unsafe input without spawning", async () => {
+		const h = harness();
+		const cases = [
+			{ target: "" },
+			{ target: "   " },
+			{ target: "-evil" },
+			{ target: "http://x\u0000y" },
+			{ target: "http://x\ny" },
+			{ target: "3000", bind: "-x" },
+			{ target: "3000", port: 70000 },
+			{ target: "3000", port: 1.5 },
+			{ target: "3000", host: "-S" },
+			{ target: "3000", host: "bad host" },
+			{ target: "3000", sessionId: "bad session" },
+		];
+		for (const c of cases) {
+			const res = await h.manager.startOpen(c);
+			expect(res.ok).toBe(false);
+		}
+		expect(h.spawns).toHaveLength(0);
+		expect(h.manager.list()).toHaveLength(0);
+	});
+
+	test("surfaces a failed spawn as a sanitized error", async () => {
+		const h = harness({ spawnError: "invalid_rex_host\u0007" });
+		expect(await h.manager.startOpen({ target: "3000" })).toEqual({ ok: false, error: "invalid_rex_host" });
+	});
+});
+
+describe("startTunnel", () => {
+	test("passes -s/-L/-R, scopes to the host, and registers only after the settle window", async () => {
+		const h = harness({ lists: [forwardsOk("block:old"), forwardsOk("block:old", "block:t1", "block:t2")] });
+		const result = h.manager.startTunnel({
+			host: "studio",
+			sessionId: "session:s1",
+			local: ["8080:127.0.0.1:80", "9090:127.0.0.1:90"],
+			remote: ["7070:127.0.0.1:70"],
+		});
+		await flushAsync();
+		expect(h.spawns).toEqual([
+			{
+				args: [
+					"new",
+					"-s",
+					"session:s1",
+					"-L",
+					"8080:127.0.0.1:80",
+					"-L",
+					"9090:127.0.0.1:90",
+					"-R",
+					"7070:127.0.0.1:70",
+				],
+				server: "studio",
+			},
+		]);
+		expect(h.manager.list()).toHaveLength(0);
+		expect(h.timers.pending(FORWARD_TUNNEL_SETTLE_MS)).toHaveLength(1);
+
+		h.timers.fire(FORWARD_TUNNEL_SETTLE_MS);
+		const res = await result;
+		expect(res).toEqual({
+			ok: true,
+			forward: {
+				id: "fwd-1",
+				kind: "tunnel",
+				host: "studio",
+				sessionId: "session:s1",
+				serverForwardId: "block:t1",
+				target: "-L 8080:127.0.0.1:80 -L 9090:127.0.0.1:90 -R 7070:127.0.0.1:70",
+				createdAt: 5000,
+			},
+		});
+		expect(h.stateChanges()).toBe(1);
+
+		// Every server forward the process created is cleaned up on close.
+		await h.manager.close("fwd-1");
+		expect(h.closeCalls).toEqual([
+			{ server: "studio", sessionId: "session:s1", ids: ["block:t1", "block:t2"] },
+		]);
+	});
+
+	test("ignores printed URLs and waits for the settle timer", async () => {
+		const h = harness();
+		const result = h.manager.startTunnel({ local: ["8080:127.0.0.1:80"] });
+		await flushAsync();
+		h.handles[0].emitLine("http://127.0.0.1:41000");
+		await flushAsync();
+		expect(h.manager.list()).toHaveLength(0);
+		h.timers.fire(FORWARD_TUNNEL_SETTLE_MS);
+		expect((await result).ok).toBe(true);
+	});
+
+	test("fails fast with the process error when it exits during the settle window", async () => {
+		const h = harness();
+		const result = h.manager.startTunnel({ local: ["8080:127.0.0.1:80"] });
+		await flushAsync();
+		h.handles[0].emitClose(1, "listen tcp 127.0.0.1:8080: address already in use");
+		expect(await result).toEqual({ ok: false, error: "listen tcp 127.0.0.1:8080: address already in use" });
+		expect(h.manager.list()).toHaveLength(0);
+		expect(h.stateChanges()).toBe(0);
+		expect(h.timers.pending()).toHaveLength(0);
+	});
+
+	test("kills the process when aborted during the settle window", async () => {
+		const h = harness();
+		const controller = new AbortController();
+		const result = h.manager.startTunnel({ remote: ["8080:127.0.0.1:80"] }, controller.signal);
+		await flushAsync();
+		controller.abort();
+		expect(await result).toEqual({ ok: false, error: "aborted" });
+		expect(h.handles[0].killed).toBe(true);
+		expect(h.manager.list()).toHaveLength(0);
+	});
+
+	test("requires at least one safe -L or -R spec", async () => {
+		const h = harness();
+		const cases = [
+			{},
+			{ local: [], remote: [] },
+			{ local: [""] },
+			{ local: ["  "] },
+			{ remote: ["-L"] },
+			{ local: ["8080:127.0.0.1:80", "bad\u0000spec"] },
+			{ local: ["8080:127.0.0.1:80\n-R"] },
+			{ local: ["8080:127.0.0.1:80"], host: "-x" },
+			{ local: ["8080:127.0.0.1:80"], sessionId: "bad session" },
+		];
+		for (const c of cases) {
+			expect((await h.manager.startTunnel(c)).ok).toBe(false);
+		}
+		expect(h.spawns).toHaveLength(0);
+	});
+});
+
+describe("close", () => {
+	test("closes by managed id: kills the process, removes the entry, and cleans the server forward", async () => {
+		const h = harness({ lists: [forwardsOk(), forwardsOk("block:f1")] });
+		const fwd = await openForward(h, "3000", { host: "studio", sessionId: "session:s1" });
+		const handle = h.handles[0];
+		const before = h.stateChanges();
+
+		const res = await h.manager.close(fwd.id);
+
+		expect(res).toEqual({ ok: true, closed: fwd });
+		expect(handle.killed).toBe(true);
+		expect(h.manager.list()).toHaveLength(0);
+		expect(h.stateChanges()).toBe(before + 1);
+		expect(h.closeCalls).toEqual([{ server: "studio", sessionId: "session:s1", ids: ["block:f1"] }]);
+		expect(h.notifications).toHaveLength(0);
+	});
+
+	test("closes by server forward id", async () => {
+		const h = harness({ lists: [forwardsOk(), forwardsOk("block:f1")] });
+		const fwd = await openForward(h);
+		const res = await h.manager.close("block:f1");
+		expect(res).toEqual({ ok: true, closed: fwd });
+		expect(h.manager.list()).toHaveLength(0);
+	});
+
+	test("skips server cleanup when no server forward id is known", async () => {
+		const h = harness();
+		const fwd = await openForward(h);
+		expect(await h.manager.close(fwd.id)).toEqual({ ok: true, closed: fwd });
+		expect(h.closeCalls).toHaveLength(0);
+	});
+
+	test("reports unknown ids and closes each forward once", async () => {
+		const h = harness();
+		const fwd = await openForward(h);
+		expect(await h.manager.close("fwd-99")).toEqual({ ok: false, error: "unknown managed forward: fwd-99" });
+		expect((await h.manager.close(fwd.id)).ok).toBe(true);
+		expect((await h.manager.close(fwd.id)).ok).toBe(false);
+	});
+
+	test("returns a sanitized warning, but still closes, when server cleanup fails", async () => {
+		const h = harness({
+			lists: [forwardsOk(), forwardsOk("block:f1")],
+			closeResult: { ok: false, error: "no such\nforward" },
+		});
+		const fwd = await openForward(h);
+		const res = await h.manager.close(fwd.id);
+		expect(res).toEqual({ ok: true, closed: fwd, warning: "Server forward cleanup failed: no such forward" });
+		expect(h.manager.list()).toHaveLength(0);
+	});
+
+	test("an exit reported after an intentional close does not notify", async () => {
+		const h = harness({ keepListenersAfterKill: true });
+		const fwd = await openForward(h);
+		const before = h.stateChanges();
+		await h.manager.close(fwd.id);
+		h.handles[0].emitClose(143);
+		expect(h.notifications).toHaveLength(0);
+		expect(h.stateChanges()).toBe(before + 1);
+	});
+});
+
+describe("closeAll", () => {
+	test("closes forwards across local and remote hosts and cleans each server forward", async () => {
+		const h = harness({
+			lists: [
+				forwardsOk(),
+				forwardsOk("block:local1"),
+				forwardsOk(),
+				forwardsOk("block:remote1"),
+				forwardsOk(),
+				forwardsOk(),
+			],
+		});
+		const local = await openForward(h, "3000");
+		const remote = await openForward(h, "4000", { host: "studio", sessionId: "session:r1" });
+		const bare = await openForward(h, "5000", { host: "studio" });
+		expect(local.serverForwardId).toBe("block:local1");
+		expect(remote.serverForwardId).toBe("block:remote1");
+		expect(bare.serverForwardId).toBeUndefined();
+
+		const res = await h.manager.closeAll();
+
+		expect(res).toEqual({ closedCount: 3, warnings: [] });
+		expect(h.handles.every((hd) => hd.killed)).toBe(true);
+		expect(h.manager.list()).toHaveLength(0);
+		expect(h.closeCalls).toEqual([
+			{ ids: ["block:local1"] },
+			{ server: "studio", sessionId: "session:r1", ids: ["block:remote1"] },
+		]);
+		expect(h.notifications).toHaveLength(0);
+	});
+
+	test("collects cleanup warnings and is a no-op when nothing is managed", async () => {
+		const h = harness({
+			lists: [forwardsOk(), forwardsOk("block:f1")],
+			closeResult: { ok: false, error: "gone" },
+		});
+		await openForward(h);
+		expect(await h.manager.closeAll()).toEqual({
+			closedCount: 1,
+			warnings: ["fwd-1: Server forward cleanup failed: gone"],
+		});
+		expect(await h.manager.closeAll()).toEqual({ closedCount: 0, warnings: [] });
+	});
+
+	test("aborts forwards that are still starting", async () => {
+		const h = harness();
+		const { result, handle } = await startingOpen(h, { target: "3000" });
+		const closed = await h.manager.closeAll();
+		expect(closed.closedCount).toBe(0);
+		expect(await result).toEqual({ ok: false, error: "aborted" });
+		expect(handle.killed).toBe(true);
+		expect(h.manager.list()).toHaveLength(0);
+	});
+});
+
+describe("unexpected exit", () => {
+	test("removes the entry and notifies once with a sanitized reason", async () => {
+		const h = harness();
+		const fwd = await openForward(h, "http://127.0.0.1:3000");
+		const before = h.stateChanges();
+
+		h.handles[0].emitClose(1, "connection\nlost\u0007");
+
+		expect(h.manager.list()).toHaveLength(0);
+		expect(h.stateChanges()).toBe(before + 1);
+		expect(h.notifications).toEqual([
+			{
+				message: `Port forward ${fwd.id} (http://127.0.0.1:3000) stopped unexpectedly: connection lost`,
+				level: "warning",
+			},
+		]);
+
+		h.handles[0].emitClose(1, "again");
+		expect(h.notifications).toHaveLength(1);
+	});
+
+	test("reports the exit code when stderr is empty, for tunnels too", async () => {
+		const h = harness();
+		const result = h.manager.startTunnel({ local: ["8080:127.0.0.1:80"] });
+		await flushAsync();
+		h.timers.fire(FORWARD_TUNNEL_SETTLE_MS);
+		await result;
+		h.handles[0].emitClose(2);
+		expect(h.notifications).toEqual([
+			{
+				message: "Port forward fwd-1 (-L 8080:127.0.0.1:80) stopped unexpectedly: rex forward new exited with code 2",
+				level: "warning",
+			},
+		]);
+		expect(h.manager.list()).toHaveLength(0);
+	});
+
+	test("one forward exiting leaves the others registered", async () => {
+		const h = harness();
+		await openForward(h, "3000");
+		const second = await openForward(h, "4000");
+		h.handles[0].emitClose(1);
+		expect(h.manager.list()).toEqual([second]);
+	});
+});
+
+describe("formatManagedForwardSummary", () => {
+	test("renders id, kind, target, url, and scope details on one line", () => {
+		const fwd: ManagedForward = {
+			id: "fwd-2",
+			kind: "open",
+			host: "studio",
+			sessionId: "session:s1",
+			serverForwardId: "block:f1",
+			target: "http://127.0.0.1:3000",
+			url: "http://127.0.0.1:41000",
+			paneBlockId: "block:p1",
+			createdAt: 1,
+		};
+		expect(formatManagedForwardSummary(fwd, "  ")).toBe(
+			"  fwd-2 [open] http://127.0.0.1:3000 -> http://127.0.0.1:41000 (host: studio, session: session:s1, server id: block:f1, pane: block:p1)",
+		);
+		expect(formatManagedForwardSummary({ id: "fwd-3", kind: "tunnel", target: "-L 1:h:2\nx", createdAt: 1 })).toBe(
+			"fwd-3 [tunnel] -L 1:h:2 x",
+		);
+	});
+});
