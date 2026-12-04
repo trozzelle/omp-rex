@@ -92,6 +92,8 @@ interface HarnessOptions {
 	readonly closeResult?: RexSimpleResult;
 	readonly keepListenersAfterKill?: boolean;
 	readonly spawnError?: string;
+	/** `closeForwards` waits on this before replying. */
+	readonly closeGate?: Promise<void>;
 }
 
 interface Harness {
@@ -102,6 +104,8 @@ interface Harness {
 	readonly listCalls: Array<{ server?: string; sessionId?: string; all?: boolean }>;
 	readonly closeCalls: Array<{ server?: string; sessionId?: string; ids?: readonly string[] }>;
 	readonly notifications: Array<{ message: string; level: string }>;
+	readonly listSignals: Array<AbortSignal | undefined>;
+	readonly closeSignals: Array<AbortSignal | undefined>;
 	stateChanges(): number;
 }
 
@@ -112,6 +116,8 @@ function harness(options: HarnessOptions = {}): Harness {
 	const listCalls: Array<{ server?: string; sessionId?: string; all?: boolean }> = [];
 	const closeCalls: Array<{ server?: string; sessionId?: string; ids?: readonly string[] }> = [];
 	const notifications: Array<{ message: string; level: string }> = [];
+	const listSignals: Array<AbortSignal | undefined> = [];
+	const closeSignals: Array<AbortSignal | undefined> = [];
 	let stateChanges = 0;
 	let listIndex = 0;
 	let clock = 5000;
@@ -126,13 +132,16 @@ function harness(options: HarnessOptions = {}): Harness {
 				handles.push(handle);
 				return { ok: true, handle };
 			},
-			async listForwards(opts) {
+			async listForwards(opts, signal) {
 				listCalls.push({ ...opts });
+				listSignals.push(signal);
 				const reply = lists[Math.min(listIndex++, lists.length - 1)];
 				return typeof reply === "function" ? reply() : reply;
 			},
-			async closeForwards(opts) {
+			async closeForwards(opts, signal) {
 				closeCalls.push({ ...opts });
+				closeSignals.push(signal);
+				await options.closeGate;
 				return options.closeResult ?? { ok: true };
 			},
 		},
@@ -153,6 +162,8 @@ function harness(options: HarnessOptions = {}): Harness {
 		listCalls,
 		closeCalls,
 		notifications,
+		listSignals,
+		closeSignals,
 		stateChanges: () => stateChanges,
 	};
 }
@@ -331,8 +342,67 @@ describe("startOpen", () => {
 		handle.emitLine("http://127.0.0.1:41000");
 		expect(await result).toEqual({ ok: false, error: "aborted" });
 		expect(handle.killed).toBe(true);
-		expect(h.closeCalls).toEqual([{ server: "studio", sessionId: "session:s1", ids: ["block:new"] }]);
+		expect(h.closeCalls).toEqual([{ server: "studio", ids: ["block:new"] }]);
 		expect(h.manager.list()).toHaveLength(0);
+	});
+
+	test("closes the server forward created before an abort during the startup wait", async () => {
+		const controller = new AbortController();
+		const h = harness({ lists: [forwardsOk("block:old"), forwardsOk("block:old", "block:new")] });
+		const { result, handle } = await startingOpen(
+			h,
+			{ host: "studio", sessionId: "session:s1", target: "3000" },
+			controller.signal,
+		);
+		controller.abort();
+		expect(await result).toEqual({ ok: false, error: "aborted" });
+		expect(handle.killed).toBe(true);
+		expect(h.closeCalls).toEqual([{ server: "studio", ids: ["block:new"] }]);
+		expect(h.listCalls).toHaveLength(2);
+		expect(h.manager.list()).toHaveLength(0);
+	});
+
+	test("closes the server forward when the post-startup listing is aborted and fails", async () => {
+		const controller = new AbortController();
+		const h = harness({
+			lists: [
+				forwardsOk("block:old"),
+				async () => {
+					controller.abort();
+					return { ok: false, error: "aborted" };
+				},
+				forwardsOk("block:old", "block:new"),
+			],
+		});
+		const { result, handle } = await startingOpen(h, { target: "3000" }, controller.signal);
+		handle.emitLine("http://127.0.0.1:41000");
+		expect(await result).toEqual({ ok: false, error: "aborted" });
+		expect(handle.killed).toBe(true);
+		expect(h.closeCalls).toEqual([{ ids: ["block:new"] }]);
+	});
+
+	test("does not touch the server when an aborted start created nothing", async () => {
+		const controller = new AbortController();
+		const h = harness({ lists: [forwardsOk("block:old")] });
+		const { result, handle } = await startingOpen(h, { target: "3000" }, controller.signal);
+		controller.abort();
+		expect(await result).toEqual({ ok: false, error: "aborted" });
+		expect(handle.killed).toBe(true);
+		expect(h.closeCalls).toHaveLength(0);
+	});
+
+	test("a failed or aborted start does not block later starts", async () => {
+		const h = harness({ lists: [forwardsOk(), forwardsOk(), forwardsOk("block:f1")] });
+		const failing = await startingOpen(h, { target: "3000" });
+		failing.handle.emitClose(1, "boom");
+		expect(await failing.result).toEqual({ ok: false, error: "boom" });
+		const controller = new AbortController();
+		const aborted = await startingOpen(h, { target: "3000" }, controller.signal);
+		controller.abort();
+		expect(await aborted.result).toEqual({ ok: false, error: "aborted" });
+		const fwd = await openForward(h, "4000");
+		expect(fwd.id).toBe("fwd-1");
+		expect(h.manager.list()).toEqual([fwd]);
 	});
 
 	test("fails when the process exits right after the URL, before it is registered", async () => {
@@ -415,6 +485,7 @@ describe("startOpen", () => {
 			{ target: "3000", host: "-S" },
 			{ target: "3000", host: "bad host" },
 			{ target: "3000", sessionId: "bad session" },
+			{ target: "3000", paneBlockId: "bad pane" },
 		];
 		for (const c of cases) {
 			const res = await h.manager.startOpen(c);
@@ -478,7 +549,7 @@ describe("startTunnel", () => {
 		// Every server forward the process created is cleaned up on close.
 		await h.manager.close("fwd-1");
 		expect(h.closeCalls).toEqual([
-			{ server: "studio", sessionId: "session:s1", ids: ["block:t1", "block:t2"] },
+			{ server: "studio", ids: ["block:t1", "block:t2"] },
 		]);
 	});
 
@@ -548,7 +619,7 @@ describe("close", () => {
 		expect(handle.killed).toBe(true);
 		expect(h.manager.list()).toHaveLength(0);
 		expect(h.stateChanges()).toBe(before + 1);
-		expect(h.closeCalls).toEqual([{ server: "studio", sessionId: "session:s1", ids: ["block:f1"] }]);
+		expect(h.closeCalls).toEqual([{ server: "studio", ids: ["block:f1"] }]);
 		expect(h.notifications).toHaveLength(0);
 	});
 
@@ -623,7 +694,7 @@ describe("closeAll", () => {
 		expect(h.manager.list()).toHaveLength(0);
 		expect(h.closeCalls).toEqual([
 			{ ids: ["block:local1"] },
-			{ server: "studio", sessionId: "session:r1", ids: ["block:remote1"] },
+			{ server: "studio", ids: ["block:remote1"] },
 		]);
 		expect(h.notifications).toHaveLength(0);
 	});
@@ -639,6 +710,38 @@ describe("closeAll", () => {
 			warnings: ["fwd-1: Server forward cleanup failed: gone"],
 		});
 		expect(await h.manager.closeAll()).toEqual({ closedCount: 0, warnings: [] });
+	});
+
+	test("does not resolve until an in-flight start has finished closing its server forward", async () => {
+		let releaseClose!: () => void;
+		const closeGate = new Promise<void>((resolve) => {
+			releaseClose = resolve;
+		});
+		const h = harness({
+			lists: [forwardsOk("block:old"), forwardsOk("block:old", "block:new")],
+			closeGate,
+		});
+		const { result } = await startingOpen(h, { target: "3000" });
+		let resolved = false;
+		const closing = h.manager.closeAll().then((res) => {
+			resolved = true;
+			return res;
+		});
+		await flushAsync();
+		expect(h.closeCalls).toEqual([{ ids: ["block:new"] }]);
+		expect(resolved).toBe(false);
+		releaseClose();
+		expect(await closing).toEqual({ closedCount: 0, warnings: [] });
+		expect(await result).toEqual({ ok: false, error: "aborted" });
+	});
+
+	test("bounds teardown of in-flight starts with the closeAll signal", async () => {
+		const h = harness({ lists: [forwardsOk("block:old"), forwardsOk("block:old", "block:new")] });
+		await startingOpen(h, { target: "3000" });
+		const controller = new AbortController();
+		await h.manager.closeAll(controller.signal);
+		expect(h.listSignals[h.listSignals.length - 1]).toBe(controller.signal);
+		expect(h.closeSignals).toEqual([controller.signal]);
 	});
 
 	test("aborts forwards that are still starting", async () => {

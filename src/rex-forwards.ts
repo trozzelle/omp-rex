@@ -103,7 +103,6 @@ interface LaunchSpec {
 	readonly label: string;
 	readonly args: readonly string[];
 	readonly host?: string;
-	readonly sessionId?: string;
 	readonly startupMs: number;
 	readonly detectUrl: boolean;
 	/** Upper bound on how many new server forwards this process may have created. */
@@ -170,10 +169,40 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 
 	const snapshotServerIds = async (
 		scope: { readonly server?: string },
-		signal: AbortSignal,
+		signal: AbortSignal | undefined,
 	): Promise<Set<string> | undefined> => {
 		const res = await rex.listForwards({ ...scope, all: true }, signal);
 		return res.ok ? new Set(res.forwards.map((f) => f.id)) : undefined;
+	};
+
+	/** Server forwards a start created: new since `baseline`, not owned by a registered forward, within the spec's bound. */
+	const newServerIds = (spec: LaunchSpec, baseline: ReadonlySet<string>, after: ReadonlySet<string>): string[] => {
+		const claimed = serverIdsOnHost(spec.host);
+		const created = [...after].filter((id) => !baseline.has(id) && !claimed.has(id));
+		return created.length > 0 && created.length <= spec.maxServerForwards ? created : [];
+	};
+
+	/** Bounds teardown work while `closeAll` runs; otherwise teardown is not tied to the aborted start's signal. */
+	let teardownSignal: AbortSignal | undefined;
+
+	/** Kills an aborted start's process and closes any server forward it already created. */
+	const abandonStart = async (
+		spec: LaunchSpec,
+		run: ForwardRun,
+		baseline: ReadonlySet<string> | undefined,
+		known: ReadonlySet<string> | undefined,
+	): Promise<void> => {
+		run.phase = "done";
+		run.handle.kill();
+		if (baseline === undefined) return;
+		const after = known ?? (await snapshotServerIds(spec.listScope, teardownSignal));
+		if (after === undefined) return;
+		const ids = newServerIds(spec, baseline, after);
+		if (ids.length === 0) return;
+		await rex.closeForwards(
+			{ ...(spec.host !== undefined ? { server: spec.host } : {}), ids },
+			teardownSignal,
+		);
 	};
 
 	const launch = async (spec: LaunchSpec, signal: AbortSignal): Promise<LaunchResult> => {
@@ -211,8 +240,7 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 			return { ok: false, error: outcome.error };
 		}
 		if (outcome.kind === "aborted") {
-			run.phase = "done";
-			run.handle.kill();
+			await abandonStart(spec, run, baseline, undefined);
 			return { ok: false, error: "aborted" };
 		}
 		run.phase = "running";
@@ -222,24 +250,13 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 		}
 
 		let serverIds: string[] = [];
+		let after: Set<string> | undefined;
 		if (baseline !== undefined) {
-			const after = await snapshotServerIds(spec.listScope, signal);
-			if (after !== undefined) {
-				const claimed = serverIdsOnHost(spec.host);
-				const created = [...after].filter((id) => !baseline.has(id) && !claimed.has(id));
-				if (created.length > 0 && created.length <= spec.maxServerForwards) serverIds = created;
-			}
+			after = await snapshotServerIds(spec.listScope, signal);
+			if (after !== undefined) serverIds = newServerIds(spec, baseline, after);
 		}
 		if (signal.aborted) {
-			run.phase = "done";
-			run.handle.kill();
-			if (serverIds.length > 0) {
-				await rex.closeForwards({
-					...(spec.host !== undefined ? { server: spec.host } : {}),
-					...(spec.sessionId !== undefined ? { sessionId: spec.sessionId } : {}),
-					ids: serverIds,
-				});
-			}
+			await abandonStart(spec, run, baseline, after);
 			return { ok: false, error: "aborted" };
 		}
 		if (run.exit !== undefined) {
@@ -293,7 +310,6 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 		const res = await rex.closeForwards(
 			{
 				...(forward.host !== undefined ? { server: forward.host } : {}),
-				...(forward.sessionId !== undefined ? { sessionId: forward.sessionId } : {}),
 				ids: rec.serverIds,
 			},
 			signal,
@@ -314,6 +330,9 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 			if (opts.bind !== undefined && !isSafeArg(opts.bind)) {
 				return Promise.resolve({ ok: false, error: "invalid_forward_bind" });
 			}
+			if (opts.paneBlockId !== undefined && !isValidRexBlock(opts.paneBlockId)) {
+				return Promise.resolve({ ok: false, error: "invalid_pane_block" });
+			}
 			if (opts.port !== undefined && (!Number.isInteger(opts.port) || opts.port < 0 || opts.port > 65535)) {
 				return Promise.resolve({ ok: false, error: "invalid_forward_port" });
 			}
@@ -332,7 +351,6 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 						label: "rex forward open",
 						args,
 						...(opts.host !== undefined ? { host: opts.host } : {}),
-						...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
 						startupMs: FORWARD_OPEN_STARTUP_MS,
 						detectUrl: true,
 						maxServerForwards: 1,
@@ -378,7 +396,6 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 						label: "rex forward new",
 						args,
 						...(opts.host !== undefined ? { host: opts.host } : {}),
-						...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
 						startupMs: FORWARD_TUNNEL_SETTLE_MS,
 						detectUrl: false,
 						maxServerForwards: local.length + remote.length,
@@ -409,14 +426,23 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 		},
 
 		async closeAll(signal) {
-			for (const controller of pendingStarts) controller.abort();
-			const recs = [...records.values()];
-			const results = await Promise.all(recs.map((rec) => closeRecord(rec, signal)));
-			const warnings: string[] = [];
-			for (const res of results) {
-				if (res.ok && res.warning) warnings.push(`${res.closed.id}: ${res.warning}`);
+			const previousTeardown = teardownSignal;
+			teardownSignal = signal;
+			try {
+				for (const controller of pendingStarts) controller.abort();
+				const recs = [...records.values()];
+				const [results] = await Promise.all([
+					Promise.all(recs.map((rec) => closeRecord(rec, signal))),
+					startQueue,
+				]);
+				const warnings: string[] = [];
+				for (const res of results) {
+					if (res.ok && res.warning) warnings.push(`${res.closed.id}: ${res.warning}`);
+				}
+				return { closedCount: recs.length, warnings };
+			} finally {
+				teardownSignal = previousTeardown;
 			}
-			return { closedCount: recs.length, warnings };
 		},
 	};
 }
