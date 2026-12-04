@@ -75,6 +75,7 @@ export interface ScanAgentsDeps {
 		"listSessions" | "listBlocks" | "inspectSession" | "queryBlockProgramStatus"
 	>;
 	readonly registry?: Pick<PaneRegistry, "get">;
+	/** The local OMP session and pane: neither applies to a scan of a remote `host`. */
 	readonly currentSessionId: string | null;
 	readonly currentBlockId: string | null;
 }
@@ -90,10 +91,16 @@ export interface ScanAgentsOptions {
 	 */
 	readonly redactForeignText?: boolean;
 	/**
-	 * Scans this Rex host (label or server address) instead of the local server. Its sessions are
-	 * its own, so without a `currentSessionId` the scope defaults to `server`.
+	 * Scans this Rex host (label or server address) instead of the local server. Its sessions and
+	 * blocks are its own, so the local session and pane never apply there: the scope defaults to
+	 * `server`, no pane counts as this one, and only panes tracked for that host count as tracked.
 	 */
 	readonly host?: string;
+	/**
+	 * The session `scope: "session"` scans, and the one a `server` scan lists first. Defaults to
+	 * the local session; a remote `host` has no default, so its session scan must name one.
+	 */
+	readonly sessionId?: string;
 	readonly signal?: AbortSignal;
 }
 
@@ -186,8 +193,11 @@ export async function scanAgents(
 	options: ScanAgentsOptions = {},
 ): Promise<ScanAgentsResult> {
 	const hostScope = paneServerScope({ host: options.host });
-	const scope: AgentRadarScope =
-		options.scope ?? (options.host !== undefined && !deps.currentSessionId ? "server" : "session");
+	const remote = options.host !== undefined;
+	// A remote host's sessions and blocks are its own: the local session and pane never apply there.
+	const currentSessionId = options.sessionId ?? (remote ? null : deps.currentSessionId);
+	const currentBlockId = remote ? null : deps.currentBlockId;
+	const scope: AgentRadarScope = options.scope ?? (remote ? "server" : "session");
 	const stateFilter: AgentRadarStateFilter = options.state ?? "all";
 	const includeSelf = options.includeSelf === true;
 	const signal = options.signal;
@@ -202,10 +212,15 @@ export async function scanAgents(
 	const isAborted = (): boolean => Boolean(signal?.aborted || sawAborted);
 
 	if (scope === "session") {
-		if (!deps.currentSessionId) {
-			return { ok: false, error: "Could not resolve current Rex session." };
+		if (!currentSessionId) {
+			return {
+				ok: false,
+				error: remote
+					? "Scanning one session on a remote Rex host needs its session id; omit scope to scan the whole server."
+					: "Could not resolve current Rex session.",
+			};
 		}
-		const sessionId = deps.currentSessionId;
+		const sessionId = currentSessionId;
 		const [sessionRes, blocksRes] = await Promise.all([
 			deps.rex.inspectSession(sessionId, signal, hostScope),
 			deps.rex.listBlocks(sessionId, signal, hostScope),
@@ -240,7 +255,7 @@ export async function scanAgents(
 		for (const s of sessionsRes.sessions) {
 			if (seenSessions.has(s.sessionId)) continue;
 			seenSessions.add(s.sessionId);
-			if (deps.currentSessionId !== null && s.sessionId === deps.currentSessionId) {
+			if (currentSessionId !== null && s.sessionId === currentSessionId) {
 				currentFirst.push(s);
 			} else {
 				others.push(s);
@@ -287,12 +302,12 @@ export async function scanAgents(
 	const otherCandidates: CandidateBlock[] = [];
 	for (const candidate of rawCandidates) {
 		if (candidate.block.creatorName !== REX_TERMINAL_CREATOR) continue;
-		if (!includeSelf && deps.currentBlockId !== null && candidate.block.blockId === deps.currentBlockId) {
+		if (!includeSelf && currentBlockId !== null && candidate.block.blockId === currentBlockId) {
 			continue;
 		}
 		if (seenBlockIds.has(candidate.block.blockId)) continue;
 		seenBlockIds.add(candidate.block.blockId);
-		if (deps.currentSessionId !== null && candidate.sessionId === deps.currentSessionId) {
+		if (currentSessionId !== null && candidate.sessionId === currentSessionId) {
 			currentCandidates.push(candidate);
 		} else {
 			otherCandidates.push(candidate);
@@ -335,10 +350,12 @@ export async function scanAgents(
 			continue;
 		}
 		const { candidate } = item;
-		const tracked = deps.registry?.get(candidate.block.blockId);
+		// Block ids are only unique within one server: a tracked pane counts only on its own host.
+		const found = deps.registry?.get(candidate.block.blockId);
+		const tracked = found && found.host === options.host ? found : undefined;
 		const trackedRole: PaneRole | null = tracked ? tracked.role : null;
 		const workerMode = tracked?.workerMode;
-		const isSelf = deps.currentBlockId !== null && candidate.block.blockId === deps.currentBlockId;
+		const isSelf = currentBlockId !== null && candidate.block.blockId === currentBlockId;
 		const redact =
 			options.redactForeignText === true &&
 			trackedRole === null &&
@@ -361,7 +378,7 @@ export async function scanAgents(
 		});
 	}
 
-	agents.sort((a, b) => compareAgentEntries(a, b, deps.currentSessionId));
+	agents.sort((a, b) => compareAgentEntries(a, b, currentSessionId));
 
 	return {
 		ok: true,

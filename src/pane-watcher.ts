@@ -86,8 +86,13 @@ export interface PaneWatcher {
 	stop(): void;
 	/** `reconnecting` while any stream reconnects, else `running` while any stream runs. */
 	status(): WatcherStatus;
-	/** Sets the local session; panes on remote hosts carry their own `(host, sessionId)`. */
+	/**
+	 * Sets the local session; panes on remote hosts carry their own `(host, sessionId)`. A change
+	 * restarts only the local stream and cancels only the work in flight for local panes: the
+	 * streams, wakes, and bookkeeping of remote hosts keep running.
+	 */
 	setSessionId(sessionId: string | null): void;
+	/** Closes every stream and cancels all work in flight, remote hosts' included. */
 	resetSession(): void;
 	suppressBlockEvents(
 		blockId: string,
@@ -133,22 +138,41 @@ function streamKey(host: string | undefined, sessionId: string): string {
 	return host ? `${host}\0${sessionId}` : `\0${sessionId}`;
 }
 
+/**
+ * Cancels the work (wakes, reconciles) started under it: a finished call compares `generation` to
+ * learn it was cancelled, and `abort` stops the process it started.
+ */
+interface Epoch {
+	generation: number;
+	abort: AbortController;
+}
+
+function bumpEpoch(epoch: Epoch): void {
+	epoch.generation++;
+	epoch.abort.abort();
+	epoch.abort = new AbortController();
+}
+
 export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	const nowMs = deps.nowMs ?? Date.now;
 	const setTimer = deps.setTimer ?? setUnrefTimer;
 	const clearTimer = deps.clearTimer ?? clearUnrefTimer;
 
 	let sessionId: string | null = null;
-	let sessionGeneration = 0;
-	let sessionAbort = new AbortController();
+	// Work for panes of the local session is cancelled when that session changes or everything
+	// resets; work for panes on remote hosts only when everything does, so resolving or changing
+	// the local session never cancels it.
+	const localEpoch: Epoch = { generation: 0, abort: new AbortController() };
+	const resetEpoch: Epoch = { generation: 0, abort: new AbortController() };
 	// One lazily opened stream per session that has a live pane or a block subscriber.
 	const slots = new Map<string, StreamSlot>();
 	let currentStatus: WatcherStatus = "idle";
 	let stopped = false;
 	let syncing = false;
 	let resyncRequested = false;
-	// Set by resetSession for the streams subscribers depend on: their next open must tell them to re-read.
-	const resumeOnOpen = new Set<string>();
+	// Set by a reset for the streams its block subscribers depend on (stream key -> host): their
+	// next open must tell them to re-read.
+	const resumeOnOpen = new Map<string, string | undefined>();
 	const lastWakeAt = new Map<string, number>();
 	interface SuppressionToken {
 		sawExit: boolean;
@@ -341,12 +365,6 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		setStatus(next);
 	}
 
-	function bumpGeneration(): void {
-		sessionGeneration++;
-		sessionAbort.abort();
-		sessionAbort = new AbortController();
-	}
-
 	async function triggerWake(
 		blockId: string,
 		label: string,
@@ -354,9 +372,11 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		reason: string,
 		requireStillTracked: boolean,
 	): Promise<void> {
-		const expectedGen = sessionGeneration;
-		const expectedSessionId = sessionId;
-		const signal = sessionAbort.signal;
+		const scope = paneServerScope(deps.registry.get(blockId));
+		// A wake for a remote pane outlives a change of the local session; only a full reset cancels it.
+		const epoch = scope === undefined ? localEpoch : resetEpoch;
+		const expectedGen = epoch.generation;
+		const signal = epoch.abort.signal;
 		const now = nowMs();
 		const prev = lastWakeAt.get(blockId);
 		if (prev !== undefined && now - prev < deps.wakeCooldownMs) {
@@ -364,7 +384,6 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		}
 		lastWakeAt.set(blockId, now);
 
-		const scope = paneServerScope(deps.registry.get(blockId));
 		let tail = "";
 		let truncated = false;
 		try {
@@ -378,7 +397,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			// Still wake with the event reason even if capture fails.
 		}
 
-		if (stopped || sessionGeneration !== expectedGen || sessionId !== expectedSessionId) return;
+		if (stopped || epoch.generation !== expectedGen) return;
 		const current = deps.registry.get(blockId);
 		if (requireStillTracked && !current) return;
 		if (current && !current.wakeOnFail) return;
@@ -541,8 +560,10 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	}
 
 	async function reconcileAfterReconnect(slot: StreamSlot): Promise<void> {
-		const expectedGen = sessionGeneration;
-		const signal = sessionAbort.signal;
+		// A remote host's reconcile outlives a change of the local session, like its wakes do.
+		const epoch = slot.host === undefined ? localEpoch : resetEpoch;
+		const expectedGen = epoch.generation;
+		const signal = epoch.abort.signal;
 		if (stopped) return;
 		// Only this stream's blocks are candidates. Subscribed blocks may be untracked (e.g. a
 		// status wait after /rex unwatch).
@@ -556,7 +577,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		if (candidateIds.size === 0) return;
 		try {
 			const listed = await deps.rex.listBlocks(slot.sessionId, signal, paneServerScope(slot));
-			if (!listed.ok || stopped || sessionGeneration !== expectedGen) return;
+			if (!listed.ok || stopped || epoch.generation !== expectedGen) return;
 			if (slot.host === undefined) deps.onSessionBlocksListed?.(listed.blocks);
 			const liveIds = new Set(listed.blocks.map((b) => b.blockId));
 			let changed = false;
@@ -643,7 +664,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 				for (const slot of [...slots.values()]) {
 					if (!desired.has(slot.key)) closeSlot(slot);
 				}
-				for (const key of resumeOnOpen) {
+				for (const key of resumeOnOpen.keys()) {
 					if (!desired.has(key)) resumeOnOpen.delete(key);
 				}
 				for (const [key, target] of desired) {
@@ -669,16 +690,32 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		}
 	}
 
-	function resetSession(): void {
-		bumpGeneration();
-		for (const slot of [...slots.values()]) closeSlot(slot);
-		lastWakeAt.clear();
-		handledExitBlocks.clear();
-		resumeOnOpen.clear();
+	/**
+	 * Closes the streams, cancels the work in flight, and forgets the bookkeeping of the sessions
+	 * `scope` covers, and tells their block subscribers to re-read once their stream reopens. A
+	 * local reset covers only the local session: remote hosts' streams and wakes are left alone.
+	 */
+	function reset(scope: "local" | "all"): void {
+		const covers = (host: string | undefined): boolean => scope === "all" || host === undefined;
+		bumpEpoch(localEpoch);
+		if (scope === "all") bumpEpoch(resetEpoch);
+		for (const slot of [...slots.values()]) {
+			if (covers(slot.host)) closeSlot(slot);
+		}
+		for (const blockId of [...lastWakeAt.keys()]) {
+			if (covers(locate(blockId)?.host)) lastWakeAt.delete(blockId);
+		}
+		for (const blockId of [...handledExitBlocks]) {
+			if (covers(locate(blockId)?.host)) handledExitBlocks.delete(blockId);
+		}
+		for (const [key, host] of [...resumeOnOpen]) {
+			if (covers(host)) resumeOnOpen.delete(key);
+		}
 		for (const blockId of blockListeners.keys()) {
 			const where = locate(blockId);
+			if (!covers(where?.host)) continue;
 			const targetSessionId = where?.host === undefined ? sessionId : where.sessionId;
-			if (targetSessionId) resumeOnOpen.add(streamKey(where?.host, targetSessionId));
+			if (targetSessionId) resumeOnOpen.set(streamKey(where?.host, targetSessionId), where?.host);
 		}
 		refreshStatus();
 	}
@@ -690,7 +727,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			blockListeners.clear();
 			blockScopes.clear();
 			suppressedBlocks.clear();
-			resetSession();
+			reset("all");
 		},
 		status() {
 			return currentStatus;
@@ -698,10 +735,13 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		setSessionId(nextSessionId: string | null) {
 			if (nextSessionId === sessionId) return;
 			sessionId = nextSessionId;
-			resetSession();
+			// Only the local session changed: remote hosts' streams and wakes keep running.
+			reset("local");
 			if (!stopped) sync();
 		},
-		resetSession,
+		resetSession() {
+			reset("all");
+		},
 		suppressBlockEvents,
 		subscribeBlockEvents,
 		recordProbedStatus(blockId, status) {

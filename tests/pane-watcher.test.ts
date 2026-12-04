@@ -6,7 +6,7 @@ import {
 	type PaneWakePayload,
 	type WatcherStatus,
 } from "../src/pane-watcher.ts";
-import { createRexClient, type RexBlockInfo } from "../src/rex.ts";
+import { createRexClient, type ProcessExecResult, type RexBlockInfo } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
 import { blockClosedLine, blockEventLine, flushAsync, sessionEventLine } from "./helpers.ts";
 
@@ -1446,8 +1446,28 @@ describe("PaneWatcher multi-host streams", () => {
 	const LOCAL_BLOCK = "block:01a2-local1";
 	const REMOTE_BLOCK = "block:01a2-remot1";
 
-	function setup(options: { readonly wakeOnFail?: boolean } = {}) {
+	/** A Rex call a test holds back to observe work in flight; `finish` lets it complete. */
+	interface HeldCall {
+		readonly kind: "capture" | "list";
+		/** The host the call was routed to; `undefined` for the local server. */
+		readonly host: string | undefined;
+		readonly signal: AbortSignal | undefined;
+		readonly finish: () => void;
+	}
+
+	const errorStatusLine = (blockId: string): string =>
+		blockEventLine(blockId, "program_status_changed", { id: "", record: { state: "error", msg: "boom" } });
+
+	function setup(
+		options: {
+			readonly wakeOnFail?: boolean;
+			readonly wakeCooldownMs?: number;
+			/** The kinds of Rex call to hold back until the test finishes them. */
+			readonly hold?: readonly HeldCall["kind"][];
+		} = {},
+	) {
 		const execCalls: string[][] = [];
+		const held: HeldCall[] = [];
 		const timers: Array<{ delay: number; fn: () => void }> = [];
 		const notifications: Array<{ msg: string; level: string }> = [];
 		const wakes: PaneWakePayload[] = [];
@@ -1457,21 +1477,31 @@ describe("PaneWatcher multi-host streams", () => {
 		// What `rex block ls` reports for the local session and for the remote one.
 		const listed = { local: [LOCAL_BLOCK], remote: [REMOTE_BLOCK] } as { local: string[]; remote: string[] };
 		const proc = createMemoryRexProcessAdapter({
-			exec: (_bin, args) => {
+			exec: (_bin, args, _timeoutMs, signal) => {
 				execCalls.push([...args]);
 				const remote = args[0] === "-S";
 				const rest = remote ? args.slice(2) : args;
-				if (rest[0] === "capture") return { ok: true, stdout: remote ? "remote tail\n" : "local tail\n" };
+				const respond = (kind: HeldCall["kind"], stdout: string) => {
+					if (!options.hold?.includes(kind)) return { ok: true as const, stdout };
+					const { promise, resolve } = Promise.withResolvers<ProcessExecResult>();
+					held.push({
+						kind,
+						host: remote ? args[1] : undefined,
+						signal,
+						finish: () => resolve({ ok: true, stdout }),
+					});
+					return promise;
+				};
+				if (rest[0] === "capture") return respond("capture", remote ? "remote tail\n" : "local tail\n");
 				if (rest[0] === "block" && rest[1] === "ls") {
-					const ids = remote ? listed.remote : listed.local;
-					const blocks = ids.map((blockId) => ({
+					const blocks = (remote ? listed.remote : listed.local).map((blockId) => ({
 						block_id: blockId,
 						label: blockId,
 						creator_name: "com.superlogical.terminal",
 						flavor: "com.superlogical.terminal.shell",
 						placement: "placed",
 					}));
-					return { ok: true, stdout: JSON.stringify({ blocks }) };
+					return respond("list", JSON.stringify({ blocks }));
 				}
 				return { ok: true, stdout: "" };
 			},
@@ -1480,7 +1510,7 @@ describe("PaneWatcher multi-host streams", () => {
 		const watcher = createPaneWatcher({
 			rex: createRexClient({ processPort: proc }),
 			registry,
-			wakeCooldownMs: 0,
+			wakeCooldownMs: options.wakeCooldownMs ?? 0,
 			nowMs: () => 10_000,
 			setTimer: (fn, delay) => {
 				timers.push({ fn, delay });
@@ -1524,6 +1554,7 @@ describe("PaneWatcher multi-host streams", () => {
 			registry,
 			watcher,
 			execCalls,
+			held,
 			timers,
 			notifications,
 			wakes,
@@ -1779,11 +1810,13 @@ describe("PaneWatcher multi-host streams", () => {
 			["-S", HOST, "events", "-s", REMOTE_SESSION, "--json"],
 		]);
 
-		// A different local session replaces the local stream; the remote one keeps following its own session.
+		// A different local session replaces only the local stream: the remote one is the same stream, still open.
+		const remoteStream = h.stream(HOST);
 		h.watcher.setSessionId("session:s2");
+		expect(h.stream(HOST)).toBe(remoteStream);
 		expect(h.activeStreams().map((s) => s.args)).toEqual([
-			["events", "-s", "session:s2", "--json"],
 			["-S", HOST, "events", "-s", REMOTE_SESSION, "--json"],
+			["events", "-s", "session:s2", "--json"],
 		]);
 
 		h.watcher.stop();
@@ -1891,5 +1924,217 @@ describe("PaneWatcher multi-host streams", () => {
 		expect(h.activeStreams()).toHaveLength(0);
 		expect(h.watcher.status()).toBe("idle");
 		h.watcher.stop();
+	});
+
+	test("changing the local session restarts only the local stream: a running remote stream is never closed or reopened", () => {
+		const h = setup();
+		h.addLocal();
+		h.addRemote();
+		h.watcher.setSessionId(LOCAL_SESSION);
+		const remoteStream = h.stream(HOST);
+		expect(h.streamsFor(HOST)).toHaveLength(1);
+
+		h.watcher.setSessionId("session:s2");
+		expect(h.streamsFor(HOST)).toHaveLength(1);
+		expect(remoteStream.killed).toBe(false);
+		expect(h.streamsFor().map((s) => [s.args[2], s.killed])).toEqual([
+			[LOCAL_SESSION, true],
+			["session:s2", false],
+		]);
+		// The remote stream stayed up throughout, so the watcher never dropped to idle.
+		expect(h.stateChanges).toEqual(["running"]);
+
+		// Losing the local session closes the local stream and nothing else.
+		h.watcher.setSessionId(null);
+		expect(h.streamsFor(HOST)).toHaveLength(1);
+		expect(h.activeStreams()).toHaveLength(1);
+		expect(h.activeStreams()[0]).toBe(remoteStream);
+		expect(h.watcher.status()).toBe("running");
+
+		// The untouched stream still delivers events.
+		remoteStream.emitLine(
+			blockEventLine(REMOTE_BLOCK, "ports_changed", { ports: [{ address: "127.0.0.1", port: 8888, protocol: "tcp" }] }),
+		);
+		expect(h.registry.get(REMOTE_BLOCK)?.ports).toHaveLength(1);
+		h.watcher.stop();
+	});
+
+	test("resolving the local session for the first time leaves a remote pane's stream and in-flight wake alone", async () => {
+		const h = setup({ wakeOnFail: true, hold: ["capture"] });
+		h.addRemote();
+		h.watcher.sync();
+		const remoteStream = h.stream(HOST);
+		remoteStream.emitLine(errorStatusLine(REMOTE_BLOCK));
+		await flushAsync();
+		expect(h.held).toHaveLength(1);
+
+		h.watcher.setSessionId(LOCAL_SESSION);
+		expect(h.streamsFor(HOST)).toHaveLength(1);
+		expect(remoteStream.killed).toBe(false);
+		expect(h.held[0]!.signal?.aborted).toBe(false);
+
+		h.held[0]!.finish();
+		await flushAsync();
+		expect(h.wakes.map((w) => w.blockId)).toEqual([REMOTE_BLOCK]);
+		expect(h.wakes[0]!.content).toContain("remote tail");
+		h.watcher.stop();
+	});
+
+	test("changing the local session cancels the wake in flight for a local pane but not the one for a remote pane", async () => {
+		const h = setup({ wakeOnFail: true, hold: ["capture"] });
+		h.addLocal();
+		h.addRemote();
+		h.watcher.setSessionId(LOCAL_SESSION);
+		h.stream().emitLine(errorStatusLine(LOCAL_BLOCK));
+		h.stream(HOST).emitLine(errorStatusLine(REMOTE_BLOCK));
+		await flushAsync();
+		const [local, remote] = h.held;
+		expect([local?.kind, local?.host, remote?.kind, remote?.host]).toEqual(["capture", undefined, "capture", HOST]);
+
+		h.watcher.setSessionId("session:s2");
+		expect(local!.signal?.aborted).toBe(true);
+		expect(remote!.signal?.aborted).toBe(false);
+
+		local!.finish();
+		remote!.finish();
+		await flushAsync();
+		expect(h.wakes.map((w) => w.blockId)).toEqual([REMOTE_BLOCK]);
+		expect(h.wakes[0]!.content).toContain("remote tail");
+		h.watcher.stop();
+	});
+
+	test("a remote reconcile in flight when the local session changes still prunes the panes that vanished", async () => {
+		const h = setup({ hold: ["list"] });
+		h.addLocal();
+		h.addRemote();
+		h.addRemote("block:01a2-gone01");
+		h.listed.remote = [REMOTE_BLOCK];
+		h.watcher.setSessionId(LOCAL_SESSION);
+
+		h.stream(HOST).emitClose(1);
+		h.timers[0]!.fn();
+		await flushAsync();
+		const listing = h.held.find((call) => call.kind === "list" && call.host === HOST)!;
+		expect(listing.signal?.aborted).toBe(false);
+
+		h.watcher.setSessionId("session:s2");
+		expect(listing.signal?.aborted).toBe(false);
+		listing.finish();
+		await flushAsync();
+		expect(h.registry.has("block:01a2-gone01")).toBe(false);
+		expect(h.registry.has(REMOTE_BLOCK)).toBe(true);
+		expect(h.persistCount()).toBe(1);
+		h.watcher.stop();
+	});
+
+	test("changing the local session tells only local block subscribers to re-read", async () => {
+		const h = setup();
+		h.addLocal();
+		h.addRemote();
+		h.watcher.setSessionId(LOCAL_SESSION);
+		const local: string[] = [];
+		const remote: string[] = [];
+		h.watcher.subscribeBlockEvents(LOCAL_BLOCK, (event) => local.push(event.kind));
+		h.watcher.subscribeBlockEvents(REMOTE_BLOCK, (event) => remote.push(event.kind));
+
+		h.watcher.setSessionId("session:s2");
+		await flushAsync();
+		expect(local).toEqual(["stream_resumed"]);
+		expect(remote).toEqual([]);
+		// Only the reopened local stream reconciled; the remote host was never asked.
+		expect(h.execCalls.filter((args) => args.includes("block") && args.includes("ls"))).toEqual([
+			["block", "ls", "-s", "session:s2", "--json", "--short=false"],
+		]);
+		h.watcher.stop();
+	});
+
+	test("a new local session keeps the wake cooldown of remote panes running", async () => {
+		const h = setup({ wakeOnFail: true, wakeCooldownMs: 3000 });
+		h.addRemote();
+		h.watcher.sync();
+		const fail = (): void => {
+			// An identical error is only news again once the status was cleared.
+			h.stream(HOST).emitLine(blockEventLine(REMOTE_BLOCK, "program_status_removed", { ids: [""] }));
+			h.stream(HOST).emitLine(errorStatusLine(REMOTE_BLOCK));
+		};
+		fail();
+		await flushAsync();
+		expect(h.wakes).toHaveLength(1);
+
+		h.watcher.setSessionId(LOCAL_SESSION);
+		fail();
+		await flushAsync();
+		// Still inside the cooldown the first wake started.
+		expect(h.wakes).toHaveLength(1);
+		h.watcher.stop();
+	});
+
+	test("a new local session keeps an exit a wait already reported quiet for a remote pane", () => {
+		const h = setup();
+		h.addRemote();
+		h.watcher.sync();
+		// A wait observed this pane's exit itself, so the exit event that follows must not be announced again.
+		h.watcher.suppressBlockEvents(REMOTE_BLOCK)({ exitHandled: true });
+
+		h.watcher.setSessionId(LOCAL_SESSION);
+		h.stream(HOST).emitLine(blockEventLine(REMOTE_BLOCK, "child_exited", { exit_code: 0 }));
+		expect(h.notifications).toEqual([]);
+		expect(h.registry.get(REMOTE_BLOCK)?.state).toBe("exited");
+		expect(h.registry.drainUnreadEvents()).toEqual([]);
+		h.watcher.stop();
+	});
+
+	test("a re-read still owed to remote subscribers after a full reset survives a later local session change", () => {
+		const h = setup();
+		h.addRemote();
+		h.watcher.sync();
+		const remote: string[] = [];
+		h.watcher.subscribeBlockEvents(REMOTE_BLOCK, (event) => remote.push(event.kind));
+
+		// The reset closes the remote stream and owes its subscriber a re-read when the stream reopens.
+		h.watcher.resetSession();
+		expect(remote).toEqual([]);
+		h.watcher.setSessionId(LOCAL_SESSION);
+		expect(h.streamsFor(HOST)).toHaveLength(2);
+		expect(remote).toEqual(["stream_resumed"]);
+		h.watcher.stop();
+	});
+
+	test("a local session change owes remote subscribers no re-read, not even when their stream is reopened later", () => {
+		const h = setup();
+		h.addRemote();
+		h.watcher.setSessionId(LOCAL_SESSION);
+		const unsubscribe = h.watcher.subscribeBlockEvents(REMOTE_BLOCK, () => {});
+		h.watcher.setSessionId("session:s2");
+
+		// The remote stream ends while nothing wants it, and a new pane later wants it again.
+		unsubscribe();
+		h.registry.remove(REMOTE_BLOCK);
+		h.stream(HOST).emitClose(1);
+		h.addRemote();
+		const events: string[] = [];
+		h.watcher.subscribeBlockEvents(REMOTE_BLOCK, (event) => events.push(event.kind));
+		expect(h.streamsFor(HOST)).toHaveLength(2);
+		expect(events).toEqual([]);
+		h.watcher.stop();
+	});
+
+	test("resetSession and stop still cancel the wakes in flight for remote panes", async () => {
+		for (const teardown of ["resetSession", "stop"] as const) {
+			const h = setup({ wakeOnFail: true, hold: ["capture"] });
+			h.addRemote();
+			h.watcher.sync();
+			h.stream(HOST).emitLine(errorStatusLine(REMOTE_BLOCK));
+			await flushAsync();
+			const [remote] = h.held;
+			expect(remote?.signal?.aborted, teardown).toBe(false);
+
+			h.watcher[teardown]();
+			expect(remote?.signal?.aborted, teardown).toBe(true);
+			remote?.finish();
+			await flushAsync();
+			expect(h.wakes, teardown).toEqual([]);
+			h.watcher.stop();
+		}
 	});
 });
