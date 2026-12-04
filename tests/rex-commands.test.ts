@@ -1465,6 +1465,51 @@ describe("interactive /rex pickers", () => {
 		expect(picker.calls).toHaveLength(0);
 	});
 
+	test("/rex focus --all falls back to tracked panes when the agent scan fails", async () => {
+		const focused: string[] = [];
+		const { rex } = sessionRex([], {
+			focused,
+			extra: (args) => (args[0] === "ls" ? { ok: false, error: "rex_server_unavailable" } : undefined),
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.upsertWatched({ blockId: "block:01a2-trk111", label: "tests", createdAt: 1 });
+		const picker = recordingSelect((options) => options[0]);
+		const res = await runRexCommand("focus --all", { ...baseDeps(rex, registry), select: picker.select });
+		expect(res).toEqual({ level: "info", message: 'Focused Rex pane "tests" [trk111].' });
+		expect(focused).toEqual(["block:01a2-trk111"]);
+		expect(picker.calls[0].options).toHaveLength(1);
+	});
+
+	test("a rejecting or throwing picker yields a clean error result for every interactive command", async () => {
+		const { rex } = sessionRex(sessionBlocks, {
+			extra: (args) =>
+				args[0] === "ls"
+					? { ok: true, stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "main" }] }) }
+					: undefined,
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.upsertWatched({ blockId: "block:01a2-trk111", label: "tests", createdAt: 1 });
+		const rejecting = async () => {
+			throw new Error("ui closed");
+		};
+		const throwing = (() => {
+			throw "sync boom";
+		}) as unknown as (title: string, options: string[]) => Promise<string | undefined>;
+		for (const select of [rejecting, throwing]) {
+			const deps = { ...baseDeps(rex, registry), select };
+			for (const cmd of ["focus", "focus --all", "watch", "unwatch"]) {
+				const res = await runRexCommand(cmd, deps);
+				expect(res.level, cmd).toBe("error");
+				expect(res.message, cmd).toStartWith("Interactive picker failed: ");
+			}
+		}
+		expect((await runRexCommand("focus", { ...baseDeps(rex, registry), select: rejecting })).message).toBe(
+			"Interactive picker failed: ui closed",
+		);
+		expect(registry.has("block:01a2-trk111")).toBe(true);
+		expect(registry.has("block:01a2-sib222")).toBe(false);
+	});
+
 	test("/rex watch without a target picks an untracked sibling and applies flags, falling back to watched panes", async () => {
 		const { rex } = sessionRex(sessionBlocks);
 		const registry = createPaneRegistry("block:self");

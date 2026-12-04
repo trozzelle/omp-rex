@@ -2164,6 +2164,47 @@ describe("omp-rex live status bar", () => {
 		expect(ui.statuses.slice(callsAtShutdown).every((s) => s.text === undefined)).toBe(true);
 	});
 
+	test("a throwing setStatus during session_shutdown never blocks watcher stop or owned-pane cleanup", async () => {
+		const fake = createFakePi();
+		const closed: string[] = [];
+		const base = createSessionProc();
+		const proc = createMemoryRexProcessAdapter({
+			exec: async (bin, args, ...rest) => {
+				if (args[0] === "block" && args[1] === "close") {
+					closed.push(...args.slice(2));
+					return { ok: true, stdout: "" };
+				}
+				return (base as unknown as { exec: (...a: unknown[]) => Promise<never> }).exec(bin, args, ...rest);
+			},
+		});
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off", closeOwnedOnExit: true },
+			env: { REX_BLOCK: SELF },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+		let throwOnSetStatus = false;
+		const ui = createUiCtx({
+			setStatus: () => {
+				if (throwOnSetStatus) throw new Error("ui torn down");
+			},
+		});
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		await fake.tools.get("rex_pane")!.execute(
+			"spawn",
+			{ action: "spawn", command: ["bun", "run", "dev"], label: "dev" },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(proc.eventStreams.length).toBeGreaterThan(0);
+
+		throwOnSetStatus = true;
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+		expect(proc.eventStreams.every((s) => s.killed)).toBe(true);
+		expect(closed).toEqual(["block:01a2-own100"]);
+	});
+
 	test("stays hidden when statusBar is disabled, outside Rex, or without UI", async () => {
 		const off = createFakePi();
 		const offProc = createSessionProc();

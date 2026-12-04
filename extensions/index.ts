@@ -420,7 +420,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			reconcileAbort?.abort();
 			reconcileAbort = null;
 			rememberUi(ctx);
-			latestUi?.setStatus?.("omp-rex", undefined);
+			refreshStatusBar();
 			watcher.stop();
 			if (loaded.config.closeOwnedOnExit) {
 				const ownedIds = registry

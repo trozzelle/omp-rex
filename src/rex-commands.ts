@@ -328,17 +328,32 @@ async function handleLua(tokens: readonly string[], deps: RexCommandDeps): Promi
 	};
 }
 
-/** Resolves a picker choice back to its item; undefined when cancelled or the label is unknown. */
+/** Outcome of a picker: a chosen item, a cancellation (neither field set), or a failure result. */
+interface PickOutcome {
+	readonly item?: PickerItem;
+	readonly failure?: RexCommandResult;
+}
+
+/** Resolves a picker choice back to its item; no item when cancelled or the label is unknown. */
 async function pickItem(
 	select: SelectFn,
 	title: string,
 	items: readonly PickerItem[],
-): Promise<PickerItem | undefined> {
-	const choice = await select(
-		title,
-		items.map((item) => item.label),
-	);
-	return choice === undefined ? undefined : items.find((item) => item.label === choice);
+): Promise<PickOutcome> {
+	try {
+		const choice = await select(
+			title,
+			items.map((item) => item.label),
+		);
+		return { item: choice === undefined ? undefined : items.find((item) => item.label === choice) };
+	} catch (err) {
+		return {
+			failure: {
+				level: "error",
+				message: `Interactive picker failed: ${err instanceof Error ? err.message : String(err)}`,
+			},
+		};
+	}
 }
 
 async function handlePanes(deps: RexCommandDeps): Promise<RexCommandResult> {
@@ -526,7 +541,9 @@ async function focusViaPicker(select: SelectFn, deps: RexCommandDeps): Promise<R
 	if (items.length === 0) {
 		return { level: "info", message: "No Rex panes to focus." };
 	}
-	const picked = await pickItem(select, "Focus Rex pane", items);
+	const outcome = await pickItem(select, "Focus Rex pane", items);
+	if (outcome.failure) return outcome.failure;
+	const picked = outcome.item;
 	if (!picked) return CANCELLED;
 	const label =
 		deps.registry.get(picked.id)?.label ?? siblings.find((b) => b.blockId === picked.id)?.label;
@@ -544,17 +561,22 @@ async function focusViaServerPicker(select: SelectFn, deps: RexCommandDeps): Pro
 		},
 		{ scope: "server", state: "all", includeSelf: false },
 	);
-	if (!scanned.ok) {
+	const tracked = deps.registry.list();
+	if (!scanned.ok && tracked.length === 0) {
 		return { level: "error", message: `Failed to scan Rex agents: ${scanned.error}` };
 	}
-	const items = buildServerFocusPickerItems(scanned.agents, deps.registry.list());
+	// A failed scan still leaves tracked panes focusable.
+	const agents = scanned.ok ? scanned.agents : [];
+	const items = buildServerFocusPickerItems(agents, tracked);
 	if (items.length === 0) {
 		return { level: "info", message: "No Rex agents or panes to focus." };
 	}
-	const picked = await pickItem(select, "Focus Rex agent / pane (all sessions)", items);
+	const outcome = await pickItem(select, "Focus Rex agent / pane (all sessions)", items);
+	if (outcome.failure) return outcome.failure;
+	const picked = outcome.item;
 	if (!picked) return CANCELLED;
 	const label =
-		scanned.agents.find((a) => a.blockId === picked.id)?.label ??
+		agents.find((a) => a.blockId === picked.id)?.label ??
 		deps.registry.get(picked.id)?.label;
 	return focusBlockById(picked.id, label || null, deps);
 }
@@ -663,9 +685,10 @@ async function handleWatch(
 		if (items.length === 0) {
 			return { level: "info", message: "No Rex panes available to watch." };
 		}
-		const picked = select ? await pickItem(select, "Watch Rex pane", items) : undefined;
-		if (!picked) return CANCELLED;
-		target = picked.id;
+		const outcome = select ? await pickItem(select, "Watch Rex pane", items) : {};
+		if (outcome.failure) return outcome.failure;
+		if (!outcome.item) return CANCELLED;
+		target = outcome.item.id;
 	}
 	const resolved = resolveBlockTarget(
 		target,
@@ -722,9 +745,10 @@ async function handleUnwatch(tokens: readonly string[], deps: RexCommandDeps): P
 		if (items.length === 0) {
 			return { level: "info", message: "No watched panes." };
 		}
-		const picked = await pickItem(deps.select, "Unwatch Rex pane", items);
-		if (!picked) return CANCELLED;
-		target = picked.id;
+		const outcome = await pickItem(deps.select, "Unwatch Rex pane", items);
+		if (outcome.failure) return outcome.failure;
+		if (!outcome.item) return CANCELLED;
+		target = outcome.item.id;
 	}
 	const resolved = deps.registry.resolveTarget(target);
 	if (!resolved.ok) {
