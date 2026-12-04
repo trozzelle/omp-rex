@@ -84,7 +84,8 @@ export type RexBlockListResult =
 
 export interface RexSpawnOptions {
 	readonly sessionId: string;
-	readonly anchorBlockId: string;
+	/** Omitted for remote spawns (and anywhere no local anchor exists): `-b` is then not passed. */
+	readonly anchorBlockId?: string;
 	readonly command: readonly string[];
 	readonly cwd: string;
 	readonly label: string;
@@ -98,6 +99,8 @@ export interface RexSpawnOptions {
 	 * older CLIs reject the flag). Saved with the terminal: never secrets.
 	 */
 	readonly env?: Readonly<Record<string, string>>;
+	/** Run against this Rex host (label or server address) via `-S`. */
+	readonly server?: string;
 }
 
 export type RexSpawnResult =
@@ -115,9 +118,83 @@ export type RexCaptureResult =
 
 export type RexSimpleResult = { readonly ok: true } | { readonly ok: false; readonly error: string };
 
+export interface RexHomeInfo {
+	readonly label: string;
+	readonly endpoint: string;
+	readonly thisMachine: boolean;
+	readonly reached: boolean;
+}
+
+export interface RexHostInfo {
+	readonly label: string;
+	readonly endpoint: string;
+	readonly source?: string;
+}
+
+export type RexHostListResult =
+	| {
+			readonly ok: true;
+			readonly home: RexHomeInfo | null;
+			readonly hosts: readonly RexHostInfo[];
+			readonly warnings: readonly string[];
+	  }
+	| { readonly ok: false; readonly error: string };
+
+export interface RexHostCheckEntry {
+	readonly label: string;
+	readonly endpoint?: string;
+	readonly status: string;
+	readonly detail?: string;
+}
+
+export type RexHostCheckResult =
+	| { readonly ok: true; readonly results: readonly RexHostCheckEntry[] }
+	| { readonly ok: false; readonly error: string };
+
+export type RexSessionCreateResult =
+	| { readonly ok: true; readonly sessionId: string; readonly label: string }
+	| { readonly ok: false; readonly error: string };
+
+export interface RexCopyOptions {
+	readonly host: string;
+	readonly direction: "to-host" | "from-host";
+	readonly source: string;
+	readonly destination: string;
+	readonly recursive?: boolean;
+	readonly sessionId?: string;
+}
+
+export interface RexServerForwardInfo {
+	readonly id: string;
+	readonly sessionId?: string;
+	readonly state: string;
+	readonly direction?: string;
+	readonly listen?: string;
+	readonly target?: string;
+}
+
+export type RexForwardListResult =
+	| { readonly ok: true; readonly forwards: readonly RexServerForwardInfo[] }
+	| { readonly ok: false; readonly error: string };
+
+export type RexOpenResult =
+	| { readonly ok: true }
+	| { readonly ok: false; readonly error: string; readonly unsupported?: boolean };
+
+export type RexForwardSpawnResult =
+	| { readonly ok: true; readonly handle: RexEventStreamHandle }
+	| { readonly ok: false; readonly error: string };
+
+/** Selects the Rex host (label or server address) a call runs against; absent means local. */
+export interface RexServerScope {
+	readonly server?: string;
+}
+
 export interface RexWaitOptions {
 	readonly timeoutSeconds?: number;
 	readonly signal?: AbortSignal;
+	/** Run against this Rex host via `-S`. */
+	readonly server?: string;
 }
 
 export type RexWaitResult =
@@ -644,6 +721,33 @@ export const nodeRexProcessAdapter: RexProcessPort = {
 
 export function isValidRexBlock(value: string | undefined): value is string {
 	return typeof value === "string" && REX_ID_RE.test(value);
+}
+
+const REX_HOST_MAX_CHARS = 128;
+const REX_HOST_FORBIDDEN_RE = /[\s\x00-\x1f\x7f-\x9f]/;
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/;
+
+/** A host label or server address that is safe to pass after `-S` (never a flag, no whitespace/controls). */
+export function isValidRexHost(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		value.length > 0 &&
+		value.length <= REX_HOST_MAX_CHARS &&
+		!value.startsWith("-") &&
+		!REX_HOST_FORBIDDEN_RE.test(value)
+	);
+}
+
+/** Prepends `-S <server>` when a server is given; an invalid server is refused, never passed through. */
+export function withServerArgs(
+	args: readonly string[],
+	server?: string,
+):
+	| { readonly ok: true; readonly args: readonly string[] }
+	| { readonly ok: false; readonly error: "invalid_rex_host" } {
+	if (server === undefined) return { ok: true, args };
+	if (!isValidRexHost(server)) return { ok: false, error: "invalid_rex_host" };
+	return { ok: true, args: ["-S", server, ...args] };
 }
 
 const MAX_REX_LABEL_CHARS = 64;
@@ -1383,7 +1487,17 @@ function parseWaitOutcome(res: ProcessExecResult): RexWaitResult {
 }
 const DEFAULT_REX_TIMEOUT_MS = 2500;
 const SPAWN_REX_TIMEOUT_MS = 5000;
+const HOSTS_REX_TIMEOUT_MS = 15000;
+const COPY_REX_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_FLOAT_BOUNDS: readonly [number, number, number, number] = [0.15, 0.12, 0.7, 0.7];
+
+function isSafeOperand(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && !CONTROL_CHARS_RE.test(value);
+}
+
+function optionalString(value: unknown): string | undefined {
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
 
 export interface RexClientOptions {
 	readonly processPort?: RexProcessPort;
@@ -1409,32 +1523,96 @@ export interface RexClient {
 		options?: { readonly includeEnvRules?: boolean },
 	): { readonly path: string; readonly initLuaPath: string };
 	inspectBlock(blockId: string, signal?: AbortSignal): Promise<RexBlockInspectResult>;
-	inspectSession(sessionId: string, signal?: AbortSignal): Promise<RexSessionInspectResult>;
-	listSessions(signal?: AbortSignal): Promise<RexSessionListResult>;
-	queryServerStatus(signal?: AbortSignal): Promise<RexServerStatusResult>;
+	inspectSession(
+		sessionId: string,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexSessionInspectResult>;
+	listSessions(signal?: AbortSignal, scope?: RexServerScope): Promise<RexSessionListResult>;
+	queryServerStatus(signal?: AbortSignal, scope?: RexServerScope): Promise<RexServerStatusResult>;
 	queryServerActions(signal?: AbortSignal): Promise<RexServerActionsResult>;
-	listBlocks(sessionId: string, signal?: AbortSignal): Promise<RexBlockListResult>;
+	listBlocks(
+		sessionId: string,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexBlockListResult>;
 	spawnBlock(options: RexSpawnOptions, signal?: AbortSignal): Promise<RexSpawnResult>;
-	focusBlock(blockId: string, signal?: AbortSignal): Promise<RexSimpleResult>;
+	focusBlock(
+		blockId: string,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexSimpleResult>;
 	waitBlock(sessionId: string, blockId: string, options?: RexWaitOptions): Promise<RexWaitResult>;
 	renameBlock(blockId: string, label: string, signal?: AbortSignal): Promise<RexSimpleResult>;
 	renameSession(sessionId: string, label: string, signal?: AbortSignal): Promise<RexSimpleResult>;
-	captureBlock(blockId: string, signal?: AbortSignal): Promise<RexCaptureResult>;
-	sendText(blockId: string, text: string, signal?: AbortSignal): Promise<RexSimpleResult>;
-	sendKeys(blockId: string, keys: readonly string[], signal?: AbortSignal): Promise<RexSimpleResult>;
+	captureBlock(
+		blockId: string,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexCaptureResult>;
+	sendText(
+		blockId: string,
+		text: string,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexSimpleResult>;
+	sendKeys(
+		blockId: string,
+		keys: readonly string[],
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexSimpleResult>;
 	closeBlocks(
 		blockIds: readonly string[],
 		signal?: AbortSignal,
 		timeoutMs?: number,
+		scope?: RexServerScope,
 	): Promise<RexSimpleResult>;
-	queryBlockProcess(blockId: string, signal?: AbortSignal): Promise<RexBlockProcessResult>;
-	queryBlockPorts(blockId: string, signal?: AbortSignal): Promise<RexBlockPortsResult>;
+	queryBlockProcess(
+		blockId: string,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexBlockProcessResult>;
+	queryBlockPorts(
+		blockId: string,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexBlockPortsResult>;
 	queryBlockProgramStatus(
 		sessionId: string,
 		blockId: string,
 		signal?: AbortSignal,
+		scope?: RexServerScope,
 	): Promise<RexBlockProgramStatusResult>;
-	subscribeSessionEvents(sessionId: string): RexEventStreamHandle;
+	subscribeSessionEvents(sessionId: string, scope?: RexServerScope): RexEventStreamHandle;
+	listHosts(signal?: AbortSignal): Promise<RexHostListResult>;
+	checkHosts(labels?: readonly string[], signal?: AbortSignal): Promise<RexHostCheckResult>;
+	createSession(
+		label?: string,
+		scope?: RexServerScope,
+		signal?: AbortSignal,
+	): Promise<RexSessionCreateResult>;
+	copyFiles(opts: RexCopyOptions, signal?: AbortSignal): Promise<RexSimpleResult>;
+	openTarget(targets: readonly string[], signal?: AbortSignal): Promise<RexOpenResult>;
+	listForwards(
+		opts?: {
+			readonly server?: string;
+			readonly sessionId?: string;
+			readonly all?: boolean;
+		},
+		signal?: AbortSignal,
+	): Promise<RexForwardListResult>;
+	closeForwards(
+		opts: {
+			readonly server?: string;
+			readonly sessionId?: string;
+			readonly ids?: readonly string[];
+			readonly all?: boolean;
+			readonly orphaned?: boolean;
+		},
+		signal?: AbortSignal,
+	): Promise<RexSimpleResult>;
+	spawnForward(args: readonly string[], scope?: RexServerScope): RexForwardSpawnResult;
 }
 
 export function createRexClient(options: RexClientOptions = {}): RexClient {
@@ -1479,6 +1657,7 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 		blockId: string,
 		method: string,
 		signal?: AbortSignal,
+		server?: string,
 	): Promise<
 		| { readonly ok: true; readonly data: Record<string, unknown> }
 		| { readonly ok: false; readonly error: string }
@@ -1486,11 +1665,31 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 		if (!isValidRexBlock(blockId)) {
 			return { ok: false, error: "invalid_rex_block" };
 		}
-		const res = await runRex(["block", "call", "-b", blockId, method], DEFAULT_REX_TIMEOUT_MS, signal);
+		const scoped = withServerArgs(["block", "call", "-b", blockId, method], server);
+		if (!scoped.ok) return scoped;
+		const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal);
 		if (!res.ok) return res;
 		const data = parseJsonObject(res.stdout);
 		if (!data) return { ok: false, error: "invalid_rex_json" };
 		return { ok: true, data };
+	}
+
+	function spawnEventStream(args: readonly string[]): RexEventStreamHandle {
+		const bin = resolvedBin;
+		const handle = processPort.spawnEvents(bin, args);
+		handle.onClose((_code, error) => {
+			if (
+				bin === "rex" &&
+				resolvedBin === "rex" &&
+				error &&
+				error.includes("ENOENT") &&
+				processPort.platform === "darwin" &&
+				processPort.hasBinary(MAC_APP_REX_BIN)
+			) {
+				resolvedBin = MAC_APP_REX_BIN;
+			}
+		});
+		return handle;
 	}
 
 	async function renameTarget(
@@ -1553,15 +1752,17 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			return { path: dest, initLuaPath: path.join(path.dirname(dest), "init.lua") };
 		},
 
-		async inspectSession(sessionId: string, signal?: AbortSignal): Promise<RexSessionInspectResult> {
+		async inspectSession(
+			sessionId: string,
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexSessionInspectResult> {
 			if (!isValidRexBlock(sessionId)) {
 				return { ok: false, error: "invalid_rex_session" };
 			}
-			const res = await runRex(
-				["session", "inspect", sessionId, "--json"],
-				DEFAULT_REX_TIMEOUT_MS,
-				signal,
-			);
+			const scoped = withServerArgs(["session", "inspect", sessionId, "--json"], scope?.server);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal);
 			if (!res.ok) return { ok: false, error: res.error };
 			const obj = parseJsonObject(res.stdout);
 			const id = typeof obj?.session_id === "string" ? obj.session_id : null;
@@ -1579,8 +1780,10 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			};
 		},
 
-		async listSessions(signal?: AbortSignal): Promise<RexSessionListResult> {
-			const res = await runRex(["ls", "--json"], DEFAULT_REX_TIMEOUT_MS, signal);
+		async listSessions(signal?: AbortSignal, scope?: RexServerScope): Promise<RexSessionListResult> {
+			const scoped = withServerArgs(["ls", "--json"], scope?.server);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal);
 			if (!res.ok) return { ok: false, error: res.error };
 			const obj = parseJsonObject(res.stdout);
 			if (!obj || !Array.isArray(obj.sessions)) {
@@ -1598,8 +1801,13 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			return { ok: true, sessions };
 		},
 
-		async queryServerStatus(signal?: AbortSignal): Promise<RexServerStatusResult> {
-			const res = await runRex(["server", "status", "--json"], DEFAULT_REX_TIMEOUT_MS, signal);
+		async queryServerStatus(
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexServerStatusResult> {
+			const scoped = withServerArgs(["server", "status", "--json"], scope?.server);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal);
 			if (!res.ok) return { ok: false, error: res.error };
 			const obj = parseJsonObject(res.stdout);
 			if (!obj || typeof obj.rex_version !== "string" || typeof obj.api_revision !== "number") {
@@ -1635,11 +1843,17 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			return { ok: true, actions };
 		},
 
-		async focusBlock(blockId: string, signal?: AbortSignal): Promise<RexSimpleResult> {
+		async focusBlock(
+			blockId: string,
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexSimpleResult> {
 			if (!isValidRexBlock(blockId)) {
 				return { ok: false, error: "invalid_rex_block" };
 			}
-			const res = await runRex(["block", "focus", blockId], DEFAULT_REX_TIMEOUT_MS, signal);
+			const scoped = withServerArgs(["block", "focus", blockId], scope?.server);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal);
 			return res.ok ? { ok: true } : { ok: false, error: res.error };
 		},
 
@@ -1659,11 +1873,12 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 					? clampInt(waitOpts.timeoutSeconds, 1, 3600)
 					: 120;
 			const procTimeoutMs = (timeoutSeconds + 5) * 1000;
-			const res = await runRex(
+			const scoped = withServerArgs(
 				["wait", "-s", sessionId, blockId, "--for", `${timeoutSeconds}s`, "--json"],
-				procTimeoutMs,
-				waitOpts.signal,
+				waitOpts.server,
 			);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, procTimeoutMs, waitOpts.signal);
 			return parseWaitOutcome(res);
 		},
 
@@ -1694,15 +1909,20 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			return { ok: true, sessionId, block };
 		},
 
-		async listBlocks(sessionId: string, signal?: AbortSignal): Promise<RexBlockListResult> {
+		async listBlocks(
+			sessionId: string,
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexBlockListResult> {
 			if (!isValidRexBlock(sessionId)) {
 				return { ok: false, error: "invalid_rex_session" };
 			}
-			const res = await runRex(
+			const scoped = withServerArgs(
 				["block", "ls", "-s", sessionId, "--json", "--short=false"],
-				DEFAULT_REX_TIMEOUT_MS,
-				signal,
+				scope?.server,
 			);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal);
 			if (!res.ok) return res;
 			const obj = parseJsonObject(res.stdout);
 			const rawBlocks = obj?.blocks;
@@ -1721,8 +1941,11 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			if (!isValidRexBlock(opts.sessionId)) {
 				return { ok: false, error: "invalid_rex_session" };
 			}
-			if (!isValidRexBlock(opts.anchorBlockId)) {
+			if (opts.anchorBlockId !== undefined && !isValidRexBlock(opts.anchorBlockId)) {
 				return { ok: false, error: "invalid_rex_block" };
+			}
+			if (opts.server !== undefined && !isValidRexHost(opts.server)) {
+				return { ok: false, error: "invalid_rex_host" };
 			}
 			if (opts.command.length === 0 || opts.command.some((t) => t.includes("\0"))) {
 				return { ok: false, error: "invalid_command" };
@@ -1737,16 +1960,19 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 
 			const isWindow = opts.placement === "window";
 			const isFloat = opts.placement === "float";
-			const args: string[] = isWindow
-				? ["run", "-s", opts.sessionId]
-				: [
-						"split",
-						"-s",
-						opts.sessionId,
-						"-b",
-						opts.anchorBlockId,
-						`--split=${isFloat ? "right" : splitDirectionForPlacement(opts.placement)}`,
-					];
+			const serverPrefix = opts.server !== undefined ? ["-S", opts.server] : [];
+			const args: string[] = [
+				...serverPrefix,
+				...(isWindow
+					? ["run", "-s", opts.sessionId]
+					: [
+							"split",
+							"-s",
+							opts.sessionId,
+							...(opts.anchorBlockId !== undefined ? ["-b", opts.anchorBlockId] : []),
+							`--split=${isFloat ? "right" : splitDirectionForPlacement(opts.placement)}`,
+						]),
+			];
 
 			if (!isWindow && !isFloat && opts.ratio !== undefined && Number.isFinite(opts.ratio)) {
 				args.push(`--ratio=${clampInt(opts.ratio, 10, 90)}`);
@@ -1794,12 +2020,16 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				bounds: DEFAULT_FLOAT_BOUNDS,
 			});
 			const floated = await runRex(
-				["api", "call", "session.float_block", floatPayload],
+				[...serverPrefix, "api", "call", "session.float_block", floatPayload],
 				DEFAULT_REX_TIMEOUT_MS,
 				signal,
 			);
 			if (opts.focus === true) {
-				await runRex(["block", "focus", blockId], DEFAULT_REX_TIMEOUT_MS, signal);
+				await runRex(
+					[...serverPrefix, "block", "focus", blockId],
+					DEFAULT_REX_TIMEOUT_MS,
+					signal,
+				);
 			}
 
 			if (!floated.ok) {
@@ -1814,30 +2044,43 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			return { ok: true, blockId, placement: "float" };
 		},
 
-		async captureBlock(blockId: string, signal?: AbortSignal): Promise<RexCaptureResult> {
+		async captureBlock(
+			blockId: string,
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexCaptureResult> {
 			if (!isValidRexBlock(blockId)) {
 				return { ok: false, error: "invalid_rex_block" };
 			}
-			const res = await runRex(
+			const scoped = withServerArgs(
 				["capture", "-b", blockId, "--trim", "--unwrap"],
-				DEFAULT_REX_TIMEOUT_MS,
-				signal,
-				{ maxTailBytes: CAPTURE_TAIL_BYTES },
+				scope?.server,
 			);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal, {
+				maxTailBytes: CAPTURE_TAIL_BYTES,
+			});
 			if (!res.ok) return res;
 			return res.truncated
 				? { ok: true, text: res.stdout, truncated: true }
 				: { ok: true, text: res.stdout };
 		},
 
-		async sendText(blockId: string, text: string, signal?: AbortSignal): Promise<RexSimpleResult> {
+		async sendText(
+			blockId: string,
+			text: string,
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexSimpleResult> {
 			if (!isValidRexBlock(blockId)) {
 				return { ok: false, error: "invalid_rex_block" };
 			}
 			if (text.includes("\0")) {
 				return { ok: false, error: "invalid_input" };
 			}
-			const res = await runRex(["send", "-b", blockId, "--", text], DEFAULT_REX_TIMEOUT_MS, signal);
+			const scoped = withServerArgs(["send", "-b", blockId, "--", text], scope?.server);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal);
 			return res.ok ? { ok: true } : res;
 		},
 
@@ -1845,6 +2088,7 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			blockId: string,
 			keys: readonly string[],
 			signal?: AbortSignal,
+			scope?: RexServerScope,
 		): Promise<RexSimpleResult> {
 			if (!isValidRexBlock(blockId)) {
 				return { ok: false, error: "invalid_rex_block" };
@@ -1855,11 +2099,9 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			if (keys.some((k) => k.includes("\0"))) {
 				return { ok: false, error: "invalid_input" };
 			}
-			const res = await runRex(
-				["send-key", "-b", blockId, "--", ...keys],
-				DEFAULT_REX_TIMEOUT_MS,
-				signal,
-			);
+			const scoped = withServerArgs(["send-key", "-b", blockId, "--", ...keys], scope?.server);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal);
 			return res.ok ? { ok: true } : res;
 		},
 
@@ -1867,6 +2109,7 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			blockIds: readonly string[],
 			signal?: AbortSignal,
 			timeoutMs: number = DEFAULT_REX_TIMEOUT_MS,
+			scope?: RexServerScope,
 		): Promise<RexSimpleResult> {
 			if (blockIds.length === 0) return { ok: true };
 			for (const id of blockIds) {
@@ -1874,12 +2117,18 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 					return { ok: false, error: "invalid_rex_block" };
 				}
 			}
-			const res = await runRex(["block", "close", ...blockIds], timeoutMs, signal);
+			const scoped = withServerArgs(["block", "close", ...blockIds], scope?.server);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, timeoutMs, signal);
 			return res.ok ? { ok: true } : res;
 		},
 
-		async queryBlockProcess(blockId: string, signal?: AbortSignal): Promise<RexBlockProcessResult> {
-			const res = await callBlockJson(blockId, "process", signal);
+		async queryBlockProcess(
+			blockId: string,
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexBlockProcessResult> {
+			const res = await callBlockJson(blockId, "process", signal, scope?.server);
 			if (!res.ok) return res;
 			return {
 				ok: true,
@@ -1888,8 +2137,12 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			};
 		},
 
-		async queryBlockPorts(blockId: string, signal?: AbortSignal): Promise<RexBlockPortsResult> {
-			const res = await callBlockJson(blockId, "ports", signal);
+		async queryBlockPorts(
+			blockId: string,
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexBlockPortsResult> {
+			const res = await callBlockJson(blockId, "ports", signal, scope?.server);
 			if (!res.ok) return res;
 			return { ok: true, ports: parseListeningPorts(res.data.ports) };
 		},
@@ -1898,6 +2151,7 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			sessionId: string,
 			blockId: string,
 			signal?: AbortSignal,
+			scope?: RexServerScope,
 		): Promise<RexBlockProgramStatusResult> {
 			if (!isValidRexBlock(sessionId)) {
 				return { ok: false, error: "invalid_rex_session" };
@@ -1906,11 +2160,12 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				return { ok: false, error: "invalid_rex_block" };
 			}
 			const payload = JSON.stringify({ session_id: sessionId, block_id: blockId, args: {} });
-			const res = await runRex(
+			const scoped = withServerArgs(
 				["api", "call", `${REX_TERMINAL_CREATOR}.program_status`, payload],
-				DEFAULT_REX_TIMEOUT_MS,
-				signal,
+				scope?.server,
 			);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal);
 			if (!res.ok) return { ok: false, error: res.error };
 			const obj = parseJsonObject(res.stdout);
 			if (!obj || !Array.isArray(obj.records)) {
@@ -1927,25 +2182,237 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			return { ok: true, root };
 		},
 
-		subscribeSessionEvents(sessionId: string): RexEventStreamHandle {
+		subscribeSessionEvents(sessionId: string, scope?: RexServerScope): RexEventStreamHandle {
 			if (!isValidRexBlock(sessionId)) {
 				return createFailedEventStream("invalid_rex_session");
 			}
-			const bin = resolvedBin;
-			const handle = processPort.spawnEvents(bin, ["events", "-s", sessionId, "--json"]);
-			handle.onClose((_code, error) => {
-				if (
-					bin === "rex" &&
-					resolvedBin === "rex" &&
-					error &&
-					error.includes("ENOENT") &&
-					processPort.platform === "darwin" &&
-					processPort.hasBinary(MAC_APP_REX_BIN)
-				) {
-					resolvedBin = MAC_APP_REX_BIN;
-				}
-			});
-			return handle;
+			const scoped = withServerArgs(["events", "-s", sessionId, "--json"], scope?.server);
+			if (!scoped.ok) return createFailedEventStream(scoped.error);
+			return spawnEventStream(scoped.args);
+		},
+
+		async listHosts(signal?: AbortSignal): Promise<RexHostListResult> {
+			const res = await runRex(["hosts", "--json"], HOSTS_REX_TIMEOUT_MS, signal);
+			if (!res.ok) return { ok: false, error: res.error };
+			const obj = parseJsonObject(res.stdout);
+			if (!obj || !Array.isArray(obj.hosts)) return { ok: false, error: "invalid_rex_json" };
+			const homeRec = asRecord(obj.home);
+			const home: RexHomeInfo | null = homeRec
+				? {
+						label: typeof homeRec.label === "string" ? homeRec.label : "",
+						endpoint: typeof homeRec.endpoint === "string" ? homeRec.endpoint : "",
+						thisMachine: homeRec.this_machine === true,
+						reached: homeRec.reached === true,
+					}
+				: null;
+			const hosts: RexHostInfo[] = [];
+			for (const entry of obj.hosts) {
+				const rec = asRecord(entry);
+				if (!rec || typeof rec.label !== "string" || rec.label.length === 0) continue;
+				const source = optionalString(rec.source);
+				hosts.push({
+					label: rec.label,
+					endpoint: typeof rec.endpoint === "string" ? rec.endpoint : "",
+					...(source ? { source } : {}),
+				});
+			}
+			const warnings = Array.isArray(obj.warnings)
+				? obj.warnings.filter((w): w is string => typeof w === "string")
+				: [];
+			return { ok: true, home, hosts, warnings };
+		},
+
+		async checkHosts(
+			labels: readonly string[] = [],
+			signal?: AbortSignal,
+		): Promise<RexHostCheckResult> {
+			for (const label of labels) {
+				if (!isValidRexHost(label)) return { ok: false, error: "invalid_rex_host" };
+			}
+			const res = await runRex(
+				["hosts", "check", "--json", ...labels],
+				HOSTS_REX_TIMEOUT_MS,
+				signal,
+			);
+			if (!res.ok) return { ok: false, error: res.error };
+			const obj = parseJsonObject(res.stdout);
+			if (!obj || !Array.isArray(obj.hosts)) return { ok: false, error: "invalid_rex_json" };
+			const results: RexHostCheckEntry[] = [];
+			for (const entry of obj.hosts) {
+				const rec = asRecord(entry);
+				if (!rec || typeof rec.label !== "string" || rec.label.length === 0) continue;
+				const endpoint = optionalString(rec.endpoint);
+				const detail = optionalString(rec.detail);
+				results.push({
+					label: rec.label,
+					status: typeof rec.status === "string" ? rec.status : "",
+					...(endpoint ? { endpoint } : {}),
+					...(detail ? { detail } : {}),
+				});
+			}
+			return { ok: true, results };
+		},
+
+		async createSession(
+			label?: string,
+			scope?: RexServerScope,
+			signal?: AbortSignal,
+		): Promise<RexSessionCreateResult> {
+			let sanitized: string | null = null;
+			if (label !== undefined) {
+				sanitized = sanitizeRexLabel(label);
+				if (!sanitized) return { ok: false, error: "invalid_label" };
+			}
+			const scoped = withServerArgs(
+				["session", "new", "--json", ...(sanitized ? [sanitized] : [])],
+				scope?.server,
+			);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, SPAWN_REX_TIMEOUT_MS, signal);
+			if (!res.ok) return { ok: false, error: res.error };
+			const obj = parseJsonObject(res.stdout);
+			const sessionId = typeof obj?.session_id === "string" ? obj.session_id : null;
+			if (!sessionId || !isValidRexBlock(sessionId)) return { ok: false, error: "invalid_rex_json" };
+			return {
+				ok: true,
+				sessionId,
+				label: typeof obj?.label === "string" ? obj.label : (sanitized ?? ""),
+			};
+		},
+
+		async copyFiles(opts: RexCopyOptions, signal?: AbortSignal): Promise<RexSimpleResult> {
+			if (!isValidRexHost(opts.host) || opts.host.includes(":")) {
+				return { ok: false, error: "invalid_rex_host" };
+			}
+			if (opts.direction !== "to-host" && opts.direction !== "from-host") {
+				return { ok: false, error: "invalid_direction" };
+			}
+			if (!isSafeOperand(opts.source) || !isSafeOperand(opts.destination)) {
+				return { ok: false, error: "invalid_copy_path" };
+			}
+			if (opts.sessionId !== undefined && !isValidRexBlock(opts.sessionId)) {
+				return { ok: false, error: "invalid_rex_session" };
+			}
+			const localPath = opts.direction === "to-host" ? opts.source : opts.destination;
+			// A ':' before the first '/' makes rex cp read the path as `host:path`.
+			if (/^[^/]*:/.test(localPath)) {
+				return { ok: false, error: "invalid_local_path" };
+			}
+			const src = opts.direction === "from-host" ? `${opts.host}:${opts.source}` : opts.source;
+			const dst = opts.direction === "to-host" ? `${opts.host}:${opts.destination}` : opts.destination;
+			const args = [
+				"cp",
+				...(opts.recursive === true ? ["-r"] : []),
+				...(opts.sessionId !== undefined ? ["-s", opts.sessionId] : []),
+				"--",
+				src,
+				dst,
+			];
+			const res = await runRex(args, COPY_REX_TIMEOUT_MS, signal);
+			return res.ok ? { ok: true } : { ok: false, error: res.error };
+		},
+
+		async openTarget(targets: readonly string[], signal?: AbortSignal): Promise<RexOpenResult> {
+			if (targets.length === 0 || !targets.every(isSafeOperand)) {
+				return { ok: false, error: "invalid_open_target" };
+			}
+			const res = await runRex(["open", "--", ...targets], SPAWN_REX_TIMEOUT_MS, signal);
+			if (res.ok) return { ok: true };
+			if (res.error.includes('unknown command "open"')) {
+				return { ok: false, error: "unsupported_rex_open", unsupported: true };
+			}
+			return { ok: false, error: res.error };
+		},
+
+		async listForwards(
+			opts: {
+				readonly server?: string;
+				readonly sessionId?: string;
+				readonly all?: boolean;
+			} = {},
+			signal?: AbortSignal,
+		): Promise<RexForwardListResult> {
+			if (opts.sessionId !== undefined && !isValidRexBlock(opts.sessionId)) {
+				return { ok: false, error: "invalid_rex_session" };
+			}
+			const scoped = withServerArgs(
+				[
+					"forward",
+					"ls",
+					...(opts.sessionId !== undefined ? ["-s", opts.sessionId] : []),
+					...(opts.all === true ? ["-A"] : []),
+					"--json",
+				],
+				opts.server,
+			);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal);
+			if (!res.ok) return { ok: false, error: res.error };
+			const obj = parseJsonObject(res.stdout);
+			if (!obj || !Array.isArray(obj.forwards)) return { ok: false, error: "invalid_rex_json" };
+			const forwards: RexServerForwardInfo[] = [];
+			for (const entry of obj.forwards) {
+				const rec = asRecord(entry);
+				if (!rec || typeof rec.id !== "string" || rec.id.length === 0) continue;
+				const sessionId = optionalString(rec.session_id);
+				const direction = optionalString(rec.direction);
+				const listen = optionalString(rec.listen);
+				const target = optionalString(rec.target);
+				forwards.push({
+					id: rec.id,
+					state: typeof rec.state === "string" ? rec.state : "",
+					...(sessionId ? { sessionId } : {}),
+					...(direction ? { direction } : {}),
+					...(listen ? { listen } : {}),
+					...(target ? { target } : {}),
+				});
+			}
+			return { ok: true, forwards };
+		},
+
+		async closeForwards(
+			opts: {
+				readonly server?: string;
+				readonly sessionId?: string;
+				readonly ids?: readonly string[];
+				readonly all?: boolean;
+				readonly orphaned?: boolean;
+			},
+			signal?: AbortSignal,
+		): Promise<RexSimpleResult> {
+			if (opts.sessionId !== undefined && !isValidRexBlock(opts.sessionId)) {
+				return { ok: false, error: "invalid_rex_session" };
+			}
+			const ids = opts.ids ?? [];
+			if (!ids.every(isValidRexBlock)) {
+				return { ok: false, error: "invalid_forward_id" };
+			}
+			if (opts.all === true && opts.orphaned === true) {
+				return { ok: false, error: "invalid_input" };
+			}
+			if (ids.length === 0 && opts.all !== true && opts.orphaned !== true) {
+				return { ok: false, error: "invalid_input" };
+			}
+			const scoped = withServerArgs(
+				[
+					"forward",
+					"close",
+					...(opts.sessionId !== undefined ? ["-s", opts.sessionId] : []),
+					...(opts.all === true ? ["--all"] : []),
+					...(opts.orphaned === true ? ["--orphaned"] : []),
+					...(ids.length > 0 ? ["--", ...ids] : []),
+				],
+				opts.server,
+			);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal);
+			return res.ok ? { ok: true } : { ok: false, error: res.error };
+		},
+
+		spawnForward(args: readonly string[], scope?: RexServerScope): RexForwardSpawnResult {
+			const scoped = withServerArgs(["forward", ...args], scope?.server);
+			if (!scoped.ok) return scoped;
+			return { ok: true, handle: spawnEventStream(scoped.args) };
 		},
 	};
 }
