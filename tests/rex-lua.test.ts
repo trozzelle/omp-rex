@@ -385,7 +385,7 @@ describe("live Rex Lua 5.1", () => {
 		});
 	});
 
-	test.skipIf(!rexAvailable)("an omp that exited back to a shell is not a live omp target", () => {
+	test.skipIf(!rexAvailable)("omp liveness follows the foreground process, not a leftover status record", () => {
 		const { lua } = renderOmpLua({ ompBinPath: OMP_BIN });
 		const script = [
 			luaFunctionSource(lua, "is_live_omp"),
@@ -397,6 +397,10 @@ describe("live Rex Lua 5.1", () => {
 			'  no_owner = is_live_omp({ app = "omp", state = "idle", root = {} }),',
 			'  shell_omp = is_live_omp({ state = "idle", fg_name = "omp", fg_pid = 5 }),',
 			'  other = is_live_omp({ app = "claude", state = "working", fg_name = "claude", fg_pid = 5 }),',
+			'  runtime_done = is_live_omp({ app = "omp", state = "done", fg_name = "bun", fg_pid = 42, root = { owner = { pid = 42 } } }),',
+			'  shell_no_owner = is_live_omp({ app = "omp", state = "working", fg_name = "zsh", fg_pid = 200, root = {} }),',
+			'  no_pid_working = is_live_omp({ app = "omp", state = "working", root = {} }),',
+			'  no_pid_done = is_live_omp({ app = "omp", state = "done", root = {} }),',
 			"}",
 		].join("\n");
 		const res = rexDo(["-e", script, "--json"]);
@@ -409,6 +413,10 @@ describe("live Rex Lua 5.1", () => {
 			no_owner: true,
 			shell_omp: true,
 			other: false,
+			runtime_done: true,
+			shell_no_owner: false,
+			no_pid_working: true,
+			no_pid_done: false,
 		});
 	});
 
@@ -447,5 +455,40 @@ describe("live Rex Lua 5.1", () => {
 			whole: "small",
 			no_id: "x",
 		});
+	});
+
+	test.skipIf(!rexAvailable)("blob tail drops orphaned leading bytes and advances by raw bytes", () => {
+		const { lua } = renderOmpLua({ ompBinPath: OMP_BIN });
+		const script = [
+			...["MAX_FORMAT_BYTES", "MAX_BLOB_READS"].map((name) => luaLocalSource(lua, name)),
+			"local replies, offsets, limits = {}, {}, {}",
+			"local function terminal_call(_, _, _, args)",
+			"  offsets[#offsets + 1] = args.offset",
+			"  limits[#limits + 1] = args.max_bytes",
+			"  return table.remove(replies, 1)",
+			"end",
+			luaFunctionSource(lua, "read_format_tail"),
+			"local out = {}",
+			// Two orphaned continuation bytes arrive as two U+FFFD replacement characters (3 bytes each).
+			'replies = { { data = "\\239\\191\\189\\239\\191\\189abc", eof = false }, { data = "def", eof = true } }',
+			"offsets = {}",
+			'out.replaced = read_format_tail("s", "b", { id = 1, total = 32868, content = "head" })',
+			"out.replaced_offsets = offsets",
+			"out.limit = limits[1]",
+			// Raw orphaned bytes (what a mock caller sends) count one byte each.
+			'replies = { { data = "\\128\\128xyz", eof = false }, { data = "!", eof = true } }',
+			"offsets = {}",
+			'out.raw = read_format_tail("s", "b", { id = 1, total = 32868, content = "head" })',
+			"out.raw_offsets = offsets",
+			"return out",
+		].join("\n");
+		const res = rexDo(["-e", script, "--json"]);
+		expect(res.status).toBe(0);
+		const out = JSON.parse(res.stdout) as Record<string, unknown>;
+		expect(out.replaced).toBe("abcdef");
+		expect(out.replaced_offsets).toEqual([100, 105]);
+		expect(out.limit).toBe(65536);
+		expect(out.raw).toBe("xyz!");
+		expect(out.raw_offsets).toEqual([100, 105]);
 	});
 });

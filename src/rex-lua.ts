@@ -231,20 +231,23 @@ local function entry_title(entry)
   return title
 end
 
--- An agent pane is live while omp is its foreground process. A surviving omp status record
--- only counts while it is not done/error and its owner is still the foreground process, so an
--- omp that exited back to a shell is not a target.
+-- An agent pane is live while omp is its foreground process, or while its omp status record
+-- belongs to the foreground process (omp hosted by a runtime such as bun, at its prompt in
+-- done or error). A record whose owner is not the foreground process is left over from an omp
+-- that exited back to a shell. Without a foreground pid only the state can tell.
 local function is_live_omp(entry)
   if type(entry.fg_name) == "string" and entry.fg_name:lower() == "omp" then return true end
   if type(entry.app) ~= "string" or entry.app:lower() ~= "omp" then return false end
-  if entry.state ~= "working" and entry.state ~= "blocked" and entry.state ~= "idle" then return false end
-  local owner = entry.root and entry.root.owner
-  if type(owner) ~= "table" or entry.fg_pid == nil then return true end
-  return owner.pid == entry.fg_pid
+  if entry.fg_pid ~= nil then
+    local owner = entry.root and entry.root.owner
+    return type(owner) == "table" and owner.pid ~= nil and owner.pid == entry.fg_pid
+  end
+  return entry.state == "working" or entry.state == "blocked" or entry.state == "idle"
 end
 
--- The newest max_bytes of a format reply. A reply with an id holds only the first part, so
--- the end of the output is read from the blob.
+-- The newest MAX_FORMAT_BYTES of a format reply. A reply with an id holds only the first
+-- part, so the end of the output is read from the blob. blob_read counts max_bytes after JSON
+-- escaping, so twice the tail is requested to keep it to one call in the usual case.
 local function read_format_tail(session_id, block_id, formatted)
   local total = formatted.total
   if formatted.id == nil or type(total) ~= "number" or total <= MAX_FORMAT_BYTES then
@@ -252,20 +255,33 @@ local function read_format_tail(session_id, block_id, formatted)
   end
   local offset = math.max(0, total - MAX_FORMAT_BYTES)
   local chunks = {}
-  for _ = 1, MAX_BLOB_READS do
+  for i = 1, MAX_BLOB_READS do
     local chunk, err = terminal_call("blob_read", session_id, block_id,
-      { id = formatted.id, offset = offset, max_bytes = MAX_FORMAT_BYTES })
+      { id = formatted.id, offset = offset, max_bytes = MAX_FORMAT_BYTES * 2 })
     if chunk == nil then error(err or "could not read the pane output", 0) end
     local data = type(chunk.data) == "string" and chunk.data or ""
     if #data == 0 then break end
-    chunks[#chunks + 1] = data
-    offset = offset + #data
+    if i == 1 and offset > 0 then
+      -- The start may fall inside a character. Each orphaned continuation byte comes back
+      -- either raw or as one three-byte replacement character; both stand for one blob byte.
+      local pos, skipped = 1, 0
+      while data:sub(pos, pos + 2) == "\239\191\189" do
+        pos = pos + 3
+        skipped = skipped + 1
+      end
+      local raw = data:match("^[\128-\191]*", pos)
+      pos = pos + #raw
+      skipped = skipped + #raw
+      local rest = data:sub(pos)
+      chunks[#chunks + 1] = rest
+      offset = offset + skipped + #rest
+    else
+      chunks[#chunks + 1] = data
+      offset = offset + #data
+    end
     if chunk.eof then break end
   end
-  local text = table.concat(chunks)
-  -- The cut may land inside a character: drop its orphaned continuation bytes.
-  text = text:gsub("^[\128-\191]+", "")
-  return text
+  return table.concat(chunks)
 end
 
 local function last_lines(text, count)
