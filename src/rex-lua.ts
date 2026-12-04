@@ -31,8 +31,9 @@ export function resolveOmpLuaFilePath(
 	return path.join(resolveRexConfigDir(env, homeDir), "omp.lua");
 }
 
-const INIT_LUA_HINT =
-	'Load it from ~/.config/rex/init.lua with: require("omp") (replace require("omp-resume") if present), then run `rex config reload`.';
+function formatInitLuaHint(initLuaPath: string): string {
+	return `Load it from ${initLuaPath} with: require("omp") (replace require("omp-resume") if present), then run \`rex config reload\`.`;
+}
 
 /**
  * Command Palette actions for Rex Lua 5.1. Pane-derived strings are untrusted: single-line display
@@ -543,9 +544,10 @@ export function renderOmpLua(options: OmpLuaGenerationOptions = {}): {
 	readonly initLuaHint: string;
 } {
 	const { variant = "full", includeActions, env, homeDir, ...ruleOptions } = options;
-	const initLuaHint = env?.XDG_CONFIG_HOME?.startsWith("/")
+	const initLuaPath = env?.XDG_CONFIG_HOME?.startsWith("/")
 		? path.join(resolveRexConfigDir(env, homeDir), "init.lua")
-		: INIT_LUA_HINT;
+		: "~/.config/rex/init.lua";
+	const initLuaHint = formatInitLuaHint(initLuaPath);
 	const rule = generateRexRuleLua(variant, {
 		...ruleOptions,
 		sessionsDir: ruleOptions.sessionsDir ?? resolveOmpSessionsDir(env),

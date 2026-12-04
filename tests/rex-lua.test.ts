@@ -172,6 +172,8 @@ describe("renderOmpLua profile environment", () => {
 	test("points the init.lua hint at an absolute XDG_CONFIG_HOME only", () => {
 		const xdg = renderOmpLua({ ompBinPath: OMP_BIN, env: { XDG_CONFIG_HOME: "/xdg" } }).initLuaHint;
 		expect(xdg).toContain(path.join("/xdg", "rex", "init.lua"));
+		expect(xdg).toContain('require("omp")');
+		expect(xdg).toContain("rex config reload");
 		const relative = renderOmpLua({ ompBinPath: OMP_BIN, env: { XDG_CONFIG_HOME: "rel" } }).initLuaHint;
 		expect(relative).toContain("~/.config/rex/init.lua");
 	});
