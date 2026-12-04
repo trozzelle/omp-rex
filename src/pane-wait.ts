@@ -1,6 +1,13 @@
 import { REX_PROBE_CONCURRENCY, mapBounded } from "./concurrency.ts";
 import { cursorFromLines, formatPaneLines, normalizeCaptureLines } from "./pane-output.ts";
-import { formatPaneRef, paneServerScope, type PaneEntry, type PaneRegistry } from "./pane-registry.ts";
+import {
+	formatPaneRef,
+	paneKey,
+	paneServerScope,
+	type PaneEntry,
+	type PaneHostScope,
+	type PaneRegistry,
+} from "./pane-registry.ts";
 import {
 	isAlreadyExited,
 	needsSession,
@@ -40,7 +47,7 @@ export function removeClosedBlock(
 	deps: Pick<PaneWaitDeps, "registry" | "onBlocksClosed" | "onRegistryChanged">,
 	pane: Pick<PaneEntry, "blockId" | "host">,
 ): void {
-	deps.registry.remove(pane.blockId);
+	deps.registry.remove(pane.blockId, { host: pane.host });
 	// Only a block of the local session can be one of its siblings: a pane on another host may share its ID.
 	if (pane.host === undefined) deps.onBlocksClosed?.([pane.blockId]);
 	deps.onRegistryChanged();
@@ -72,23 +79,31 @@ export async function captureBoundedTail(
 	return formatted.text.length > 0 ? `${formatted.banner}\n${formatted.text}` : formatted.banner;
 }
 
-/** Brings the registry in line with a finished wait (exit recorded, closed pane dropped, final status kept). */
+/**
+ * Brings the registry in line with a finished wait (exit recorded, closed pane dropped, final status kept).
+ * `scope` names the host of the pane waited on, so a pane of another host that shares its block ID is left alone.
+ */
 export function applyWaitResult(
 	deps: Pick<PaneWaitDeps, "registry" | "onBlocksClosed" | "onRegistryChanged">,
 	blockId: string,
 	result: PaneWaitResult,
 	nowMs: () => number,
+	scope?: PaneHostScope,
 ): void {
 	switch (result.outcome) {
 		case "exited":
-			deps.registry.hydrateExit(blockId, {
-				exitCode: result.exitCode,
-				...(result.error ? { error: result.error } : {}),
-				at: nowMs(),
-			});
+			deps.registry.hydrateExit(
+				blockId,
+				{
+					exitCode: result.exitCode,
+					...(result.error ? { error: result.error } : {}),
+					at: nowMs(),
+				},
+				scope,
+			);
 			return;
 		case "closed": {
-			const pane = deps.registry.get(blockId);
+			const pane = deps.registry.get(blockId, scope);
 			if (pane) removeClosedBlock(deps, pane);
 			return;
 		}
@@ -96,14 +111,14 @@ export function applyWaitResult(
 		case "status_error":
 		case "status_blocked":
 		case "status_idle":
-			deps.registry.recordProgramStatus(blockId, result.status, nowMs(), { suppressUnread: true });
+			deps.registry.recordProgramStatus(blockId, result.status, nowMs(), { suppressUnread: true }, scope);
 			return;
 		case "port_ready":
-			deps.registry.recordPorts(blockId, result.ports);
+			deps.registry.recordPorts(blockId, result.ports, scope);
 			return;
 		case "pattern_matched":
-			if (result.exitedAfterMatch && deps.registry.get(blockId)?.state !== "exited") {
-				deps.registry.hydrateExit(blockId, { ...result.exitedAfterMatch, at: nowMs() });
+			if (result.exitedAfterMatch && deps.registry.get(blockId, scope)?.state !== "exited") {
+				deps.registry.hydrateExit(blockId, { ...result.exitedAfterMatch, at: nowMs() }, scope);
 			}
 			return;
 		default:
@@ -112,16 +127,22 @@ export function applyWaitResult(
 }
 
 /** A `sinceLastRead` match moves the read cursor past the matched line, so the next such wait cannot match it again. */
-export function recordMatchCursor(deps: Pick<PaneWaitDeps, "registry">, blockId: string, result: PaneWaitResult): void {
+export function recordMatchCursor(
+	deps: Pick<PaneWaitDeps, "registry">,
+	blockId: string,
+	result: PaneWaitResult,
+	scope?: PaneHostScope,
+): void {
 	if (result.outcome === "pattern_matched" && result.readCursor) {
-		deps.registry.recordReadCursor(blockId, result.readCursor);
+		deps.registry.recordReadCursor(blockId, result.readCursor, scope);
 	}
 }
 
 /**
  * Closes owned panes with one `rex block close` per host: a close addresses a single Rex server.
  * When a batch of several fails (one block may already be gone), each pane of that host is closed
- * on its own so the rest still close. Returns a warning for every pane left open.
+ * on its own so the rest still close. Returns a warning for every pane left open, keyed by `paneKey`:
+ * panes on different hosts may share a block ID.
  */
 export async function closeOwnedPanes(
 	deps: Pick<PaneWaitDeps, "rex" | "registry" | "onBlocksClosed" | "onRegistryChanged">,
@@ -150,7 +171,7 @@ async function closeHostPanes(
 ): Promise<void> {
 	const scope = paneServerScope({ host });
 	const warn = (blockId: string, error: string): void => {
-		warnings.set(blockId, `Could not auto-close ${subject} (${error}); pane remains tracked.`);
+		warnings.set(paneKey(blockId, host), `Could not auto-close ${subject} (${error}); pane remains tracked.`);
 	};
 	let closedIds: readonly string[] = blockIds;
 	const batch = await deps.rex.closeBlocks(blockIds, undefined, undefined, scope);
@@ -171,7 +192,7 @@ async function closeHostPanes(
 		}
 	}
 	if (closedIds.length > 0) {
-		for (const id of closedIds) deps.registry.remove(id);
+		for (const id of closedIds) deps.registry.remove(id, { host });
 		// Only blocks of the local session can be its siblings: a pane on another host may share an ID.
 		if (host === undefined) deps.onBlocksClosed?.(closedIds);
 		deps.onRegistryChanged();
@@ -200,15 +221,22 @@ export async function captureWaitOutput(
 		options.maxLines,
 		options.signal,
 		maxChars,
-		(lines, truncated) => deps.registry.recordReadCursor(entry.blockId, cursorFromLines(lines, truncated)),
+		(lines, truncated) =>
+			deps.registry.recordReadCursor(entry.blockId, cursorFromLines(lines, truncated), { host: entry.host }),
 		paneServerScope(entry),
 	);
 }
 
+/**
+ * What a wait asks the watcher to mute for `entry`: its own mute settings (status waits) and, for a pane on
+ * a remote host, that host, so the same block ID on another host keeps announcing itself.
+ */
 export function suppressionOptions(entry: PaneEntry, condition: WaitCondition): SuppressBlockEventsOptions | undefined {
-	return !isAlreadyExited(entry) && condition.kind === "status"
-		? { muteStatus: true, keepBlockedNotifications: !condition.stopOnBlocked }
-		: undefined;
+	const mute: SuppressBlockEventsOptions | undefined =
+		!isAlreadyExited(entry) && condition.kind === "status"
+			? { muteStatus: true, keepBlockedNotifications: !condition.stopOnBlocked }
+			: undefined;
+	return entry.host === undefined ? mute : { ...mute, host: entry.host };
 }
 
 /** True when the wait itself observed (and so reported) the pane's exit. */
@@ -259,6 +287,7 @@ function abortErrorFor(action: PaneWaitRequest["action"], paneRef: string): stri
 /** Runs a wait, worker wait, or handoff wait end to end: wait, registry update, output capture, auto-close, report. */
 export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest): Promise<PaneWaitReport> {
 	const { entry, signal, timers, condition } = request;
+	const where: PaneHostScope = { host: entry.host };
 	const paneRef = formatPaneRef(entry.label, entry.blockId);
 	const subject = request.action === "handoff" ? "Handoff pane" : "Pane";
 	const abortError = abortErrorFor(request.action, paneRef);
@@ -299,9 +328,9 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 
 		if (!alreadyExited) {
 			exitHandled = waitHandledExit(result);
-			applyWaitResult(deps, entry.blockId, result, timers.nowMs);
+			applyWaitResult(deps, entry.blockId, result, timers.nowMs, where);
 		}
-		recordMatchCursor(deps, entry.blockId, result);
+		recordMatchCursor(deps, entry.blockId, result, where);
 		const autoClose = shouldAutoClose(entry, request.closeOn, result);
 		// The pane is still running (ready, status, or timeout) and will not be closed: an exit
 		// while output is captured is news, so let the watcher toast and wake as usual.
@@ -313,12 +342,14 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 		let closed = result.outcome === "closed";
 		let closeWarning: string | undefined;
 		if (autoClose) {
-			closeWarning = (await closeOwnedPanes(deps, [entry], subject.toLowerCase())).get(entry.blockId);
+			closeWarning = (await closeOwnedPanes(deps, [entry], subject.toLowerCase())).get(
+				paneKey(entry.blockId, entry.host),
+			);
 			closed = closeWarning === undefined;
 		}
 
 		const lastStatus =
-			result.outcome === "timed_out" ? (deps.registry.get(entry.blockId)?.programStatus ?? null) : null;
+			result.outcome === "timed_out" ? (deps.registry.get(entry.blockId, where)?.programStatus ?? null) : null;
 		const cursor = patternCursorState(condition, entry.readCursor !== undefined, cursorReset);
 		const lines = [
 			describeResult(subject, paneRef, entry.blockId, result, {

@@ -739,6 +739,16 @@ export function isValidRexHost(value: unknown): value is string {
 	);
 }
 
+/** The comparable form of a Rex host: host labels and addresses are case-insensitive, and an absent host (the local server) is "". */
+export function normalizeRexHost(host?: string): string {
+	return (host ?? "").toLowerCase();
+}
+
+/** Whether two hosts name the same Rex server; an absent host is the local one. */
+export function sameRexHost(a?: string, b?: string): boolean {
+	return normalizeRexHost(a) === normalizeRexHost(b);
+}
+
 /** Prepends `-S <server>` when a server is given; an invalid server is refused, never passed through. */
 export function withServerArgs(
 	args: readonly string[],
@@ -1281,6 +1291,9 @@ export function parseListeningPorts(raw: unknown): RexListeningPort[] {
 			rec &&
 			typeof rec.address === "string" &&
 			typeof rec.port === "number" &&
+			Number.isInteger(rec.port) &&
+			rec.port >= 1 &&
+			rec.port <= 65535 &&
 			typeof rec.protocol === "string"
 		) {
 			ports.push({
@@ -1953,6 +1966,9 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			}
 			if (opts.cwd?.includes("\0") || opts.label.includes("\0")) {
 				return { ok: false, error: "invalid_input" };
+			}
+			if (opts.cwd !== undefined && CONTROL_CHARS_RE.test(opts.cwd)) {
+				return { ok: false, error: "invalid_cwd" };
 			}
 			const envEntries = Object.entries(opts.env ?? {});
 			if (envEntries.some(([name, value]) => !ENV_NAME_RE.test(name) || value.includes("\0"))) {

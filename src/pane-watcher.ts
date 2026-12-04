@@ -1,13 +1,18 @@
 import {
 	formatPaneRef,
+	paneKey,
 	paneServerScope,
 	shortBlockId,
+	type PaneEntry,
+	type PaneHostScope,
 	type PaneRegistry,
 	type PaneRole,
 } from "./pane-registry.ts";
 import { describeProgramStatus, formatStatusDetail, normalizeProgramState } from "./program-status.ts";
 import {
+	normalizeRexHost,
 	parseSessionEventLine,
+	sameRexHost,
 	type RexBlockInfo,
 	type RexClient,
 	type RexEventStreamHandle,
@@ -60,6 +65,12 @@ export interface SuppressBlockEventsOptions {
 	readonly muteStatus?: boolean;
 	/** With muteStatus, still toast blocked reports (status waits that do not stop on blocked). */
 	readonly keepBlockedNotifications?: boolean;
+	/**
+	 * The Rex host the block runs on. Block IDs are only unique within one Rex server, so this names which
+	 * host's block is muted. Without it the registry places the block (its local pane first, else the only
+	 * pane tracked with that ID) and an untracked block is taken to be local.
+	 */
+	readonly host?: string;
 }
 
 /**
@@ -74,8 +85,10 @@ export type BlockStreamEvent =
 export type BlockEventListener = (event: BlockStreamEvent) => void;
 
 /**
- * Where a subscribed block lives when the registry cannot say (an untracked block). Together the
- * fields name a session on a remote host; without them the block belongs to the local session.
+ * Where a subscribed block lives when the registry cannot say (an untracked block). `host` names the Rex
+ * host and `sessionId` the session on it that holds the block; the session is optional when the registry
+ * tracks a pane of that host and block. Without a host the block belongs to the local session, unless the
+ * registry places it on a host.
  */
 export interface BlockEventScope {
 	readonly host?: string;
@@ -95,22 +108,31 @@ export interface PaneWatcher {
 	setSessionId(sessionId: string | null): void;
 	/** Closes every stream and cancels all work in flight, remote hosts' included. */
 	resetSession(): void;
-	suppressBlockEvents(
-		blockId: string,
-		options?: SuppressBlockEventsOptions,
-	): ReleaseBlockSuppression;
+	/**
+	 * Mutes a block's notifications until released. The block is one block on one host: `options.host` names
+	 * the host, else the registry places the block.
+	 */
+	suppressBlockEvents(blockId: string, options?: SuppressBlockEventsOptions): ReleaseBlockSuppression;
 	/**
 	 * Subscribers keep their block's event stream open even when no live pane is tracked, so a
 	 * status wait keeps observing its block after `/rex unwatch` or `/rex clean`. The block of a
 	 * tracked remote pane is followed on its host's stream; pass `scope` for one the registry does
-	 * not know (or may forget before the wait ends).
+	 * not know (or may forget before the wait ends). Subscribers of the same block ID on different
+	 * hosts are told apart by host.
 	 */
 	subscribeBlockEvents(blockId: string, listener: BlockEventListener, scope?: BlockEventScope): () => void;
 	/**
 	 * Applies a probed root status exactly like a live root status event: registry update, toasts
-	 * and wakes under the current suppression. Not delivered to subscribers.
+	 * and wakes under the current suppression. Not delivered to subscribers. `scope` names the host the
+	 * status was probed on (none: the local session); without it the registry places the block.
 	 */
-	recordProbedStatus(blockId: string, status: RexProgramStatus | null): void;
+	recordProbedStatus(blockId: string, status: RexProgramStatus | null, scope?: PaneHostScope): void;
+	/**
+	 * Marks the panes of one stream's session as restored without their host having confirmed them. When that
+	 * stream first opens, the watcher checks them against the host's listing as it does after a reconnect, so
+	 * panes that vanished meanwhile are dropped. A reset forgets the mark.
+	 */
+	markUnverified(host: string | undefined, sessionId: string): void;
 }
 
 const INITIAL_BACKOFF_MS = 500;
@@ -136,7 +158,7 @@ interface StreamSlot {
 }
 
 function streamKey(host: string | undefined, sessionId: string): string {
-	return host ? `${host}\0${sessionId}` : `\0${sessionId}`;
+	return `${normalizeRexHost(host)}\0${sessionId}`;
 }
 
 /**
@@ -152,6 +174,13 @@ function bumpEpoch(epoch: Epoch): void {
 	epoch.generation++;
 	epoch.abort.abort();
 	epoch.abort = new AbortController();
+}
+
+/** The listeners of one block on one host: the same block ID on another host is another subscription. */
+interface BlockSubscription {
+	readonly blockId: string;
+	readonly host: string | undefined;
+	readonly listeners: Set<BlockEventListener>;
 }
 
 export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
@@ -174,16 +203,20 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	// Set by a reset for the streams its block subscribers depend on (stream key -> host): their
 	// next open must tell them to re-read.
 	const resumeOnOpen = new Map<string, string | undefined>();
-	const lastWakeAt = new Map<string, number>();
+	// Streams whose panes were restored without their host confirming them (stream key): the first open checks them.
+	const unverifiedSlots = new Set<string>();
+	// Everything below is kept per block and host (`paneKey`): block IDs are only unique within one Rex server.
+	const lastWakeAt = new Map<string, { readonly host: string | undefined; readonly at: number }>();
 	interface SuppressionToken {
 		sawExit: boolean;
 		readonly muteStatus: boolean;
 		readonly keepBlockedNotifications: boolean;
 	}
 	const suppressedBlocks = new Map<string, Set<SuppressionToken>>();
-	const handledExitBlocks = new Set<string>();
-	const blockListeners = new Map<string, Set<BlockEventListener>>();
-	// Where subscribers say their blocks live; kept while they listen, though the pane may be dropped.
+	/** Blocks whose exit a wait already reported (pane key -> host). */
+	const handledExitBlocks = new Map<string, string | undefined>();
+	const blockListeners = new Map<string, BlockSubscription>();
+	// Where subscribers say their remote blocks live; kept while they listen, though the pane may be dropped.
 	const blockScopes = new Map<string, { readonly host: string; readonly sessionId: string }>();
 
 	function notifyStateChanged(): void {
@@ -200,15 +233,20 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		notifyStateChanged();
 	}
 
-	function isSuppressed(blockId: string): boolean {
-		const tokens = suppressedBlocks.get(blockId);
+	/** The host a caller's block runs on: the one it names, else that of the pane the registry places it on, else the local session. */
+	function hostOf(blockId: string, named: string | undefined): string | undefined {
+		return named ?? deps.registry.get(blockId)?.host;
+	}
+
+	function isSuppressed(key: string): boolean {
+		const tokens = suppressedBlocks.get(key);
 		return tokens !== undefined && tokens.size > 0;
 	}
 
 	// Status output is muted only while every holder asked for it, so a concurrent exit wait or
 	// close keeps the alerts it never opted out of.
-	function isStatusMuted(blockId: string): boolean {
-		const tokens = suppressedBlocks.get(blockId);
+	function isStatusMuted(key: string): boolean {
+		const tokens = suppressedBlocks.get(key);
 		if (!tokens || tokens.size === 0) return false;
 		for (const token of tokens) {
 			if (!token.muteStatus) return false;
@@ -216,9 +254,9 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		return true;
 	}
 
-	function isBlockedNotificationMuted(blockId: string): boolean {
-		if (!isStatusMuted(blockId)) return false;
-		for (const token of suppressedBlocks.get(blockId) ?? []) {
+	function isBlockedNotificationMuted(key: string): boolean {
+		if (!isStatusMuted(key)) return false;
+		for (const token of suppressedBlocks.get(key) ?? []) {
 			if (token.keepBlockedNotifications) return false;
 		}
 		return true;
@@ -228,30 +266,32 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		blockId: string,
 		options?: SuppressBlockEventsOptions,
 	): ReleaseBlockSuppression {
+		const host = hostOf(blockId, options?.host);
+		const key = paneKey(blockId, host);
 		const token: SuppressionToken = {
 			sawExit: false,
 			muteStatus: options?.muteStatus === true,
 			keepBlockedNotifications: options?.keepBlockedNotifications === true,
 		};
-		let tokens = suppressedBlocks.get(blockId);
+		let tokens = suppressedBlocks.get(key);
 		if (!tokens) {
 			tokens = new Set();
-			suppressedBlocks.set(blockId, tokens);
+			suppressedBlocks.set(key, tokens);
 		}
 		tokens.add(token);
 		let released = false;
 		return (releaseOptions) => {
 			if (released) return;
 			released = true;
-			const activeTokens = suppressedBlocks.get(blockId);
+			const activeTokens = suppressedBlocks.get(key);
 			if (activeTokens) {
 				activeTokens.delete(token);
 				if (activeTokens.size === 0) {
-					suppressedBlocks.delete(blockId);
+					suppressedBlocks.delete(key);
 				}
 			}
-			if (releaseOptions?.exitHandled && !token.sawExit && deps.registry.has(blockId)) {
-				handledExitBlocks.add(blockId);
+			if (releaseOptions?.exitHandled && !token.sawExit && deps.registry.has(blockId, { host })) {
+				handledExitBlocks.set(key, host);
 			}
 		};
 	}
@@ -261,39 +301,41 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		listener: BlockEventListener,
 		scope?: BlockEventScope,
 	): () => void {
-		let listeners = blockListeners.get(blockId);
-		if (!listeners) {
-			listeners = new Set();
-			blockListeners.set(blockId, listeners);
+		const host = hostOf(blockId, scope?.host);
+		const key = paneKey(blockId, host);
+		let subscription = blockListeners.get(key);
+		if (!subscription) {
+			subscription = { blockId, host, listeners: new Set() };
+			blockListeners.set(key, subscription);
 		}
-		listeners.add(listener);
-		for (const where of [scope, deps.registry.get(blockId)]) {
-			if (where?.host !== undefined && where.sessionId !== undefined) {
-				blockScopes.set(blockId, { host: where.host, sessionId: where.sessionId });
-				break;
-			}
+		subscription.listeners.add(listener);
+		if (host !== undefined) {
+			// The subscriber's own word on the session holding the block, else the tracked pane's.
+			const declared = scope?.host !== undefined ? scope.sessionId : undefined;
+			const hostSession = declared ?? deps.registry.get(blockId, { host })?.sessionId;
+			if (hostSession !== undefined) blockScopes.set(key, { host, sessionId: hostSession });
 		}
 		sync();
 		let unsubscribed = false;
 		return () => {
 			if (unsubscribed) return;
 			unsubscribed = true;
-			const active = blockListeners.get(blockId);
+			const active = blockListeners.get(key);
 			if (active) {
-				active.delete(listener);
-				if (active.size === 0) {
-					blockListeners.delete(blockId);
-					blockScopes.delete(blockId);
+				active.listeners.delete(listener);
+				if (active.listeners.size === 0) {
+					blockListeners.delete(key);
+					blockScopes.delete(key);
 				}
 			}
 			sync();
 		};
 	}
 
-	function deliver(blockId: string, event: BlockStreamEvent): void {
-		const listeners = blockListeners.get(blockId);
-		if (!listeners || listeners.size === 0) return;
-		for (const listener of [...listeners]) {
+	function deliver(blockId: string, host: string | undefined, event: BlockStreamEvent): void {
+		const subscription = blockListeners.get(paneKey(blockId, host));
+		if (!subscription || subscription.listeners.size === 0) return;
+		for (const listener of [...subscription.listeners]) {
 			try {
 				listener(event);
 			} catch {
@@ -303,14 +345,20 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	}
 
 	/** Where a block lives: its tracked pane's, else what a subscriber declared; local when neither. */
-	function locate(blockId: string): BlockEventScope | undefined {
-		return deps.registry.get(blockId) ?? blockScopes.get(blockId);
+	function locate(blockId: string, host: string | undefined): BlockEventScope | undefined {
+		return deps.registry.get(blockId, { host }) ?? blockScopes.get(paneKey(blockId, host));
+	}
+
+	/** Where a subscription's block lives: undefined for a block of the local session. */
+	function subscriptionScope(subscription: BlockSubscription): BlockEventScope | undefined {
+		const { blockId, host } = subscription;
+		return host === undefined ? undefined : { host, sessionId: locate(blockId, host)?.sessionId };
 	}
 
 	/** Whether `where` (undefined: the local session) is a location this slot's stream reports on. */
 	function slotOwns(slot: StreamSlot, where: BlockEventScope | undefined): boolean {
 		if (where?.host === undefined) return slot.host === undefined;
-		return slot.host === where.host && slot.sessionId === where.sessionId;
+		return sameRexHost(slot.host, where.host) && slot.sessionId === where.sessionId;
 	}
 
 	/**
@@ -330,10 +378,9 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			if (entry.host === undefined) want(undefined, sessionId);
 			else if (entry.state === "running") want(entry.host, entry.sessionId);
 		}
-		for (const blockId of blockListeners.keys()) {
-			const where = locate(blockId);
-			if (where?.host === undefined) want(undefined, sessionId);
-			else want(where.host, where.sessionId);
+		for (const subscription of blockListeners.values()) {
+			if (subscription.host === undefined) want(undefined, sessionId);
+			else want(subscription.host, locate(subscription.blockId, subscription.host)?.sessionId);
 		}
 		return desired;
 	}
@@ -366,24 +413,20 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		setStatus(next);
 	}
 
-	async function triggerWake(
-		blockId: string,
-		label: string,
-		role: PaneRole,
-		reason: string,
-		requireStillTracked: boolean,
-	): Promise<void> {
-		const scope = paneServerScope(deps.registry.get(blockId));
+	async function triggerWake(entry: PaneEntry, reason: string, requireStillTracked: boolean): Promise<void> {
+		const { blockId, host, label, role } = entry;
+		const scope = paneServerScope(entry);
 		// A wake for a remote pane outlives a change of the local session; only a full reset cancels it.
 		const epoch = scope === undefined ? localEpoch : resetEpoch;
 		const expectedGen = epoch.generation;
 		const signal = epoch.abort.signal;
 		const now = nowMs();
-		const prev = lastWakeAt.get(blockId);
-		if (prev !== undefined && now - prev < deps.wakeCooldownMs) {
+		const key = paneKey(blockId, host);
+		const prev = lastWakeAt.get(key);
+		if (prev !== undefined && now - prev.at < deps.wakeCooldownMs) {
 			return;
 		}
-		lastWakeAt.set(blockId, now);
+		lastWakeAt.set(key, { host, at: now });
 
 		let tail = "";
 		let truncated = false;
@@ -399,7 +442,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		}
 
 		if (stopped || epoch.generation !== expectedGen) return;
-		const current = deps.registry.get(blockId);
+		const current = deps.registry.get(blockId, { host });
 		if (requireStillTracked && !current) return;
 		if (current && !current.wakeOnFail) return;
 
@@ -437,25 +480,28 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		slot.backoffMs = INITIAL_BACKOFF_MS;
 
 		if (parsed.kind === "other") return;
-		// A stream only speaks for the blocks of its own host and session.
-		if (!slotOwns(slot, locate(parsed.blockId))) return;
+		// A stream only speaks for the blocks of its own host and session, and for the pane of that host.
+		const { blockId } = parsed;
+		const where: PaneHostScope = { host: slot.host };
+		if (!slotOwns(slot, locate(blockId, slot.host))) return;
+		const key = paneKey(blockId, slot.host);
 
-		deliver(parsed.blockId, parsed);
+		deliver(blockId, slot.host, parsed);
 
 		if (parsed.kind === "block_closed") {
 			// Only a block of the local session can be one of its siblings: a remote block may share its ID.
-			if (slot.host === undefined) deps.onBlocksClosed?.([parsed.blockId]);
-			lastWakeAt.delete(parsed.blockId);
-			handledExitBlocks.delete(parsed.blockId);
-			const suppressed = isSuppressed(parsed.blockId);
+			if (slot.host === undefined) deps.onBlocksClosed?.([blockId]);
+			lastWakeAt.delete(key);
+			handledExitBlocks.delete(key);
+			const suppressed = isSuppressed(key);
 			const removed = suppressed
-				? deps.registry.remove(parsed.blockId)
-				: deps.registry.recordClosed(parsed.blockId, nowMs());
+				? deps.registry.remove(blockId, where)
+				: deps.registry.recordClosed(blockId, nowMs(), where);
 			if (removed) {
 				deps.persist();
 				if (!suppressed) {
-					const safeLabel = safeDisplayLabel(removed.label, parsed.blockId);
-					deps.notify(`Rex pane ${formatPaneRef(safeLabel, parsed.blockId)} closed.`, "info");
+					const safeLabel = safeDisplayLabel(removed.label, blockId);
+					deps.notify(`Rex pane ${formatPaneRef(safeLabel, blockId)} closed.`, "info");
 				}
 				notifyStateChanged();
 				sync();
@@ -463,9 +509,9 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			return;
 		}
 
-		const entry = deps.registry.get(parsed.blockId);
+		const entry = deps.registry.get(blockId, where);
 		if (!entry) return;
-		const safeLabel = safeDisplayLabel(entry.label, parsed.blockId);
+		const safeLabel = safeDisplayLabel(entry.label, blockId);
 
 		switch (parsed.kind) {
 			case "child_exited": {
@@ -474,72 +520,72 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 					...(parsed.error !== undefined ? { error: parsed.error } : {}),
 					at: nowMs(),
 				};
-				const suppressed = isSuppressed(parsed.blockId);
-				const alreadyHandled = handledExitBlocks.delete(parsed.blockId);
+				const suppressed = isSuppressed(key);
+				const alreadyHandled = handledExitBlocks.delete(key);
 				if (suppressed || alreadyHandled) {
 					if (suppressed) {
-						const tokens = suppressedBlocks.get(parsed.blockId);
+						const tokens = suppressedBlocks.get(key);
 						if (tokens) {
 							for (const token of tokens) token.sawExit = true;
 						}
 					}
-					deps.registry.hydrateExit(parsed.blockId, exitInfo);
+					deps.registry.hydrateExit(blockId, exitInfo, where);
 					notifyStateChanged();
 					break;
 				}
-				deps.registry.recordExit(parsed.blockId, exitInfo);
+				deps.registry.recordExit(blockId, exitInfo, where);
 				notifyStateChanged();
 				const safeErr = parsed.error ? sanitizeSingleLine(parsed.error, MAX_DETAIL_DISPLAY_CHARS) : "";
 				const detail = safeErr ? ` (${safeErr})` : "";
 				deps.notify(
-					`Rex pane ${formatPaneRef(safeLabel, parsed.blockId)} exited with code ${parsed.exitCode}${detail}.`,
+					`Rex pane ${formatPaneRef(safeLabel, blockId)} exited with code ${parsed.exitCode}${detail}.`,
 					parsed.exitCode === 0 ? "info" : "warning",
 				);
 				if (parsed.exitCode !== 0 && entry.wakeOnFail) {
-					void triggerWake(
-						parsed.blockId,
-						entry.label,
-						entry.role,
-						`exited with code ${parsed.exitCode}${detail}`,
-						false,
-					);
+					void triggerWake(entry, `exited with code ${parsed.exitCode}${detail}`, false);
 				}
 				break;
 			}
 			case "process_changed": {
-				deps.registry.recordForeground(parsed.blockId, parsed.foreground, nowMs());
+				deps.registry.recordForeground(blockId, parsed.foreground, nowMs(), where);
 				notifyStateChanged();
 				break;
 			}
 			case "program_status_changed": {
-				if (parsed.root) applyRootStatus(parsed.blockId, parsed.status);
+				if (parsed.root) applyRootStatus(blockId, slot.host, parsed.status);
 				break;
 			}
 			case "program_status_removed": {
-				if (parsed.root) applyRootStatus(parsed.blockId, null);
+				if (parsed.root) applyRootStatus(blockId, slot.host, null);
 				break;
 			}
 			case "ports_changed": {
-				deps.registry.recordPorts(parsed.blockId, parsed.ports);
+				deps.registry.recordPorts(blockId, parsed.ports, where);
 				notifyStateChanged();
 				break;
 			}
 		}
 	}
 
-	function applyRootStatus(blockId: string, status: RexProgramStatus | null): void {
-		const entry = deps.registry.get(blockId);
+	function applyRootStatus(blockId: string, host: string | undefined, status: RexProgramStatus | null): void {
+		const where: PaneHostScope = { host };
+		const entry = deps.registry.get(blockId, where);
 		if (!entry) return;
-		const statusMuted = isStatusMuted(blockId);
-		const event = deps.registry.recordProgramStatus(blockId, status, nowMs(), {
-			suppressUnread: statusMuted,
-		});
+		const key = paneKey(blockId, host);
+		const statusMuted = isStatusMuted(key);
+		const event = deps.registry.recordProgramStatus(
+			blockId,
+			status,
+			nowMs(),
+			{ suppressUnread: statusMuted },
+			where,
+		);
 		notifyStateChanged();
 		if (!event || !status) return;
 		const normalizedState = normalizeProgramState(status.state);
 		const paneRef = formatPaneRef(safeDisplayLabel(entry.label, blockId), blockId);
 		if (normalizedState === "blocked") {
-			if (!isBlockedNotificationMuted(blockId)) {
+			if (!isBlockedNotificationMuted(key)) {
 				deps.notify(
 					`Rex pane ${paneRef} ${describeProgramStatus(status)}. Use /rex focus ${shortBlockId(blockId)} to inspect.`,
 					"warning",
@@ -556,7 +602,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			deps.notify(`Rex pane ${paneRef} status: error${detail ? ` (${detail})` : ""}.`, "warning");
 			if (entry.wakeOnFail) {
 				const reason = detail ? `reported error status (${detail})` : "reported error status";
-				void triggerWake(blockId, entry.label, entry.role, reason, true);
+				void triggerWake(entry, reason, true);
 			}
 		}
 	}
@@ -573,8 +619,8 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		for (const entry of deps.registry.list()) {
 			if (slotOwns(slot, entry)) candidateIds.add(entry.blockId);
 		}
-		for (const blockId of blockListeners.keys()) {
-			if (slotOwns(slot, locate(blockId))) candidateIds.add(blockId);
+		for (const subscription of blockListeners.values()) {
+			if (slotOwns(slot, subscriptionScope(subscription))) candidateIds.add(subscription.blockId);
 		}
 		if (candidateIds.size === 0) return;
 		try {
@@ -582,19 +628,21 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			if (!listed.ok || stopped || epoch.generation !== expectedGen) return;
 			if (slot.host === undefined) deps.onSessionBlocksListed?.(listed.blocks);
 			const liveIds = new Set(listed.blocks.map((b) => b.blockId));
+			const where: PaneHostScope = { host: slot.host };
 			let changed = false;
 			for (const blockId of candidateIds) {
 				if (liveIds.has(blockId)) continue;
 				// Closed while disconnected: subscribers never saw its block_closed.
-				deliver(blockId, { kind: "block_closed", blockId });
-				if (!deps.registry.has(blockId)) continue;
-				if (isSuppressed(blockId)) {
-					deps.registry.remove(blockId);
+				deliver(blockId, slot.host, { kind: "block_closed", blockId });
+				if (!deps.registry.has(blockId, where)) continue;
+				const key = paneKey(blockId, slot.host);
+				if (isSuppressed(key)) {
+					deps.registry.remove(blockId, where);
 				} else {
-					deps.registry.recordClosed(blockId, nowMs());
+					deps.registry.recordClosed(blockId, nowMs(), where);
 				}
-				lastWakeAt.delete(blockId);
-				handledExitBlocks.delete(blockId);
+				lastWakeAt.delete(key);
+				handledExitBlocks.delete(key);
 				changed = true;
 			}
 			if (changed) {
@@ -642,13 +690,20 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		});
 
 		const resumePending = resumeOnOpen.delete(slot.key);
+		const unverified = unverifiedSlots.delete(slot.key);
 		if (reconcile || resumePending) {
 			// Events may have been lost while disconnected: let this stream's block subscribers re-read state.
-			for (const blockId of [...blockListeners.keys()]) {
-				if (slotOwns(slot, locate(blockId))) deliver(blockId, { kind: "stream_resumed", blockId });
+			for (const subscription of [...blockListeners.values()]) {
+				if (slotOwns(slot, subscriptionScope(subscription))) {
+					deliver(subscription.blockId, subscription.host, {
+						kind: "stream_resumed",
+						blockId: subscription.blockId,
+					});
+				}
 			}
-			void reconcileAfterReconnect(slot);
 		}
+		// Panes restored without their host's word are checked the first time their stream opens, as after a reconnect.
+		if (reconcile || resumePending || unverified) void reconcileAfterReconnect(slot);
 	}
 
 	function sync(): void {
@@ -704,20 +759,21 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		for (const slot of [...slots.values()]) {
 			if (covers(slot.host)) closeSlot(slot);
 		}
-		for (const blockId of [...lastWakeAt.keys()]) {
-			if (covers(locate(blockId)?.host)) lastWakeAt.delete(blockId);
+		for (const [key, mark] of [...lastWakeAt]) {
+			if (covers(mark.host)) lastWakeAt.delete(key);
 		}
-		for (const blockId of [...handledExitBlocks]) {
-			if (covers(locate(blockId)?.host)) handledExitBlocks.delete(blockId);
+		for (const [key, host] of [...handledExitBlocks]) {
+			if (covers(host)) handledExitBlocks.delete(key);
 		}
 		for (const [key, host] of [...resumeOnOpen]) {
 			if (covers(host)) resumeOnOpen.delete(key);
 		}
-		for (const blockId of blockListeners.keys()) {
-			const where = locate(blockId);
-			if (!covers(where?.host)) continue;
-			const targetSessionId = where?.host === undefined ? sessionId : where.sessionId;
-			if (targetSessionId) resumeOnOpen.set(streamKey(where?.host, targetSessionId), where?.host);
+		if (scope === "all") unverifiedSlots.clear();
+		for (const subscription of blockListeners.values()) {
+			if (!covers(subscription.host)) continue;
+			const where = subscriptionScope(subscription);
+			const targetSessionId = where === undefined ? sessionId : where.sessionId;
+			if (targetSessionId) resumeOnOpen.set(streamKey(subscription.host, targetSessionId), subscription.host);
 		}
 		refreshStatus();
 	}
@@ -746,8 +802,12 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		},
 		suppressBlockEvents,
 		subscribeBlockEvents,
-		recordProbedStatus(blockId, status) {
-			if (!stopped) applyRootStatus(blockId, status);
+		recordProbedStatus(blockId, status, scope) {
+			if (stopped) return;
+			applyRootStatus(blockId, scope !== undefined ? scope.host : hostOf(blockId, undefined), status);
+		},
+		markUnverified(host, unverifiedSessionId) {
+			if (!stopped) unverifiedSlots.add(streamKey(host, unverifiedSessionId));
 		},
 	};
 }

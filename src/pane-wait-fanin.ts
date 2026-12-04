@@ -1,5 +1,5 @@
 import { REX_PROBE_CONCURRENCY, mapBounded } from "./concurrency.ts";
-import { formatPaneRef, formatPaneSummary, shortBlockId, type PaneEntry } from "./pane-registry.ts";
+import { formatPaneRef, formatPaneSummary, paneKey, shortBlockId, type PaneEntry } from "./pane-registry.ts";
 import {
 	isAlreadyExited,
 	needsSession,
@@ -113,7 +113,9 @@ async function settlePanes(
 		.filter(({ index, result }) => shouldAutoClose(planned[index]!.entry, request.closeOn, result))
 		.map(({ index }) => planned[index]!.entry);
 	// Each pane's suppression ended when its wait settled; cover the close so the watcher does not announce it.
-	const releases = toClose.map(({ blockId }) => deps.suppressBlockEvents?.(blockId));
+	const releases = toClose.map(({ blockId, host }) =>
+		deps.suppressBlockEvents?.(blockId, host !== undefined ? { host } : undefined),
+	);
 	let closeWarnings: ReadonlyMap<string, string>;
 	try {
 		closeWarnings = await closeOwnedPanes(deps, toClose, "pane");
@@ -123,18 +125,21 @@ async function settlePanes(
 
 	return finished.map((pane, i): SettledPane => {
 		const p = planned[pane.index]!;
-		const { blockId } = p.entry;
-		const closeWarning = closeWarnings.get(blockId);
+		const { blockId, host } = p.entry;
+		const key = paneKey(blockId, host);
+		const closeWarning = closeWarnings.get(key);
 		return {
 			...pane,
 			planned: p,
 			output: outputs[i] ?? "",
 			closed:
 				pane.result.outcome === "closed" ||
-				(toClose.some((closing) => closing.blockId === blockId) && closeWarning === undefined),
+				(toClose.some((closing) => paneKey(closing.blockId, closing.host) === key) && closeWarning === undefined),
 			...(closeWarning ? { closeWarning } : {}),
 			lastStatus:
-				pane.result.outcome === "timed_out" ? (deps.registry.get(blockId)?.programStatus ?? null) : null,
+				pane.result.outcome === "timed_out"
+					? (deps.registry.get(blockId, { host })?.programStatus ?? null)
+					: null,
 		};
 	});
 }
@@ -181,7 +186,7 @@ function settledPaneDetails(settled: SettledPane): Record<string, unknown> {
 
 /** Summary line for a pane that never settled; one that left the registry is reported as closed. */
 function unsettledPaneLine(deps: PaneWaitDeps, planned: PlannedWait): string {
-	const live = deps.registry.get(planned.entry.blockId);
+	const live = deps.registry.get(planned.entry.blockId, { host: planned.entry.host });
 	return live
 		? formatPaneSummary(live, "  ")
 		: `  - ${planned.entry.label} [${shortBlockId(planned.entry.blockId)}] (closed)`;
@@ -199,7 +204,7 @@ function unsettledPaneDetails(
 		waitFor: planned.condition.kind,
 		alreadyExited: planned.alreadyExited,
 	};
-	const live = deps.registry.get(planned.entry.blockId);
+	const live = deps.registry.get(planned.entry.blockId, { host: planned.entry.host });
 	if (!live) return { ...base, outcome: "closed", state: "closed" };
 	return {
 		...base,
@@ -281,10 +286,10 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 				// This pane's wait is over for good: record it and stop suppressing its events now.
 				let handled = false;
 				if (!p.alreadyExited) {
-					applyWaitResult(deps, p.entry.blockId, result, timers.nowMs);
+					applyWaitResult(deps, p.entry.blockId, result, timers.nowMs, { host: p.entry.host });
 					handled = waitHandledExit(result);
 				}
-				recordMatchCursor(deps, p.entry.blockId, result);
+				recordMatchCursor(deps, p.entry.blockId, result, { host: p.entry.host });
 				release(i, handled);
 				if (returnWhen === "any") fanInAbort.abort();
 			}),

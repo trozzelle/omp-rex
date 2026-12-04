@@ -1,4 +1,5 @@
-import { isValidRexBlock, isValidRexHost, type RexClient, type RexEventStreamHandle } from "./rex.ts";
+import { isIP } from "node:net";
+import { isValidRexBlock, isValidRexHost, sameRexHost, type RexClient, type RexEventStreamHandle } from "./rex.ts";
 import { sanitizeSingleLine } from "./text.ts";
 import { clearUnrefTimer, setUnrefTimer } from "./timers.ts";
 
@@ -11,8 +12,13 @@ const MAX_ARG_CHARS = 2048;
 const MAX_TARGET_DISPLAY_CHARS = 200;
 const MAX_ERROR_CHARS = 300;
 const URL_RE = /https?:\/\/[^\s"'<>]+/;
+/** Punctuation that prose puts after a URL. */
 const TRAILING_URL_PUNCT_RE = /[.,;:!?)\]}]+$/;
+/** The same for a URL with an IPv6 literal, whose host ends in a `]` that belongs to the URL. */
+const TRAILING_IPV6_URL_PUNCT_RE = /[.,;:!?)}]+$/;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/;
+/** Addresses that mean every interface, including the IPv4-mapped spellings of the IPv4 wildcard. */
+const WILDCARD_ADDRESS_RE = /^(?:|\*|0\.0\.0\.0|[0:]+|(?:::|(?:0{1,4}:){5})ffff:(?:0\.0\.0\.0|0{1,4}:0{1,4}))$/i;
 
 export interface ManagedForward {
 	readonly id: string;
@@ -135,7 +141,8 @@ type LaunchResult =
 function extractUrl(line: string): string | undefined {
 	const match = URL_RE.exec(line);
 	if (!match) return undefined;
-	const candidate = match[0].replace(TRAILING_URL_PUNCT_RE, "");
+	const trailing = match[0].includes("[") ? TRAILING_IPV6_URL_PUNCT_RE : TRAILING_URL_PUNCT_RE;
+	const candidate = match[0].replace(trailing, "");
 	try {
 		new URL(candidate);
 	} catch {
@@ -166,6 +173,19 @@ function validateScope(host: string | undefined, sessionId: string | undefined):
 	return undefined;
 }
 
+/**
+ * The host for the URL of a forward to a listener bound to `address`, as Rex reports it: the address
+ * itself (an IPv6 one in brackets, without its zone), or loopback for a wildcard or anything that is
+ * not an IP address.
+ */
+export function forwardTargetHost(address: string): string {
+	const host = address.trim().replace(/^\[(.*)\]$/, "$1").replace(/%.*$/, "");
+	if (WILDCARD_ADDRESS_RE.test(host)) return "127.0.0.1";
+	const family = isIP(host);
+	if (family === 6) return `[${host}]`;
+	return family === 4 ? host : "127.0.0.1";
+}
+
 export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 	const { rex } = deps;
 	const nowMs = deps.nowMs ?? Date.now;
@@ -180,7 +200,7 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 	const serverIdsOnHost = (host: string | undefined): Set<string> => {
 		const ids = new Set<string>();
 		for (const { forward } of records.values()) {
-			if (forward.host === host) for (const id of forward.serverForwardIds) ids.add(id);
+			if (sameRexHost(forward.host, host)) for (const id of forward.serverForwardIds) ids.add(id);
 		}
 		return ids;
 	};
@@ -206,30 +226,35 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 			: [];
 	};
 
-	/** Bounds teardown work while `closeAll` runs; otherwise teardown is not tied to the aborted start's signal. */
-	let teardownSignal: AbortSignal | undefined;
+	/**
+	 * The `closeAll` signal that bounds each pending start's teardown, set by the call that aborts it. A start
+	 * aborted any other way is torn down without a signal: its own is already aborted.
+	 */
+	const teardownSignals = new Map<AbortController, AbortSignal | undefined>();
 
-	/** Kills an aborted start's process and closes any server forward it already created. */
+	/** Kills an aborted or dead start's process and closes any server forward it already created. */
 	const abandonStart = async (
 		spec: LaunchSpec,
 		run: ForwardRun,
 		baseline: ServerForwardSnapshot | undefined,
 		known: ServerForwardSnapshot | undefined,
+		teardown: () => AbortSignal | undefined,
 	): Promise<void> => {
 		run.phase = "done";
 		run.handle.kill();
 		if (baseline === undefined) return;
-		const after = known ?? (await snapshotServerForwards(spec.listScope, teardownSignal));
+		const after = known ?? (await snapshotServerForwards(spec.listScope, teardown()));
 		if (after === undefined) return;
 		const ids = newServerForwards(spec, baseline, after).map((forward) => forward.id);
 		if (ids.length === 0) return;
-		await rex.closeForwards(
-			{ ...(spec.host !== undefined ? { server: spec.host } : {}), ids },
-			teardownSignal,
-		);
+		await rex.closeForwards({ ...(spec.host !== undefined ? { server: spec.host } : {}), ids }, teardown());
 	};
 
-	const launch = async (spec: LaunchSpec, signal: AbortSignal): Promise<LaunchResult> => {
+	const launch = async (
+		spec: LaunchSpec,
+		signal: AbortSignal,
+		teardown: () => AbortSignal | undefined,
+	): Promise<LaunchResult> => {
 		if (signal.aborted) return { ok: false, error: "aborted" };
 		const baseline = await snapshotServerForwards(spec.listScope, signal);
 		if (signal.aborted) return { ok: false, error: "aborted" };
@@ -264,12 +289,13 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 			return { ok: false, error: outcome.error };
 		}
 		if (outcome.kind === "aborted") {
-			await abandonStart(spec, run, baseline, undefined);
+			await abandonStart(spec, run, baseline, undefined, teardown);
 			return { ok: false, error: "aborted" };
 		}
 		run.phase = "running";
 		if (run.exit !== undefined) {
-			run.phase = "done";
+			// The process died as startup settled; a server forward it created would be orphaned unless closed here.
+			await abandonStart(spec, run, baseline, undefined, teardown);
 			return { ok: false, error: run.exit };
 		}
 
@@ -280,11 +306,11 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 			if (after !== undefined) serverForwards = newServerForwards(spec, baseline, after);
 		}
 		if (signal.aborted) {
-			await abandonStart(spec, run, baseline, after);
+			await abandonStart(spec, run, baseline, after, teardown);
 			return { ok: false, error: "aborted" };
 		}
 		if (run.exit !== undefined) {
-			run.phase = "done";
+			await abandonStart(spec, run, baseline, after, teardown);
 			return { ok: false, error: run.exit };
 		}
 		return { ok: true, run, ...(outcome.url !== undefined ? { url: outcome.url } : {}), serverForwards };
@@ -326,14 +352,19 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 		return forward;
 	};
 
-	const enqueueStart = <T>(external: AbortSignal | undefined, body: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+	const enqueueStart = <T>(
+		external: AbortSignal | undefined,
+		body: (signal: AbortSignal, teardown: () => AbortSignal | undefined) => Promise<T>,
+	): Promise<T> => {
 		const controller = new AbortController();
 		pendingStarts.add(controller);
 		const signal = external ? AbortSignal.any([external, controller.signal]) : controller.signal;
-		const result = startQueue.then(() => body(signal));
+		const teardown = (): AbortSignal | undefined => teardownSignals.get(controller);
+		const result = startQueue.then(() => body(signal, teardown));
 		startQueue = result.catch(() => {});
 		return result.finally(() => {
 			pendingStarts.delete(controller);
+			teardownSignals.delete(controller);
 		});
 	};
 
@@ -382,7 +413,7 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 				"--",
 				opts.target,
 			];
-			return enqueueStart(signal, async (startSignal): Promise<ForwardStartResult> => {
+			return enqueueStart(signal, async (startSignal, teardown): Promise<ForwardStartResult> => {
 				const launched = await launch(
 					{
 						label: "rex forward open",
@@ -394,6 +425,7 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 						listScope: opts.host !== undefined ? { server: opts.host } : {},
 					},
 					startSignal,
+					teardown,
 				);
 				if (!launched.ok) return launched;
 				const forward = register(
@@ -430,7 +462,7 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 				[...local.map((s) => `-L ${s}`), ...remote.map((s) => `-R ${s}`)].join(" "),
 				MAX_TARGET_DISPLAY_CHARS,
 			);
-			return enqueueStart(signal, async (startSignal): Promise<ForwardStartResult> => {
+			return enqueueStart(signal, async (startSignal, teardown): Promise<ForwardStartResult> => {
 				const launched = await launch(
 					{
 						label: "rex forward new",
@@ -442,6 +474,7 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 						listScope: opts.host !== undefined ? { server: opts.host } : {},
 					},
 					startSignal,
+					teardown,
 				);
 				if (!launched.ok) return launched;
 				const forward = register(
@@ -470,23 +503,25 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 		},
 
 		async closeAll(signal) {
-			const previousTeardown = teardownSignal;
-			teardownSignal = signal;
-			try {
-				for (const controller of pendingStarts) controller.abort();
-				const recs = [...records.values()];
-				const [results] = await Promise.all([
-					Promise.all(recs.map((rec) => closeRecord(rec, signal))),
-					startQueue,
-				]);
-				const warnings: string[] = [];
-				for (const res of results) {
-					if (res.ok && res.warning) warnings.push(`${res.closed.id}: ${res.warning}`);
-				}
-				return { closedCount: recs.length, warnings };
-			} finally {
-				teardownSignal = previousTeardown;
+			// A start is torn down under the signal of the call that aborts it. One an overlapping call already
+			// aborted keeps that call's signal, so concurrent calls never swap each other's.
+			for (const controller of pendingStarts) {
+				if (controller.signal.aborted) continue;
+				teardownSignals.set(controller, signal);
+				controller.abort();
 			}
+			// Only the starts in flight now: a start enqueued later is not this call's to wait for.
+			const inFlightQueue = startQueue;
+			const recs = [...records.values()];
+			const [results] = await Promise.all([
+				Promise.all(recs.map((rec) => closeRecord(rec, signal))),
+				inFlightQueue,
+			]);
+			const warnings: string[] = [];
+			for (const res of results) {
+				if (res.ok && res.warning) warnings.push(`${res.closed.id}: ${res.warning}`);
+			}
+			return { closedCount: recs.length, warnings };
 		},
 	};
 }

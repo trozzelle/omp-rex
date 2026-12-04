@@ -2160,4 +2160,395 @@ describe("PaneWatcher multi-host streams", () => {
 			h.watcher.stop();
 		}
 	});
+
+	describe("panes that share a block ID across hosts", () => {
+		// Block IDs are only unique within one Rex server: a pane on a host can carry the ID of a local pane, and
+		// nothing the watcher keeps per block (suppression, cooldowns, subscribers) may be shared between them.
+		const SHARED = "block:01a2-dup777";
+		const OTHER_HOST = "other-box";
+		const OTHER_SESSION = "session:o1";
+		const PORT = { address: "127.0.0.1", port: 8888, protocol: "tcp" };
+		const local = { host: undefined } as const;
+		const remote = { host: HOST } as const;
+		const exitLine = (code: number): string => blockEventLine(SHARED, "child_exited", { exit_code: code });
+		const clearStatusLine = blockEventLine(SHARED, "program_status_removed", { ids: [""] });
+		const errorLine = blockEventLine(SHARED, "program_status_changed", {
+			id: "",
+			record: { state: "error", msg: "boom" },
+		});
+
+		test("each pane follows only the stream of its own host", () => {
+			const h = setup();
+			h.addLocal(SHARED);
+			h.addRemote(SHARED);
+			h.watcher.setSessionId(LOCAL_SESSION);
+
+			h.stream(HOST).emitLine(exitLine(3));
+			expect(h.registry.get(SHARED, remote)).toMatchObject({ state: "exited", lastExit: { exitCode: 3 } });
+			expect(h.registry.get(SHARED, local)?.state).toBe("running");
+
+			h.stream().emitLine(blockEventLine(SHARED, "ports_changed", { ports: [PORT] }));
+			h.stream().emitLine(blockEventLine(SHARED, "process_changed", { foreground: { pid: 9, name: "bun" } }));
+			expect(h.registry.get(SHARED, local)).toMatchObject({ ports: [PORT], foreground: { name: "bun" } });
+			expect(h.registry.get(SHARED, remote)?.ports).toEqual([]);
+			expect(h.registry.get(SHARED, remote)?.foreground).toBeUndefined();
+			h.watcher.stop();
+		});
+
+		test("a closed block drops only the pane of its stream's host, and only a local close is reported for sibling pruning", () => {
+			const h = setup();
+			h.addLocal(SHARED);
+			h.addRemote(SHARED);
+			h.watcher.setSessionId(LOCAL_SESSION);
+
+			h.stream(HOST).emitLine(blockClosedLine(SHARED));
+			expect(h.registry.has(SHARED, remote)).toBe(false);
+			expect(h.registry.has(SHARED, local)).toBe(true);
+			expect(h.blocksClosed).toEqual([]);
+			expect(h.notifications).toHaveLength(1);
+
+			h.stream().emitLine(blockClosedLine(SHARED));
+			expect(h.registry.has(SHARED, local)).toBe(false);
+			expect(h.blocksClosed).toEqual([[SHARED]]);
+			expect(h.notifications).toHaveLength(2);
+			h.watcher.stop();
+		});
+
+		test("suppressing a block's events on one host leaves the same block ID on another host announcing its exit", () => {
+			const h = setup();
+			h.addLocal(SHARED);
+			h.addRemote(SHARED);
+			h.watcher.setSessionId(LOCAL_SESSION);
+
+			const release = h.watcher.suppressBlockEvents(SHARED, { host: HOST });
+			h.stream(HOST).emitLine(exitLine(0));
+			expect(h.notifications).toEqual([]);
+			expect(h.registry.get(SHARED, remote)?.state).toBe("exited");
+
+			h.stream().emitLine(exitLine(0));
+			expect(h.notifications).toHaveLength(1);
+			expect(h.notifications[0]!.msg).toContain("exited with code 0");
+			release();
+			h.watcher.stop();
+		});
+
+		test("an exit a wait already reported is remembered for the pane of its own host only", () => {
+			const h = setup();
+			h.addLocal(SHARED);
+			h.addRemote(SHARED);
+			h.watcher.setSessionId(LOCAL_SESSION);
+
+			h.watcher.suppressBlockEvents(SHARED, { host: HOST })({ exitHandled: true });
+			// The local pane's exit is news, whichever stream reports first.
+			h.stream().emitLine(exitLine(0));
+			expect(h.notifications).toHaveLength(1);
+			h.stream(HOST).emitLine(exitLine(0));
+			expect(h.notifications).toHaveLength(1);
+			expect(h.registry.get(SHARED, remote)?.state).toBe("exited");
+			h.watcher.stop();
+		});
+
+		test("the wake cooldown of one pane does not mute the pane of another host that shares its block ID", async () => {
+			const h = setup({ wakeOnFail: true, wakeCooldownMs: 3000 });
+			h.addLocal(SHARED);
+			h.addRemote(SHARED);
+			h.watcher.setSessionId(LOCAL_SESSION);
+
+			h.stream().emitLine(exitLine(1));
+			h.stream(HOST).emitLine(exitLine(1));
+			await flushAsync();
+
+			// Both wake, each with the output of its own pane.
+			expect(h.wakes).toHaveLength(2);
+			expect(h.wakes.map((wake) => (wake.content.includes("local tail") ? "local" : "remote")).sort()).toEqual([
+				"local",
+				"remote",
+			]);
+			h.watcher.stop();
+		});
+
+		test("a new local session restarts the cooldown of local panes only, even when a remote pane shares a block ID", async () => {
+			const h = setup({ wakeOnFail: true, wakeCooldownMs: 3000 });
+			h.addLocal(SHARED);
+			h.addRemote(SHARED);
+			h.watcher.setSessionId(LOCAL_SESSION);
+			const fail = (host?: string): void => {
+				// An identical error is only news again once the status was cleared.
+				h.stream(host).emitLine(clearStatusLine);
+				h.stream(host).emitLine(errorLine);
+			};
+			fail();
+			fail(HOST);
+			await flushAsync();
+			expect(h.wakes).toHaveLength(2);
+
+			h.watcher.setSessionId("session:s2");
+			fail();
+			fail(HOST);
+			await flushAsync();
+			// The local pane's cooldown ended with its session; the remote pane's is still running.
+			expect(h.wakes).toHaveLength(3);
+			expect(h.wakes.at(-1)!.content).toContain("local tail");
+			h.watcher.stop();
+		});
+
+		test("block subscribers of one ID on two hosts each hear only their own host's events", () => {
+			const h = setup();
+			h.addLocal(SHARED);
+			h.addRemote(SHARED);
+			h.watcher.setSessionId(LOCAL_SESSION);
+			const heard = { local: [] as string[], remote: [] as string[] };
+			h.watcher.subscribeBlockEvents(SHARED, (event) => heard.local.push(event.kind));
+			const unsubscribeRemote = h.watcher.subscribeBlockEvents(SHARED, (event) => heard.remote.push(event.kind), {
+				host: HOST,
+				sessionId: REMOTE_SESSION,
+			});
+
+			h.stream(HOST).emitLine(exitLine(0));
+			expect(heard).toEqual({ local: [], remote: ["child_exited"] });
+			h.stream().emitLine(exitLine(0));
+			expect(heard).toEqual({ local: ["child_exited"], remote: ["child_exited"] });
+
+			// Dropping the remote subscriber releases the remote stream and leaves the local subscriber listening.
+			h.registry.remove(SHARED, remote);
+			unsubscribeRemote();
+			expect(h.stream(HOST).killed).toBe(true);
+			expect(h.stream().killed).toBe(false);
+			h.stream().emitLine(blockClosedLine(SHARED));
+			expect(heard).toEqual({ local: ["child_exited", "block_closed"], remote: ["child_exited"] });
+			h.watcher.stop();
+		});
+
+		test("a subscriber to a local block keeps hearing local events once its pane is dropped, though a remote pane shares the ID", () => {
+			const h = setup();
+			h.addLocal(SHARED);
+			h.addRemote(SHARED);
+			h.watcher.setSessionId(LOCAL_SESSION);
+			const heard: string[] = [];
+			h.watcher.subscribeBlockEvents(SHARED, (event) => heard.push(event.kind));
+			// `/rex unwatch` during a wait: the pane leaves the registry, the wait keeps listening.
+			h.registry.remove(SHARED, local);
+			h.watcher.sync();
+
+			h.stream(HOST).emitLine(exitLine(0));
+			expect(heard).toEqual([]);
+			h.stream().emitLine(exitLine(0));
+			expect(heard).toEqual(["child_exited"]);
+			expect(h.stream().killed).toBe(false);
+			h.watcher.stop();
+		});
+
+		test("subscribers of one block ID on two remote hosts follow their own host's stream", () => {
+			const h = setup();
+			h.watcher.setSessionId(LOCAL_SESSION);
+			const heard = { gpu: [] as string[], other: [] as string[] };
+			h.watcher.subscribeBlockEvents(SHARED, (event) => heard.gpu.push(event.kind), {
+				host: HOST,
+				sessionId: REMOTE_SESSION,
+			});
+			h.watcher.subscribeBlockEvents(SHARED, (event) => heard.other.push(event.kind), {
+				host: OTHER_HOST,
+				sessionId: OTHER_SESSION,
+			});
+			expect(h.streamsFor(HOST)).toHaveLength(1);
+			expect(h.streamsFor(OTHER_HOST)).toHaveLength(1);
+
+			h.stream(HOST).emitLine(exitLine(0));
+			expect(heard).toEqual({ gpu: ["child_exited"], other: [] });
+			h.stream(OTHER_HOST).emitLine(exitLine(0));
+			expect(heard).toEqual({ gpu: ["child_exited"], other: ["child_exited"] });
+			h.watcher.stop();
+		});
+
+		test("a subscriber that names only the host follows the session its tracked pane lives in", () => {
+			const h = setup();
+			h.addRemote();
+			const heard: string[] = [];
+			h.watcher.subscribeBlockEvents(REMOTE_BLOCK, (event) => heard.push(event.kind), { host: HOST });
+			h.registry.remove(REMOTE_BLOCK);
+			h.watcher.sync();
+
+			expect(h.stream(HOST).killed).toBe(false);
+			h.stream(HOST).emitLine(blockEventLine(REMOTE_BLOCK, "child_exited", { exit_code: 0 }));
+			expect(heard).toEqual(["child_exited"]);
+			h.watcher.stop();
+		});
+
+		test("a reconnect prunes only the panes of its own host, even when panes of another host share their block ID", async () => {
+			const remoteGone = setup();
+			remoteGone.addLocal(SHARED);
+			remoteGone.addRemote(SHARED);
+			// The remote host no longer has the block; the local session still does.
+			remoteGone.listed.local = [SHARED];
+			remoteGone.listed.remote = [];
+			remoteGone.watcher.setSessionId(LOCAL_SESSION);
+			remoteGone.stream(HOST).emitClose(1);
+			remoteGone.timers[0]!.fn();
+			await flushAsync();
+			expect(remoteGone.registry.has(SHARED, remote)).toBe(false);
+			expect(remoteGone.registry.has(SHARED, local)).toBe(true);
+			expect(remoteGone.persistCount()).toBe(1);
+			remoteGone.watcher.stop();
+
+			const localGone = setup();
+			localGone.addLocal(SHARED);
+			localGone.addRemote(SHARED);
+			localGone.listed.local = [];
+			localGone.listed.remote = [SHARED];
+			localGone.watcher.setSessionId(LOCAL_SESSION);
+			localGone.stream().emitClose(1);
+			localGone.timers[0]!.fn();
+			await flushAsync();
+			expect(localGone.registry.has(SHARED, local)).toBe(false);
+			expect(localGone.registry.has(SHARED, remote)).toBe(true);
+			expect(localGone.persistCount()).toBe(1);
+			localGone.watcher.stop();
+		});
+
+		test("a probed status lands on the pane of the host it was probed on", () => {
+			const h = setup();
+			h.addLocal(SHARED);
+			h.addRemote(SHARED);
+			h.watcher.setSessionId(LOCAL_SESSION);
+
+			h.watcher.recordProbedStatus(SHARED, { state: "error", message: "OOM" }, remote);
+			expect(h.registry.get(SHARED, remote)?.programStatus).toMatchObject({ state: "error" });
+			expect(h.registry.get(SHARED, local)?.programStatus).toBeUndefined();
+			expect(h.notifications).toHaveLength(1);
+
+			// Without a scope the registry places the block: the local pane first.
+			h.watcher.recordProbedStatus(SHARED, { state: "error", message: "OOM" });
+			expect(h.registry.get(SHARED, local)?.programStatus).toMatchObject({ state: "error" });
+			expect(h.notifications).toHaveLength(2);
+			h.watcher.stop();
+		});
+
+		test("a pending wake checks the wake setting of the pane that triggered it, not that of a pane sharing its block ID", async () => {
+			const h = setup({ wakeOnFail: true, hold: ["capture"] });
+			h.addLocal(SHARED);
+			h.addRemote(SHARED);
+			h.watcher.setSessionId(LOCAL_SESSION);
+			h.stream(HOST).emitLine(errorLine);
+			await flushAsync();
+			expect(h.held).toHaveLength(1);
+
+			// Wakes are turned off for the local pane while the remote pane's output is still being captured.
+			h.registry.upsertWatched({ blockId: SHARED, label: SHARED, wakeOnFail: false, createdAt: 3 });
+			expect(h.registry.get(SHARED, local)?.wakeOnFail).toBe(false);
+			expect(h.registry.get(SHARED, remote)?.wakeOnFail).toBe(true);
+			h.held[0]!.finish();
+			await flushAsync();
+
+			expect(h.wakes.map((wake) => wake.blockId)).toEqual([SHARED]);
+			expect(h.wakes[0]!.content).toContain("remote tail");
+			h.watcher.stop();
+		});
+	});
+
+	describe("host spellings", () => {
+		test("spellings of a host that differ only in case share one stream and one set of panes", () => {
+			const h = setup();
+			h.addRemote(REMOTE_BLOCK);
+			h.registry.addOwned({
+				blockId: "block:01a2-remot2",
+				label: "second",
+				placement: "window",
+				host: HOST.toUpperCase(),
+				sessionId: REMOTE_SESSION,
+				createdAt: 3,
+			});
+			h.watcher.sync();
+
+			expect(h.activeStreams()).toHaveLength(1);
+			h.stream(HOST).emitLine(blockEventLine("block:01a2-remot2", "child_exited", { exit_code: 0 }));
+			expect(h.registry.get("block:01a2-remot2", { host: HOST })?.state).toBe("exited");
+			h.watcher.stop();
+		});
+	});
+
+	describe("markUnverified", () => {
+		const listings = (execCalls: readonly string[][]): string[][] =>
+			execCalls.filter((args) => args.includes("block") && args.includes("ls"));
+
+		test("a stream that first opens for panes restored unverified reconciles them against the host's listing", async () => {
+			const h = setup();
+			h.addRemote(REMOTE_BLOCK);
+			h.addRemote("block:01a2-gone01");
+			h.listed.remote = [REMOTE_BLOCK];
+
+			h.watcher.markUnverified(HOST, REMOTE_SESSION);
+			h.watcher.sync();
+			await flushAsync();
+
+			expect(listings(h.execCalls)).toEqual([["-S", HOST, "block", "ls", "-s", REMOTE_SESSION, "--json", "--short=false"]]);
+			expect(h.registry.has("block:01a2-gone01")).toBe(false);
+			expect(h.registry.has(REMOTE_BLOCK)).toBe(true);
+			expect(h.persistCount()).toBe(1);
+			h.watcher.stop();
+		});
+
+		test("without a mark the first open of a stream lists nothing", async () => {
+			const h = setup();
+			h.addRemote(REMOTE_BLOCK);
+			h.addRemote("block:01a2-gone01");
+			h.listed.remote = [REMOTE_BLOCK];
+
+			h.watcher.sync();
+			await flushAsync();
+
+			expect(listings(h.execCalls)).toEqual([]);
+			expect(h.registry.has("block:01a2-gone01")).toBe(true);
+			h.watcher.stop();
+		});
+
+		test("the mark is used up by the first open, so a later reconnect reconciles once", async () => {
+			const h = setup();
+			h.addRemote();
+			h.watcher.markUnverified(HOST, REMOTE_SESSION);
+			h.watcher.sync();
+			await flushAsync();
+			expect(listings(h.execCalls)).toHaveLength(1);
+
+			h.stream(HOST).emitClose(1);
+			h.timers[0]!.fn();
+			await flushAsync();
+			expect(listings(h.execCalls)).toHaveLength(2);
+			h.watcher.stop();
+		});
+
+		test("a mark applies to the session it names and is dropped by a reset", async () => {
+			const h = setup();
+			h.addRemote();
+			h.watcher.markUnverified(HOST, "session:somewhere-else");
+			h.watcher.markUnverified(HOST, REMOTE_SESSION);
+			h.watcher.resetSession();
+			h.watcher.sync();
+			await flushAsync();
+			expect(listings(h.execCalls)).toEqual([]);
+
+			h.watcher.markUnverified(HOST, "session:somewhere-else");
+			h.watcher.resetSession();
+			h.watcher.sync();
+			await flushAsync();
+			expect(listings(h.execCalls)).toEqual([]);
+			h.watcher.stop();
+		});
+
+		test("the local session can be marked too, and its listing is reported for sibling topology", async () => {
+			const h = setup();
+			h.addLocal();
+			h.addLocal("block:01a2-gone02");
+			h.listed.local = [LOCAL_BLOCK];
+
+			h.watcher.markUnverified(undefined, LOCAL_SESSION);
+			h.watcher.setSessionId(LOCAL_SESSION);
+			await flushAsync();
+
+			expect(listings(h.execCalls)).toEqual([["block", "ls", "-s", LOCAL_SESSION, "--json", "--short=false"]]);
+			expect(h.registry.has("block:01a2-gone02")).toBe(false);
+			expect(h.registry.has(LOCAL_BLOCK)).toBe(true);
+			expect(h.sessionBlocksListed.map((blocks) => blocks.map((b) => b.blockId))).toEqual([[LOCAL_BLOCK]]);
+			h.watcher.stop();
+		});
+	});
 });

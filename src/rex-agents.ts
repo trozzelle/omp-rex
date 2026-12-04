@@ -15,6 +15,7 @@ import {
 } from "./program-status.ts";
 import {
 	REX_TERMINAL_CREATOR,
+	sameRexHost,
 	type RexBlockInfo,
 	type RexBlockListResult,
 	type RexClient,
@@ -350,9 +351,10 @@ export async function scanAgents(
 			continue;
 		}
 		const { candidate } = item;
-		// Block ids are only unique within one server: a tracked pane counts only on its own host.
-		const found = deps.registry?.get(candidate.block.blockId);
-		const tracked = found && found.host === options.host ? found : undefined;
+		// Block ids are only unique within one server: a tracked pane counts only on its own host. The registry is
+		// asked for that host's pane, and a registry that cannot tell hosts apart is not trusted to have answered for it.
+		const found = deps.registry?.get(candidate.block.blockId, { host: options.host });
+		const tracked = found && sameRexHost(found.host, options.host) ? found : undefined;
 		const trackedRole: PaneRole | null = tracked ? tracked.role : null;
 		const workerMode = tracked?.workerMode;
 		const isSelf = currentBlockId !== null && candidate.block.blockId === currentBlockId;

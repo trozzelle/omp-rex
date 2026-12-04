@@ -3,6 +3,7 @@ import {
 	FORWARD_OPEN_STARTUP_MS,
 	FORWARD_TUNNEL_SETTLE_MS,
 	createForwardManager,
+	forwardTargetHost,
 	formatManagedForwardSummary,
 	type ForwardManager,
 	type ForwardManagerDeps,
@@ -265,6 +266,30 @@ describe("startOpen", () => {
 		expect(res.ok && res.forward.url).toBe("http://localhost:5555");
 	});
 
+	test("recognizes a portless IPv6 URL and still trims punctuation that follows a URL", async () => {
+		const cases: ReadonlyArray<readonly [line: string, url: string]> = [
+			["Forwarding at http://[::1]", "http://[::1]"],
+			["Forwarding at http://[::1].", "http://[::1]"],
+			["Forwarding at http://[::1]:8080.", "http://[::1]:8080"],
+			["(open http://[fd00::5]:3000/app)", "http://[fd00::5]:3000/app"],
+			["listening on http://127.0.0.1:41000, ready", "http://127.0.0.1:41000"],
+			["see (http://127.0.0.1:41000)", "http://127.0.0.1:41000"],
+		];
+		for (const [line, url] of cases) {
+			const h = harness();
+			const { result, handle } = await startingOpen(h, { target: "3000" });
+			handle.emitLine(line);
+			await flushAsync();
+			// The URL itself settled startup: a pending startup timer would mean the URL was missed.
+			expect({ line, startupTimersPending: h.timers.pending(FORWARD_OPEN_STARTUP_MS).length }).toEqual({
+				line,
+				startupTimersPending: 0,
+			});
+			const res = await result;
+			expect({ line, url: res.ok ? res.forward.url : undefined }).toEqual({ line, url });
+		}
+	});
+
 	test("settles ready without a URL when the startup timer elapses with the process alive", async () => {
 		const h = harness();
 		const { result, handle } = await startingOpen(h, { target: "3000" });
@@ -435,6 +460,53 @@ describe("startOpen", () => {
 		expect(h.notifications).toHaveLength(0);
 	});
 
+	test("closes the server forward of a process that dies the moment startup settles", async () => {
+		const h = harness({ lists: [forwardsOk("block:old"), forwardsOk("block:old", "block:new")] });
+		const { result, handle } = await startingOpen(h, { host: "studio", sessionId: "session:s1", target: "3000" });
+		// The URL settles startup, and the process dies before the start resumes to look at it.
+		handle.emitLine("http://127.0.0.1:41000");
+		handle.emitClose(1, "bind failed");
+		expect(await result).toEqual({ ok: false, error: "bind failed" });
+		expect(handle.killed).toBe(true);
+		expect(h.closeCalls).toEqual([{ server: "studio", ids: ["block:new"] }]);
+		expect(h.listCalls).toHaveLength(2);
+		expect(h.manager.list()).toHaveLength(0);
+		expect(h.notifications).toHaveLength(0);
+	});
+
+	test("closes the server forward of a process that dies during the post-startup listing, without listing again", async () => {
+		const gate = Promise.withResolvers<void>();
+		const h = harness({
+			lists: [
+				forwardsOk("block:old"),
+				async () => {
+					await gate.promise;
+					return forwardsOk("block:old", "block:new");
+				},
+			],
+		});
+		const { result, handle } = await startingOpen(h, { target: "3000" });
+		handle.emitLine("http://127.0.0.1:41000");
+		await flushAsync();
+		handle.emitClose(1, "bind failed");
+		gate.resolve();
+		expect(await result).toEqual({ ok: false, error: "bind failed" });
+		expect(handle.killed).toBe(true);
+		expect(h.closeCalls).toEqual([{ ids: ["block:new"] }]);
+		// The listing the start already took says what the dead process created.
+		expect(h.listCalls).toHaveLength(2);
+		expect(h.manager.list()).toHaveLength(0);
+	});
+
+	test("a process that dies after startup without creating a server forward closes nothing", async () => {
+		const h = harness({ lists: [forwardsOk("block:old")] });
+		const { result, handle } = await startingOpen(h, { target: "3000" });
+		handle.emitLine("http://127.0.0.1:41000");
+		handle.emitClose(1, "bind failed");
+		expect(await result).toEqual({ ok: false, error: "bind failed" });
+		expect(h.closeCalls).toHaveLength(0);
+	});
+
 	test("leaves the server forward IDs and session unset when the diff is ambiguous, empty, or the listing fails", async () => {
 		const unresolved = [
 			harness({ lists: [forwardsIn("session:srv1", "a"), forwardsIn("session:srv1", "a", "b", "c")] }),
@@ -487,6 +559,17 @@ describe("startOpen", () => {
 		expect(first.serverForwardId).toBe("block:f1");
 		expect(second.serverForwardId).toBe("block:f2");
 		expect(second.id).toBe("fwd-2");
+	});
+
+	test("treats host labels that differ only in case as one host when claiming server forwards", async () => {
+		const h = harness({
+			// The second start's baseline predates the first forward, so only the claim keeps the two apart.
+			lists: [forwardsOk(), forwardsOk("block:f1"), forwardsOk(), forwardsOk("block:f1", "block:f2")],
+		});
+		const first = await openForward(h, "3000", { host: "Studio" });
+		const second = await openForward(h, "4000", { host: "studio" });
+		expect(first.serverForwardId).toBe("block:f1");
+		expect(second.serverForwardId).toBe("block:f2");
 	});
 
 	test("runs concurrent starts one at a time so server ids cannot cross", async () => {
@@ -810,6 +893,72 @@ describe("closeAll", () => {
 		expect(h.closeSignals).toEqual([controller.signal]);
 	});
 
+	test("an overlapping closeAll does not take over the teardown signal of a start the first call aborted", async () => {
+		const listGate = Promise.withResolvers<void>();
+		const h = harness({
+			lists: [
+				forwardsOk("block:old"),
+				async () => {
+					await listGate.promise;
+					return forwardsOk("block:old", "block:new");
+				},
+			],
+		});
+		const first = new AbortController();
+		const second = new AbortController();
+		const { result } = await startingOpen(h, { target: "3000" });
+
+		const closingFirst = h.manager.closeAll(first.signal);
+		await flushAsync();
+		// The aborted start is listing the server's forwards under the first call's signal.
+		expect(h.listSignals.at(-1)).toBe(first.signal);
+		const closingSecond = h.manager.closeAll(second.signal);
+		listGate.resolve();
+		await Promise.all([closingFirst, closingSecond]);
+
+		expect(await result).toEqual({ ok: false, error: "aborted" });
+		expect(h.closeCalls).toEqual([{ ids: ["block:new"] }]);
+		// `toEqual` cannot tell two AbortSignals apart, so compare identity.
+		expect(h.closeSignals).toHaveLength(1);
+		expect(h.closeSignals[0]).toBe(first.signal);
+	});
+
+	test("a start aborted on its own is torn down without the signal of an earlier overlapping closeAll", async () => {
+		const first = new AbortController();
+		const second = new AbortController();
+		const h = harness({ lists: [forwardsOk(), forwardsOk(), forwardsOk("block:old"), forwardsOk("block:old", "block:new")] });
+		await startingOpen(h, { target: "3000" });
+		await Promise.all([h.manager.closeAll(first.signal), h.manager.closeAll(second.signal)]);
+		first.abort();
+		second.abort();
+
+		const own = new AbortController();
+		const later = await startingOpen(h, { target: "4000" }, own.signal);
+		own.abort();
+		expect(await later.result).toEqual({ ok: false, error: "aborted" });
+		// Neither listing nor closing the forward the aborted start created is tied to a dead closeAll signal.
+		expect(h.closeCalls).toEqual([{ ids: ["block:new"] }]);
+		expect(h.listSignals.at(-1)).toBeUndefined();
+		expect(h.closeSignals.at(-1)).toBeUndefined();
+	});
+
+	test("does not wait for, or abort, a start enqueued after it was called", async () => {
+		const h = harness({ lists: [forwardsOk(), forwardsOk(), forwardsOk(), forwardsOk("block:late")] });
+		const early = await startingOpen(h, { target: "3000" });
+		const closing = h.manager.closeAll();
+		const late = h.manager.startOpen({ target: "4000" });
+		expect(await closing).toEqual({ closedCount: 0, warnings: [] });
+		expect(await early.result).toEqual({ ok: false, error: "aborted" });
+
+		// The later start was not part of this call: it runs on and registers normally.
+		await flushAsync();
+		expect(h.handles).toHaveLength(2);
+		h.handles[1]!.emitLine("http://127.0.0.1:41001");
+		const res = await late;
+		expect(res.ok && res.forward.serverForwardId).toBe("block:late");
+		expect(h.manager.list()).toHaveLength(1);
+	});
+
 	test("aborts forwards that are still starting", async () => {
 		const h = harness();
 		const { result, handle } = await startingOpen(h, { target: "3000" });
@@ -901,5 +1050,47 @@ describe("formatManagedForwardSummary", () => {
 		expect(formatManagedForwardSummary(fwd)).toBe(
 			"fwd-4 [tunnel] -L 1:h:2 -L 3:h:4 (server ids: block:t1, block:t2)",
 		);
+	});
+});
+
+describe("forwardTargetHost", () => {
+	test("keeps the address a listener is bound to: IPv4 as reported, IPv6 in brackets and without its zone", () => {
+		const cases: ReadonlyArray<readonly [address: string, host: string]> = [
+			["127.0.0.1", "127.0.0.1"],
+			["10.0.0.5", "10.0.0.5"],
+			["  10.0.0.5  ", "10.0.0.5"],
+			["::1", "[::1]"],
+			["[::1]", "[::1]"],
+			["fd00::1", "[fd00::1]"],
+			["fe80::1%en0", "[fe80::1]"],
+			["::ffff:10.0.0.5", "[::ffff:10.0.0.5]"],
+		];
+		for (const [address, host] of cases) expect({ address, host: forwardTargetHost(address) }).toEqual({ address, host });
+	});
+
+	test("routes wildcard binds, IPv4-mapped ones included, through loopback", () => {
+		const wildcards = [
+			"0.0.0.0",
+			"*",
+			"",
+			"::",
+			"[::]",
+			"::0",
+			"0:0:0:0:0:0:0:0",
+			"::ffff:0.0.0.0",
+			"[::ffff:0.0.0.0]",
+			"::ffff:0:0",
+			"::FFFF:0:0",
+			"0:0:0:0:0:ffff:0:0",
+		];
+		for (const address of wildcards) {
+			expect({ address, host: forwardTargetHost(address) }).toEqual({ address, host: "127.0.0.1" });
+		}
+	});
+
+	test("falls back to loopback for anything that is not an IP address", () => {
+		for (const address of ["not an address", "localhost", "example.com", "300.1.1.1"]) {
+			expect({ address, host: forwardTargetHost(address) }).toEqual({ address, host: "127.0.0.1" });
+		}
 	});
 });

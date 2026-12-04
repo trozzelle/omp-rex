@@ -1132,4 +1132,76 @@ describe("scanAgents on a remote host", () => {
 		);
 		expect(server.calls.every((c) => c.server === undefined)).toBe(true);
 	});
+
+	test("a pane tracked on the scanned host is found beside a local pane that shares its block ID", async () => {
+		const registry = createPaneRegistry();
+		registry.addOwned({ blockId: "block:shared", label: "local", placement: "split-right", createdAt: 1 });
+		registry.addOwned({
+			blockId: "block:shared",
+			label: "train",
+			placement: "window",
+			workerMode: "interactive",
+			host: HOST,
+			sessionId: "session:r1",
+			createdAt: 2,
+		});
+		const { rex } = createRoutedRex({
+			sessions: [{ sessionId: "session:r1", label: "main" }],
+			blocksBySession: { "session:r1": [makeBlock("block:shared")] },
+		});
+		const deps = { rex, registry, currentSessionId: "session:r1", currentBlockId: LOCAL_BLOCK };
+		const tracking = (result: ScanAgentsResult) => {
+			if (!result.ok) throw new Error(result.error);
+			return Object.fromEntries(result.agents.map((a) => [a.blockId, [a.trackedRole, a.workerMode]]));
+		};
+
+		expect(tracking(await scanAgents(deps, { host: HOST }))).toEqual({ "block:shared": ["owned", "interactive"] });
+		expect(tracking(await scanAgents(deps))).toEqual({ "block:shared": ["owned", undefined] });
+	});
+
+	test("a pane's host matches the scanned host whatever the case of either spelling", async () => {
+		const registry = createPaneRegistry();
+		registry.addOwned({
+			blockId: "block:on-host",
+			label: "train",
+			placement: "window",
+			host: "GPU-Box",
+			sessionId: "session:r1",
+			createdAt: 1,
+		});
+		const { rex } = createRoutedRex({
+			sessions: [{ sessionId: "session:r1", label: "main" }],
+			blocksBySession: { "session:r1": [makeBlock("block:on-host")] },
+		});
+		const result = await scanAgents(
+			{ rex, registry, currentSessionId: null, currentBlockId: LOCAL_BLOCK },
+			{ host: "gpu-box" },
+		);
+		if (!result.ok) throw new Error(result.error);
+		expect(result.agents.map((a) => [a.blockId, a.trackedRole])).toEqual([["block:on-host", "owned"]]);
+	});
+
+	test("a registry that ignores the host a scan asks about is never trusted for a pane of another host", async () => {
+		const registry = createPaneRegistry();
+		registry.addOwned({
+			blockId: "block:on-host",
+			label: "train",
+			placement: "window",
+			host: "other-box",
+			sessionId: "session:o1",
+			createdAt: 1,
+		});
+		const { rex } = createRoutedRex({
+			sessions: [{ sessionId: "session:r1", label: "main" }],
+			blocksBySession: { "session:r1": [makeBlock("block:on-host")] },
+		});
+		// A stand-in registry that answers for any host, as one written before panes were keyed by host would.
+		const lenient = { get: (blockId: string) => registry.get(blockId) };
+		const result = await scanAgents(
+			{ rex, registry: lenient, currentSessionId: null, currentBlockId: LOCAL_BLOCK },
+			{ host: HOST },
+		);
+		if (!result.ok) throw new Error(result.error);
+		expect(result.agents.map((a) => [a.blockId, a.trackedRole])).toEqual([["block:on-host", null]]);
+	});
 });

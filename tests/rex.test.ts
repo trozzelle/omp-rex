@@ -9,11 +9,14 @@ import {
 	generateRexRuleLua,
 	isValidRexBlock,
 	isValidRexHost,
+	normalizeRexHost,
+	parseListeningPorts,
 	parseResumeRecords,
 	parseRexConfigCheck,
 	resolveOmpBinPath,
 	OMP_TRUST_ENV_VARS,
 	resolveOmpSessionsDir,
+	sameRexHost,
 	supportsResumeEnvRules,
 	supportsSpawnEnv,
 	writeRexLuaFileAtomic,
@@ -514,6 +517,57 @@ describe("withServerArgs", () => {
 	});
 });
 
+describe("normalizeRexHost and sameRexHost", () => {
+	test("normalizing lowercases a host and maps an absent host to the local (empty) one", () => {
+		expect(normalizeRexHost("GPU-Box")).toBe("gpu-box");
+		expect(normalizeRexHost("Build.Example.com:7777")).toBe("build.example.com:7777");
+		expect(normalizeRexHost(undefined)).toBe("");
+		expect(normalizeRexHost()).toBe("");
+	});
+
+	test("hosts compare case-insensitively, and an absent host equals only another absent host", () => {
+		expect(sameRexHost("GPU-Box", "gpu-box")).toBe(true);
+		expect(sameRexHost("gpu-box", "gpu-box")).toBe(true);
+		expect(sameRexHost("gpu-box", "other-box")).toBe(false);
+		expect(sameRexHost(undefined, undefined)).toBe(true);
+		expect(sameRexHost()).toBe(true);
+		expect(sameRexHost(undefined, "gpu-box")).toBe(false);
+		expect(sameRexHost("gpu-box", undefined)).toBe(false);
+	});
+});
+
+describe("parseListeningPorts", () => {
+	const entry = (port: unknown) => ({ address: "127.0.0.1", port, protocol: "tcp" });
+
+	test("keeps ports 1 through 65535 and drops anything that is not a TCP port number", () => {
+		const parsed = parseListeningPorts(
+			[1, 80, 65535, 0, -1, 65536, 70000, 1.5, 3000.25, Number.NaN, Number.POSITIVE_INFINITY, "8080", null].map(entry),
+		);
+		expect(parsed.map((p) => p.port)).toEqual([1, 80, 65535]);
+	});
+
+	test("still requires an address, a protocol and a numeric pid when one is given", () => {
+		expect(
+			parseListeningPorts([
+				{ address: "0.0.0.0", port: 8080, protocol: "tcp", pid: 41 },
+				{ port: 8081, protocol: "tcp" },
+				{ address: "0.0.0.0", port: 8082 },
+				{ address: "0.0.0.0", port: 8083, protocol: "tcp", pid: "41" },
+			]),
+		).toEqual([
+			{ address: "0.0.0.0", port: 8080, protocol: "tcp", pid: 41 },
+			{ address: "0.0.0.0", port: 8083, protocol: "tcp" },
+		]);
+		expect(parseListeningPorts("not a list")).toEqual([]);
+	});
+
+	test("a Rex ports reply drops out-of-range ports, so a forward never targets one", async () => {
+		const proc = okProc(JSON.stringify({ ports: [entry(0), entry(8888), entry(99999)] }));
+		const res = await createRexClient({ processPort: proc }).queryBlockPorts("block:b1");
+		expect(res).toEqual({ ok: true, ports: [{ address: "127.0.0.1", port: 8888, protocol: "tcp" }] });
+	});
+});
+
 function okProc(stdout = "{}") {
 	return createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout }) });
 }
@@ -750,6 +804,32 @@ describe("spawnBlock host scoping", () => {
 			server: "gpu-box",
 		});
 		expect(withCwd.calls[0]!.args).toContain("--cwd=/work");
+	});
+
+	test("rejects control characters in the working directory without running rex", async () => {
+		const badDirs = ["/work\nrm -rf /", "/work\rx", "/work\ty", "/work\x1b[2J", "/work\x7f", "/work\x85", "\x01/work"];
+		for (const cwd of badDirs) {
+			const proc = okProc(spawnJson);
+			const res = await createRexClient({ processPort: proc }).spawnBlock({
+				...base,
+				cwd,
+				placement: "window",
+				server: "gpu-box",
+			});
+			expect({ cwd, res }).toEqual({ cwd, res: { ok: false, error: "invalid_cwd" } });
+			expect(proc.calls).toHaveLength(0);
+		}
+	});
+
+	test("accepts working directories with spaces and non-ASCII characters", async () => {
+		const proc = okProc(spawnJson);
+		const res = await createRexClient({ processPort: proc }).spawnBlock({
+			...base,
+			cwd: "/Users/me/my проект",
+			placement: "window",
+		});
+		expect(res).toEqual({ ok: true, blockId: "b9", placement: "window" });
+		expect(proc.calls[0]!.args).toContain("--cwd=/Users/me/my проект");
 	});
 
 	test("float follow-up float_block and focus calls stay scoped to the host", async () => {

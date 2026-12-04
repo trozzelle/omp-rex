@@ -4,7 +4,13 @@ import {
 	type CompiledOutputPattern,
 	type PaneReadCursor,
 } from "./pane-output.ts";
-import { formatPaneRef, paneServerScope, type PaneEntry, type WorkerMode } from "./pane-registry.ts";
+import {
+	formatPaneRef,
+	paneServerScope,
+	type PaneEntry,
+	type PaneHostScope,
+	type WorkerMode,
+} from "./pane-registry.ts";
 import type { BlockEventListener, BlockEventScope, BlockStreamEvent } from "./pane-watcher.ts";
 import { normalizeProgramState, type NormalizedProgramState } from "./program-status.ts";
 import type {
@@ -100,8 +106,15 @@ export interface WaitPrimitiveDeps {
 		listener: BlockEventListener,
 		scope?: BlockEventScope,
 	) => () => void;
-	/** The pane watcher's status sink, so probed statuses record and toast like live events. */
-	readonly recordProbedStatus: (blockId: string, status: RexProgramStatus | null) => void;
+	/**
+	 * The pane watcher's status sink, so probed statuses record and toast like live events. `scope` names the
+	 * host the pane runs on, so the status lands on that host's pane rather than one that shares its block ID.
+	 */
+	readonly recordProbedStatus: (
+		blockId: string,
+		status: RexProgramStatus | null,
+		scope?: PaneHostScope,
+	) => void;
 }
 
 interface WaitBounds {
@@ -165,8 +178,8 @@ async function runEventWait(
 			(event) => {
 				if (!settled) handlers.onEvent(event);
 			},
-			target.host !== undefined && target.sessionId !== undefined
-				? { host: target.host, sessionId: target.sessionId }
+			target.host !== undefined
+				? { host: target.host, ...(target.sessionId !== undefined ? { sessionId: target.sessionId } : {}) }
 				: undefined,
 		);
 		timeoutHandle = {
@@ -311,7 +324,7 @@ export function waitForPaneStatus(
 				const res = await deps.rex.queryBlockProgramStatus(sessionId, entry.blockId, ctx.signal, scope);
 				if (ctx.isSettled() || liveSeq !== seqAtStart || !res.ok) return;
 				if (res.root && isStatusSnapshotStale(entry, res.root)) return;
-				deps.recordProbedStatus(entry.blockId, res.root);
+				deps.recordProbedStatus(entry.blockId, res.root, { host: entry.host });
 				onRootStatus(res.root);
 			} catch {
 				// Probe failures are not fatal: live events, timeout, or abort settle the wait.
