@@ -1,7 +1,7 @@
-import { isIP } from "node:net";
 import { formatPaneRef, paneServerScope, type PaneRegistry } from "./pane-registry.ts";
 import {
 	formatManagedForwardSummary,
+	forwardTargetHost,
 	type ForwardManager,
 	type ForwardStartResult,
 	type ManagedForward,
@@ -10,6 +10,7 @@ import {
 	asRecord,
 	isValidRexBlock,
 	isValidRexHost,
+	sameRexHost,
 	type RexClient,
 	type RexHostCheckEntry,
 	type RexHostInfo,
@@ -37,15 +38,15 @@ const MAX_ERROR_CHARS = 300;
 
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/;
 const TOKEN_FORBIDDEN_RE = /[\s\x00-\x1f\x7f-\x9f]/;
-/** Listener addresses that mean "every interface": a client on the listener's machine reaches them through loopback. */
-const WILDCARD_ADDRESS_RE = /^(?:|\*|0\.0\.0\.0|[0:]+)$/;
+/** A leading URI scheme of two or more characters (so a single-letter Windows drive is not one): `rex open` hands such a path to whatever application handles the scheme. */
+const URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]+:/;
 const VALID_FORWARD_OPS: ReadonlySet<string> = new Set(FORWARD_OPS);
 
 export interface RexRemoteToolParams {
 	readonly action: RexRemoteAction;
 	/** hosts: also test each host's reachability. */
 	readonly check?: boolean;
-	/** A Rex host label; the scope of hosts, open, forward, and cp. */
+	/** A Rex host label (from rex_remote hosts) or server address; the scope of hosts, open, forward, and cp. */
 	readonly host?: string;
 	/** forward and cp: the Rex session on `host` (or on the local server) that keeps the forward or copy. */
 	readonly session?: string;
@@ -158,12 +159,14 @@ function readHost(raw: Raw, action: string, required?: boolean): Validated<strin
 function readHost(raw: Raw, action: string, required = false): Validated<string | undefined> {
 	const value = raw.host;
 	if (value === undefined) {
-		return required ? invalid(`${action} requires host (a label from rex_remote hosts).`) : { ok: true, value };
+		return required
+			? invalid(`${action} requires host (a Rex host label from rex_remote hosts, or a server address).`)
+			: { ok: true, value };
 	}
 	return isValidRexHost(value)
 		? { ok: true, value }
 		: invalid(
-				`${action} host must be a Rex host label: 1-128 characters, no whitespace or control characters, not starting with "-".`,
+				`${action} host must be a Rex host label (from rex_remote hosts) or server address: 1-128 characters, no whitespace or control characters, not starting with "-".`,
 			);
 }
 
@@ -207,6 +210,40 @@ function readToken(raw: Raw, key: string, action: string, maxChars: number): Val
 	return isToken(value, maxChars)
 		? { ok: true, value }
 		: invalid(`${action} ${key} must be ${TOKEN_RULE} (up to ${maxChars} characters).`);
+}
+
+/**
+ * A `url` that is an absolute http(s) URL with a host. Any other scheme (`file:`, `smb:`, `vscode:`, `javascript:`)
+ * would be handed to whatever application the client machine registers for it.
+ */
+function readHttpUrl(raw: Raw, action: string): Validated<string | undefined> {
+	const token = readToken(raw, "url", action, MAX_URL_CHARS);
+	if (!token.ok || token.value === undefined) return token;
+	let parsed: URL | undefined;
+	try {
+		parsed = new URL(token.value);
+	} catch {
+		parsed = undefined;
+	}
+	if (
+		parsed !== undefined &&
+		(parsed.protocol === "http:" || parsed.protocol === "https:") &&
+		parsed.hostname.length > 0
+	) {
+		return token;
+	}
+	return invalid(
+		`${action} url must be an absolute http: or https: URL with a host, such as https://example.com/docs; other schemes (file:, smb:, vscode:, javascript:) are refused. To forward a TCP port of a host, pass port instead.`,
+	);
+}
+
+/** A `path` that names a file: a URI would be handed to whatever application handles its scheme. */
+function readPath(raw: Raw, action: string): Validated<string | undefined> {
+	const text = readText(raw, "path", action, MAX_PATH_CHARS);
+	if (!text.ok || text.value === undefined || !URI_SCHEME_RE.test(text.value.trimStart())) return text;
+	return invalid(
+		`${action} path must be a file path, not a URI (it starts with a scheme such as file:, smb:, or vscode:); use url for an http(s) link, or ./name for a relative path that holds a colon.`,
+	);
 }
 
 /** One `-L`/`-R` spec, or a list of them. */
@@ -261,7 +298,7 @@ function readAll<T extends Readonly<Record<string, Validated<unknown>>>>(readers
 	return { ok: true, value: values as ValidatedValues<T> };
 }
 
-/** Parameters each action (and forward op) accepts besides `action` and `op`. */
+/** Parameters each action (and forward op) accepts besides `action`; only the forward ops take `op`. */
 const ACCEPTED_PARAMS: Readonly<Record<string, readonly string[]>> = {
 	hosts: ["check", "host"],
 	open: ["target", "url", "path", "port", "host", "bind", "localPort", "urlOnly"],
@@ -275,7 +312,12 @@ const ACCEPTED_PARAMS: Readonly<Record<string, readonly string[]>> = {
 function misplacedParams(raw: Raw, scope: string): RexRemoteToolResult | undefined {
 	const accepted = new Set(ACCEPTED_PARAMS[scope]);
 	const misplaced = Object.keys(raw).filter(
-		(key) => key !== "action" && key !== "op" && !accepted.has(key) && raw[key] !== undefined && raw[key] !== false,
+		(key) =>
+			key !== "action" &&
+			!(key === "op" && scope.startsWith("forward ")) &&
+			!accepted.has(key) &&
+			raw[key] !== undefined &&
+			raw[key] !== false,
 	);
 	return misplaced.length > 0 ? errorResult(`${scope} does not accept ${misplaced.join(", ")}.`) : undefined;
 }
@@ -326,7 +368,8 @@ async function handleHosts(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSign
 	let checks: readonly RexHostCheckEntry[] = [];
 	let checkError: string | undefined;
 	if (check === true) {
-		const checked = await deps.rex.checkHosts(host !== undefined ? [host] : undefined, signal);
+		// A narrowed listing holds the labels as configured, which is how `rex hosts check` knows them.
+		const checked = await deps.rex.checkHosts(host !== undefined ? hosts.map((entry) => entry.label) : undefined, signal);
 		if (signal?.aborted) return aborted("hosts");
 		if (checked.ok) checks = checked.results;
 		else checkError = clean(checked.error, MAX_ERROR_CHARS);
@@ -412,19 +455,6 @@ async function handleCp(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSignal)
 	});
 }
 
-/**
- * The host for the URL of a forward to a listener bound to `address`, as Rex reports it: the address
- * itself (an IPv6 one in brackets, without its zone), or loopback for a wildcard or anything that is
- * not an IP address.
- */
-export function forwardTargetHost(address: string): string {
-	const host = address.trim().replace(/^\[(.*)\]$/, "$1").replace(/%.*$/, "");
-	if (WILDCARD_ADDRESS_RE.test(host)) return "127.0.0.1";
-	const family = isIP(host);
-	if (family === 6) return `[${host}]`;
-	return family === 4 ? host : "127.0.0.1";
-}
-
 interface PaneForwardRequest {
 	readonly target: string;
 	readonly port: number | undefined;
@@ -481,7 +511,9 @@ async function forwardTrackedPane(
 	if (!resolved.ok) return errorResult(resolved.error);
 	const { entry } = resolved;
 	const paneRef = formatPaneRef(entry.label, entry.blockId);
-	if (!deps.registry.canRead(entry.blockId)) return errorResult(`Pane ${paneRef} cannot be forwarded.`);
+	if (!deps.registry.canRead(entry.blockId, { host: entry.host })) {
+		return errorResult(`Pane ${paneRef} cannot be forwarded.`);
+	}
 
 	const notes: string[] = [];
 	let ports = entry.ports;
@@ -489,7 +521,7 @@ async function forwardTrackedPane(
 	if (signal?.aborted) return aborted(verb);
 	if (probed.ok) {
 		ports = probed.ports;
-		deps.registry.recordPorts(entry.blockId, probed.ports);
+		deps.registry.recordPorts(entry.blockId, probed.ports, { host: entry.host });
 	} else {
 		notes.push(`note: could not refresh listening ports (${clean(probed.error, MAX_ERROR_CHARS)}); used the last known ports.`);
 	}
@@ -540,8 +572,8 @@ async function handleOpen(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSigna
 	if (misplaced) return misplaced;
 	const args = readAll({
 		target: readText(raw, "target", "open", MAX_TARGET_CHARS),
-		url: readToken(raw, "url", "open", MAX_URL_CHARS),
-		path: readText(raw, "path", "open", MAX_PATH_CHARS),
+		url: readHttpUrl(raw, "open"),
+		path: readPath(raw, "open"),
 		port: readInteger(raw, "port", "open", 1, 65535),
 		host: readHost(raw, "open"),
 		bind: readToken(raw, "bind", "open", MAX_TOKEN_CHARS),
@@ -626,10 +658,6 @@ function describeScope(host: string | undefined, session: string | undefined, se
 	return `${host !== undefined ? clean(host, 64) : "the local server"}, ${session !== undefined ? `session ${clean(session, 80)}` : sessionDefault}`;
 }
 
-function sameHost(a: string | undefined, b: string | undefined): boolean {
-	return (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
-}
-
 /** Whether a managed forward lives in `session`: named by the server's session ID or by the label its start used. */
 function inSession(fwd: ManagedForward, session: string): boolean {
 	return fwd.sessionId === session || fwd.sessionLabel === session;
@@ -637,7 +665,7 @@ function inSession(fwd: ManagedForward, session: string): boolean {
 
 /** Whether a managed forward runs on `host` (undefined: the local server) and, when given, in `session`. */
 function onServer(fwd: ManagedForward, host: string | undefined, session: string | undefined): boolean {
-	return sameHost(fwd.host, host) && (session === undefined || inSession(fwd, session));
+	return sameRexHost(fwd.host, host) && (session === undefined || inSession(fwd, session));
 }
 
 async function forwardStart(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSignal): Promise<RexRemoteToolResult> {
@@ -647,7 +675,7 @@ async function forwardStart(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSig
 		target: readText(raw, "target", "forward", MAX_TARGET_CHARS),
 		local: readSpecs(raw, "local", "forward"),
 		remote: readSpecs(raw, "remote", "forward"),
-		url: readToken(raw, "url", "forward", MAX_URL_CHARS),
+		url: readHttpUrl(raw, "forward"),
 		port: readInteger(raw, "port", "forward", 1, 65535),
 		bind: readToken(raw, "bind", "forward", MAX_TOKEN_CHARS),
 		urlOnly: readBoolean(raw, "urlOnly", "forward"),
@@ -712,7 +740,10 @@ async function forwardList(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSign
 	if (!args.ok) return args.result;
 	const { host, session } = args.value;
 
-	const managed = deps.forwards.list().filter((fwd) => host === undefined || sameHost(fwd.host, host));
+	// With a host or a session given, the managed forwards shown are those the server query below covers.
+	const managed = deps.forwards
+		.list()
+		.filter((fwd) => (host === undefined && session === undefined) || onServer(fwd, host, session));
 	const queried = await deps.rex.listForwards(
 		{
 			...(host !== undefined ? { server: host } : {}),
@@ -737,7 +768,7 @@ async function forwardList(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSign
 		// A server forward ID is only unique within its server, so only this host's managed forwards can own the IDs listed.
 		const managedByServerId = new Map(
 			managed.flatMap((fwd) =>
-				sameHost(fwd.host, host) ? fwd.serverForwardIds.map((serverId) => [serverId, fwd.id] as const) : [],
+				sameRexHost(fwd.host, host) ? fwd.serverForwardIds.map((serverId) => [serverId, fwd.id] as const) : [],
 			),
 		);
 		if (server.length > 0) {
@@ -799,7 +830,7 @@ async function forwardClose(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSig
 		// A managed ID (fwd-N) names one forward wherever it runs, so a host or session given with it must agree.
 		const byHandle = managed.find((fwd) => fwd.id === forwardId);
 		if (byHandle) {
-			if ((host !== undefined && !sameHost(byHandle.host, host)) || (session !== undefined && !inSession(byHandle, session))) {
+			if ((host !== undefined && !sameRexHost(byHandle.host, host)) || (session !== undefined && !inSession(byHandle, session))) {
 				const requested = [
 					...(host !== undefined ? [`host ${clean(host, 64)}`] : []),
 					...(session !== undefined ? [`session ${clean(session, 80)}`] : []),
@@ -837,6 +868,7 @@ async function forwardClose(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSig
 
 	if (host === undefined && session === undefined) {
 		const closed = await deps.forwards.closeAll(signal);
+		if (signal?.aborted) return aborted("forward close");
 		const lines = [
 			closed.closedCount > 0
 				? `Closed ${closed.closedCount} managed forward${closed.closedCount === 1 ? "" : "s"}.`
@@ -910,7 +942,7 @@ export function createRexRemoteTool(deps: RexRemoteToolDeps): RexRemoteToolDefin
 				host: {
 					type: "string",
 					description:
-						"A Rex host label from hosts. For hosts: show only that host. For open (with url or port), forward, and cp: the host the operation runs on. Omit for the local server.",
+						"A Rex host label (from hosts) or server address. For hosts: show only that host. For open (with url or port), forward, and cp: the host the operation runs on. Omit for the local server.",
 				},
 				session: {
 					type: "string",
@@ -925,11 +957,12 @@ export function createRexRemoteTool(deps: RexRemoteToolDeps): RexRemoteToolDefin
 				url: {
 					type: "string",
 					description:
-						"For open: a URL to open on the Rex client (needs Rex CLI >= 0.1.0-preview.27), or with host a URL to forward as the host sees it. For forward start: the URL to forward.",
+						"For open: an http(s) URL to open on the Rex client (needs Rex CLI >= 0.1.0-preview.27), or with host an http(s) URL to forward as the host sees it. For forward start: the http(s) URL to forward. Other schemes (file:, smb:, vscode:, javascript:) are refused.",
 				},
 				path: {
 					type: "string",
-					description: "For open: a file path to open on the Rex client (needs Rex CLI >= 0.1.0-preview.27). Not with host.",
+					description:
+						"For open: a file path (not a URI) to open on the Rex client (needs Rex CLI >= 0.1.0-preview.27). Not with host.",
 				},
 				port: {
 					type: "number",

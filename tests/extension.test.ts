@@ -658,7 +658,7 @@ describe("omp-rex v2 extension integration", () => {
 		expect(realTurn.systemPrompt?.[1]).toContain("Recent Rex pane events:");
 		expect(realTurn.systemPrompt?.[1]).toContain("exited with code 1");
 
-		// Switch to Session B while listBlocks FAILS -> Session A panes MUST still be cleared, and Session A's in-flight wake MUST NOT fire into Session B
+		// Switch to Session B while listBlocks FAILS -> Session A panes MUST still be cleared (Session B's persisted pane is kept until a listing can vouch for it), and Session A's in-flight wake MUST NOT fire into Session B
 		listFail = true;
 		await fake.handlers.get("session_switch")?.(
 			{},
@@ -669,7 +669,8 @@ describe("omp-rex v2 extension integration", () => {
 		await Promise.resolve();
 		expect(fake.sentMessages).toHaveLength(0);
 		const listAfterFailedSwitch = await fake.tools.get("rex_pane")!.execute("l1", { action: "list" });
-		expect(listAfterFailedSwitch.content[0].text).toContain("No tracked Rex panes.");
+		expect(listAfterFailedSwitch.content[0].text).not.toContain("dev [live01]");
+		expect(listAfterFailedSwitch.content[0].text).toContain("branch-pane [br0002]");
 
 		// Branch switch via session_tree restores branch-pane cleanly when listBlocks succeeds
 		listFail = false;
@@ -2776,6 +2777,216 @@ describe("omp-rex remote pane reconciliation", () => {
 		// Neither the registry nor later snapshots carry the superseded session's remote pane.
 		await fake.commands.get("rex")!.handler("watch sib200", createUiCtx().ctx);
 		expect(idsOf(snapshotOf(fake.appended.at(-1)))).toEqual(["block:01a2-sib200"]);
+	});
+});
+
+describe("omp-rex when the local block listing fails during reconciliation", () => {
+	test("keeps the persisted local panes, still reconciles the remote hosts, and says so once", async () => {
+		const { fake, proc } = multiHostSetup({ blocks: { [GPU]: [terminal(REM1, "remote-dev")] } });
+		const ui = createUiCtx();
+		ui.ctx.sessionManager = sessionWithPanes([
+			persistedPane(LIVE, { label: "dev" }),
+			remotePane(REM1, GPU, GPU_SESSION, { label: "remote-dev" }),
+			remotePane(REM2, GPU, GPU_SESSION),
+		]);
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+
+		const listed = (await fake.tools.get("rex_pane")!.execute("l1", { action: "list" })).content[0].text;
+		expect(listed).toContain("dev [live01]");
+		expect(listed).toContain("remote-dev [rem001]");
+		expect(listed).not.toContain("rem002");
+		expect(argsOf(proc)).toContainEqual(["-S", GPU, "block", "ls", "-s", GPU_SESSION, "--json", "--short=false"]);
+
+		// The snapshot keeps the local pane the listing could not vouch for, and drops only what gpu-box said is gone.
+		expect(idsOf(snapshotOf(fake.appended.at(-1)))).toEqual([LIVE, REM1].sort());
+		expect(ui.notes.filter((note) => note.level === "warning")).toEqual([
+			{ level: "warning", msg: "Could not list local Rex blocks; keeping tracked local panes until reconnect." },
+		]);
+	});
+
+	test("local panes kept without a listing are checked when the local event stream opens", async () => {
+		const verifying = Promise.withResolvers<void>();
+		const verifyGate = Promise.withResolvers<void>();
+		let localListings = 0;
+		const { fake } = multiHostSetup({
+			before: async ({ server, args }) => {
+				if (server === undefined && args[0] === "block" && args[1] === "ls" && ++localListings === 2) {
+					verifying.resolve();
+					await verifyGate.promise;
+				}
+			},
+			reply: ({ server, args }) => {
+				if (server !== undefined || args[0] !== "block" || args[1] !== "ls") return undefined;
+				return localListings === 1
+					? { ok: false, error: "rex_server_unavailable" }
+					: { ok: true, stdout: JSON.stringify({ blocks: [terminal(SELF, "omp")] }) };
+			},
+		});
+		const ui = createUiCtx();
+		ui.ctx.sessionManager = sessionWithPanes([persistedPane(LIVE, { label: "dev" })]);
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		await verifying.promise;
+
+		const tool = fake.tools.get("rex_pane")!;
+		expect((await tool.execute("l1", { action: "list" })).content[0].text).toContain("dev [live01]");
+
+		// The listing the stream's first reconcile asks for no longer has the pane.
+		verifyGate.resolve();
+		await flushAsync();
+		expect((await tool.execute("l2", { action: "list" })).content[0].text).toContain("No tracked Rex panes.");
+		expect(snapshotOf(fake.appended.at(-1)).panes).toEqual([]);
+		expect(localListings).toBe(2);
+	});
+
+	test("a remote host's panes kept because it did not answer are checked when its stream opens", async () => {
+		let gpuListings = 0;
+		const { fake } = multiHostSetup({
+			blocks: { "": [terminal(SELF, "omp")] },
+			reply: ({ server, args }) => {
+				if (server !== GPU || args[0] !== "block" || args[1] !== "ls") return undefined;
+				return gpuListings++ === 0
+					? { ok: false, error: "rex_server_unavailable" }
+					: { ok: true, stdout: JSON.stringify({ blocks: [] }) };
+			},
+		});
+		const ui = createUiCtx();
+		ui.ctx.sessionManager = sessionWithPanes([remotePane(REM1, GPU, GPU_SESSION, { label: "remote-dev" })]);
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		await flushAsync();
+
+		expect(ui.notes).toContainEqual({
+			level: "warning",
+			msg: "Rex host gpu-box did not answer; keeping 1 tracked pane on it.",
+		});
+		// The stream's first reconcile found the pane gone, so it left the registry and the snapshot.
+		expect(gpuListings).toBe(2);
+		expect((await fake.tools.get("rex_pane")!.execute("l1", { action: "list" })).content[0].text).toContain(
+			"No tracked Rex panes.",
+		);
+		expect(snapshotOf(fake.appended.at(-1)).panes).toEqual([]);
+	});
+});
+
+describe("omp-rex reconciliation while a remote host is slow", () => {
+	test("local panes are live as soon as they are reconciled, before the remote host answers", async () => {
+		const gpu = holdGpuListing();
+		const { fake, proc } = multiHostSetup({
+			blocks: { "": [terminal(SELF, "omp"), terminal(LIVE, "dev")], [GPU]: [terminal(REM1, "remote-dev")] },
+			before: gpu.before,
+		});
+		const ui = createUiCtx();
+		ui.ctx.sessionManager = sessionWithPanes([
+			persistedPane(LIVE, { label: "dev" }),
+			remotePane(REM1, GPU, GPU_SESSION, { label: "remote-dev" }),
+		]);
+		const started = fake.handlers.get("session_start")?.({}, ui.ctx);
+		await gpu.held;
+		await flushAsync();
+
+		expect(proc.eventStreams.map((stream) => stream.args.join(" "))).toEqual(["events -s session:s1 --json"]);
+		expect(ui.lastStatus()).toContain("rex: 1 pane");
+
+		gpu.release();
+		await started;
+		expect(proc.eventStreams.map((stream) => stream.args.join(" "))).toContain(
+			`-S ${GPU} events -s ${GPU_SESSION} --json`,
+		);
+		expect(ui.lastStatus()).toContain("rex: 2 panes");
+	});
+
+	test("persisted panes of one host spelled in different cases are asked about once", async () => {
+		const { fake, proc } = multiHostSetup({
+			blocks: { "": [terminal(SELF, "omp")], [GPU]: [terminal(REM1, "first"), terminal(REM2, "second")] },
+		});
+		const ui = createUiCtx();
+		ui.ctx.sessionManager = sessionWithPanes([
+			remotePane(REM1, "gpu-box", GPU_SESSION, { label: "first" }),
+			remotePane(REM2, "GPU-BOX", GPU_SESSION, { label: "second" }),
+		]);
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+
+		const remoteListings = argsOf(proc).filter((args) => args[0] === "-S" && args.includes("block") && args.includes("ls"));
+		expect(remoteListings).toEqual([["-S", GPU, "block", "ls", "-s", GPU_SESSION, "--json", "--short=false"]]);
+		const listed = (await fake.tools.get("rex_pane")!.execute("l1", { action: "list" })).content[0].text;
+		expect(listed).toContain("first [rem001]");
+		expect(listed).toContain("second [rem002]");
+		expect(ui.notes).toEqual([]);
+	});
+});
+
+describe("omp-rex when a pane on another Rex host shares a local pane's block ID, through reconciliation", () => {
+	const SHARED = "block:01a2-dup777";
+	const sharedBlocks = {
+		"": [terminal(SELF, "omp"), terminal(SHARED, "local-logs")],
+		[GPU]: [terminal(SHARED, "train")],
+	};
+	const sharedPanes = () =>
+		sessionWithPanes([
+			persistedPane(SHARED, { label: "local-logs" }),
+			remotePane(SHARED, GPU, GPU_SESSION, { label: "train" }),
+		]);
+
+	test("a snapshot taken while the remote host is still being asked keeps its pane beside the local one", async () => {
+		const gpu = holdGpuListing();
+		const { fake } = multiHostSetup({ blocks: sharedBlocks, before: gpu.before });
+		const ui = createUiCtx();
+		ui.ctx.sessionManager = sharedPanes();
+		const started = fake.handlers.get("session_start")?.({}, ui.ctx);
+		await gpu.held;
+
+		await fake.tools.get("rex_pane")!.execute("sp1", { action: "spawn", command: ["bun", "dev"], label: "dev" }, undefined, undefined, {
+			cwd: "/repo",
+		});
+		const where = (snapshot: PersistedSnapshot) => snapshot.panes.map((p) => `${p.host ?? "local"}:${p.blockId}`).sort();
+		expect(where(snapshotOf(fake.appended.at(-1)))).toEqual([`${GPU}:${SHARED}`, `local:${SHARED}`, "local:block:01a2-new001"]);
+
+		gpu.release();
+		await started;
+		const listed = (await fake.tools.get("rex_pane")!.execute("l1", { action: "list" })).content[0].text;
+		expect(listed).toContain("local-logs [dup777]");
+		expect(listed).toContain("train [dup777]");
+	});
+
+	test("a status a wait probes on the remote pane lands on that pane, not on the local pane with its block ID", async () => {
+		const { fake } = multiHostSetup({
+			blocks: sharedBlocks,
+			reply: ({ server, args }) =>
+				server === GPU && args[0] === "api" && args[1] === "call"
+					? { ok: true, stdout: JSON.stringify({ records: [{ id: "", state: "error", title: "boom" }] }) }
+					: undefined,
+		});
+		const ui = createUiCtx();
+		ui.ctx.sessionManager = sharedPanes();
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+
+		const tool = fake.tools.get("rex_pane")!;
+		const waited = await tool.execute("w1", { action: "wait", target: "train", waitFor: "status", timeoutSeconds: 5 });
+		expect(waited.details).toMatchObject({ outcome: "status_error", label: "train" });
+
+		const lines = (await tool.execute("l1", { action: "list" })).content[0].text.split("\n");
+		expect(lines.find((line) => line.includes("train [dup777]"))).toContain("status=error");
+		expect(lines.find((line) => line.includes("local-logs [dup777]"))).not.toContain("status=");
+	});
+});
+
+describe("omp-rex tools bring the watcher and the status bar up to date", () => {
+	test("after every rex_pane and rex_remote call, whether it succeeds or is refused", async () => {
+		const { fake } = multiHostSetup({ blocks: { "": [terminal(SELF, "omp"), terminal(LIVE, "dev")] } });
+		const ui = createUiCtx();
+		ui.ctx.sessionManager = sessionWithPanes([persistedPane(LIVE, { label: "dev" })]);
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+
+		const calls: ReadonlyArray<readonly [string, () => Promise<unknown>]> = [
+			["rex_pane list", () => fake.tools.get("rex_pane")!.execute("c", { action: "list" })],
+			["rex_pane unknown action", () => fake.tools.get("rex_pane")!.execute("c", { action: "explode" } as never)],
+			["rex_remote hosts", () => fake.remoteTools.get("rex_remote")!.execute("c", { action: "hosts" })],
+			["rex_remote unknown action", () => fake.remoteTools.get("rex_remote")!.execute("c", { action: "explode" } as never)],
+		];
+		for (const [name, call] of calls) {
+			const before = ui.statuses.length;
+			await call();
+			expect({ name, repainted: ui.statuses.length > before }).toEqual({ name, repainted: true });
+		}
 	});
 });
 

@@ -1567,6 +1567,39 @@ describe("interactive /rex pickers", () => {
 		expect(changed).toBe(before);
 	});
 
+	test("/rex watch without a target never offers a pane watched on another host", async () => {
+		const withLocalWatched = sessionRex([terminalBlock("block:self", "omp"), terminalBlock("block:01a2-trk111", "tests")]);
+		const registry = createPaneRegistry("block:self");
+		registry.upsertWatched({ blockId: "block:01a2-trk111", label: "tests", createdAt: 1 });
+		registry.upsertWatched({
+			blockId: "block:01a2-far222",
+			label: "far",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			createdAt: 2,
+		});
+
+		const picker = recordingSelect(() => undefined);
+		await runRexCommand("watch", { ...baseDeps(withLocalWatched.rex, registry), select: picker.select });
+		expect(picker.calls[0].options).toEqual(["tests [trk111] (watched, ro)"]);
+
+		// Only another host's watched pane is left: nothing here can be watched, and no picker opens.
+		const onlyRemoteWatched = sessionRex([terminalBlock("block:self", "omp")]);
+		const remoteOnly = createPaneRegistry("block:self");
+		remoteOnly.upsertWatched({
+			blockId: "block:01a2-far222",
+			label: "far",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			createdAt: 2,
+		});
+		const none = recordingSelect(() => "never");
+		expect(
+			await runRexCommand("watch", { ...baseDeps(onlyRemoteWatched.rex, remoteOnly), select: none.select }),
+		).toEqual({ level: "info", message: "No Rex panes available to watch." });
+		expect(none.calls).toHaveLength(0);
+	});
+
 	test("/rex watch validates flags before opening the picker and keeps usage hints without UI", async () => {
 		const { rex } = sessionRex(sessionBlocks);
 		const deps = baseDeps(rex);
@@ -1630,6 +1663,57 @@ describe("interactive /rex pickers", () => {
 		expect(registry.has("block:01a2-trk111")).toBe(false);
 		expect(registry.has("block:01a2-sib222")).toBe(true);
 		expect(registry.has("block:01a2-own999")).toBe(true);
+	});
+
+	describe("with a watched pane on another host that shares a local watched pane's block ID", () => {
+		const SHARED = "block:01a2-dup333";
+
+		function setup() {
+			const { rex } = sessionRex(sessionBlocks);
+			const registry = createPaneRegistry("block:self");
+			registry.upsertWatched({ blockId: SHARED, label: "logs", createdAt: 1 });
+			registry.upsertWatched({
+				blockId: SHARED,
+				label: "far-logs",
+				host: "gpu-box",
+				sessionId: "session:r1",
+				createdAt: 2,
+			});
+			return { registry, deps: baseDeps(rex, registry) };
+		}
+
+		test("/rex unwatch stops watching the pane it named, not the one that shares its block ID", async () => {
+			const { registry, deps } = setup();
+
+			expect(await runRexCommand("unwatch far-logs", deps)).toEqual({
+				level: "info",
+				message: 'Stopped watching "far-logs" [dup333] (pane left open).',
+			});
+			expect(registry.list().map((e) => ({ label: e.label, host: e.host }))).toEqual([{ label: "logs", host: undefined }]);
+		});
+
+		test("the /rex unwatch picker lists both under their hosts and removes the one picked", async () => {
+			const { registry, deps } = setup();
+			const picker = recordingSelect((options) => options.find((o) => o.includes("host: gpu-box")));
+
+			const res = await runRexCommand("unwatch", { ...deps, select: picker.select });
+
+			expect(picker.calls[0].options).toEqual([
+				"logs [dup333] (watched, ro)",
+				"far-logs [dup333] (watched, ro, host: gpu-box)",
+			]);
+			expect(res).toEqual({ level: "info", message: 'Stopped watching "far-logs" [dup333] (pane left open).' });
+			expect(registry.list().map((e) => e.label)).toEqual(["logs"]);
+
+			const vanishing = recordingSelect((options) => {
+				registry.remove(SHARED, { host: undefined });
+				return options.find((o) => o.startsWith("logs"));
+			});
+			expect(await runRexCommand("unwatch", { ...deps, select: vanishing.select })).toEqual({
+				level: "warning",
+				message: "That pane is no longer tracked.",
+			});
+		});
 	});
 });
 
@@ -2058,6 +2142,57 @@ describe("/rex open", () => {
 		});
 		expect(forwards.started).toEqual([]);
 	});
+
+	test("a listener bound to an IPv4-mapped wildcard is forwarded through loopback", async () => {
+		const { forwards, deps } = openSetup({
+			answer: portsAnswer({ [LOCAL_PANE]: [{ address: "::ffff:0.0.0.0", port: 9000 }] }),
+		});
+		await runRexCommand("open dev", deps);
+		expect(forwards.started[0]?.target).toBe("http://127.0.0.1:9000");
+	});
+
+	describe("with a pane on another host that shares a local pane's block ID", () => {
+		function setupTwins() {
+			const setup = openSetup();
+			setup.registry.addOwned({
+				blockId: LOCAL_PANE,
+				label: "dev-far",
+				placement: "window",
+				host: "far-box",
+				sessionId: "session:f1",
+				createdAt: 9,
+			});
+			return setup;
+		}
+
+		test("the picker forwards the pane it listed, each under its own host", async () => {
+			const { forwards, deps } = setupTwins();
+
+			const far = recordingSelect((options) => options.find((o) => o.startsWith("dev-far")));
+			const res = await runRexCommand("open", { ...deps, select: far.select });
+			expect(far.calls[0].options).toContain("dev-far [own111] (owned, running, no ports yet, host: far-box)");
+			expect(res.level).toBe("info");
+			expect(forwards.started).toEqual([
+				{ host: "far-box", sessionId: "session:f1", target: "http://127.0.0.1:3000", paneBlockId: LOCAL_PANE },
+			]);
+
+			forwards.started.length = 0;
+			const local = recordingSelect((options) => options.find((o) => o.startsWith("dev [own111]")));
+			await runRexCommand("open", { ...deps, select: local.select });
+			expect(forwards.started).toEqual([
+				{ sessionId: "session:s1", target: "http://127.0.0.1:3000", paneBlockId: LOCAL_PANE },
+			]);
+		});
+
+		test("the ports a refresh finds are recorded on the pane that was probed", async () => {
+			const { registry, deps } = setupTwins();
+
+			await runRexCommand("open dev-far", deps);
+
+			expect(registry.get(LOCAL_PANE, { host: "far-box" })?.ports.map((p) => p.port)).toEqual([3000, 5173]);
+			expect(registry.get(LOCAL_PANE, { host: undefined })?.ports).toEqual([]);
+		});
+	});
 });
 
 describe("/rex forward", () => {
@@ -2481,6 +2616,63 @@ describe("multi-host /rex clean, focus, and status", () => {
 			"release block:01a2-own112",
 			`release ${REMOTE_PANE}`,
 		]);
+	});
+
+	test("/rex clean mutes each pane's watcher events on the host the pane runs on", async () => {
+		const muted: Array<{ readonly id: string; readonly host: string | undefined }> = [];
+		const { deps } = cleanSetup();
+		await runRexCommand("clean", {
+			...deps,
+			suppressBlockEvents: (id, options) => {
+				muted.push({ id, host: options?.host });
+				return () => {};
+			},
+		});
+		expect(muted).toEqual([
+			{ id: LOCAL_PANE, host: undefined },
+			{ id: "block:01a2-own112", host: undefined },
+			{ id: REMOTE_PANE, host: "gpu-box" },
+		]);
+	});
+
+	test("/rex clean closes the panes of one host in one call whatever case the host is spelled in, and drops only the panes each close covered", async () => {
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({ blockId: LOCAL_PANE, label: "dev", placement: "split-right", createdAt: 1 });
+		registry.addOwned({
+			blockId: LOCAL_PANE,
+			label: "dev-far",
+			placement: "window",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			createdAt: 2,
+		});
+		registry.addOwned({
+			blockId: REMOTE_PANE,
+			label: "build",
+			placement: "window",
+			host: "GPU-BOX",
+			sessionId: "session:r1",
+			createdAt: 3,
+		});
+		const proc = hostProc((args, server) =>
+			args[0] === "block" && args[1] === "close" && server === undefined ? { ok: false, error: "local_down" } : undefined,
+		);
+
+		const res = await runRexCommand("clean", baseDeps(createRexClient({ processPort: proc }), registry));
+
+		expect(callsOf(proc)).toEqual([
+			["block", "close", LOCAL_PANE],
+			["-S", "gpu-box", "block", "close", LOCAL_PANE, REMOTE_PANE],
+		]);
+		// The local close failed, so only the local pane stays tracked; the remote panes sharing its ID are gone.
+		expect(registry.list().map((e) => `${e.host ?? "local"}:${e.blockId}`)).toEqual([`local:${LOCAL_PANE}`]);
+		expect(res).toEqual({
+			level: "error",
+			message: [
+				"Closed 2 owned companion panes (watched panes untouched).",
+				"Failed to close owned panes: local_down",
+			].join("\n"),
+		});
 	});
 
 	test("/rex focus focuses a tracked remote pane on its own host and names the host", async () => {

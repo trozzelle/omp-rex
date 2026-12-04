@@ -4,6 +4,7 @@ import {
 	PANES_ENTRY_TYPE,
 	createPaneRegistry,
 	extractLatestPersistedPanes,
+	paneKey,
 	refreshPaneMetadata,
 	type PersistedPaneItemV1,
 } from "../src/pane-registry.ts";
@@ -29,7 +30,9 @@ import {
 	asRecord,
 	createRexClient,
 	isValidRexBlock,
+	normalizeRexHost,
 	resolveOmpBinPath,
+	sameRexHost,
 	sanitizeRexLabel,
 	type RexBlockInfo,
 	type RexProcessPort,
@@ -123,7 +126,7 @@ function groupRemotePanes(items: readonly PersistedPaneItemV1[]): RemotePaneGrou
 	const groups = new Map<string, RemotePaneGroup>();
 	for (const item of items) {
 		if (item.host === undefined || item.sessionId === undefined) continue;
-		const key = `${item.host}\0${item.sessionId}`;
+		const key = `${normalizeRexHost(item.host)}\0${item.sessionId}`;
 		const group = groups.get(key);
 		if (group) group.items.push(item);
 		else groups.set(key, { host: item.host, sessionId: item.sessionId, items: [item] });
@@ -240,8 +243,8 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			if (!cachedSessionId) return;
 			try {
 				const entry = registry.toPersistedEntry(cachedSessionId);
-				const tracked = new Set(entry.panes.map((pane) => pane.blockId));
-				const awaiting = unresolvedRemote.filter((item) => !tracked.has(item.blockId));
+				const tracked = new Set(entry.panes.map((pane) => paneKey(pane.blockId, pane.host)));
+				const awaiting = unresolvedRemote.filter((item) => !tracked.has(paneKey(item.blockId, item.host)));
 				pi.appendEntry?.(
 					PANES_ENTRY_TYPE,
 					awaiting.length > 0 ? { ...entry, panes: [...entry.panes, ...awaiting] } : entry,
@@ -380,9 +383,12 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					// A newer reconcile owns the registry now.
 					if (generation !== reconcileGeneration) return;
 					unresolvedRemote = unresolvedRemote.filter(
-						(item) => item.host !== group.host || item.sessionId !== group.sessionId,
+						(item) => !sameRexHost(item.host, group.host) || item.sessionId !== group.sessionId,
 					);
 					if (!listed.ok) {
+						// Restored on the strength of the persisted state alone: the watcher checks these panes against
+						// the host's listing the first time its event stream opens.
+						watcher.markUnverified(group.host, group.sessionId);
 						registry.reconcileRemoteGroup(
 							group.items,
 							group.host,
@@ -403,7 +409,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					pruned += result.pruned.length;
 					await Promise.all(
 						result.restored.map((blockId) =>
-							refreshPaneMetadata(rex, registry, blockId, nowMs(), signal),
+							refreshPaneMetadata(rex, registry, blockId, nowMs(), signal, { host: group.host }),
 						),
 					);
 				}),
@@ -455,28 +461,39 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 				};
 			}
 
-			if (listed.ok) {
-				updateSiblingTopology(listed.blocks);
-				if (persisted) {
-					const result = registry.reconcileFromPersisted(persisted, listed.blocks, {
-						preserveExisting: true,
-					});
-					// Remote panes wait in `unresolvedRemote` until their host has been asked.
-					unresolvedRemote = result.pendingRemote;
-					const [, remotePruned] = await Promise.all([
-						Promise.all(
-							result.restored.map((blockId) =>
-								refreshPaneMetadata(rex, registry, blockId, nowMs(), abortController.signal),
-							),
-						),
-						reconcileRemotePanes(result.pendingRemote, generation, abortController.signal),
-					]);
-					if (generation !== reconcileGeneration) return;
+			if (listed.ok) updateSiblingTopology(listed.blocks);
 
-					// A single snapshot, once local and remote panes are all reconciled.
-					if (result.pruned.length > 0 || remotePruned > 0) {
-						persistPanes();
-					}
+			if (persisted) {
+				// A listing that failed says nothing about the local panes: they are kept as persisted, and the watcher
+				// checks them against a listing once its event stream opens.
+				const result = registry.reconcileFromPersisted(
+					persisted,
+					listed.ok ? listed.blocks : assumeOpen(persisted.panes.filter((pane) => pane.host === undefined)),
+					{ preserveExisting: true },
+				);
+				if (!listed.ok && result.restored.length > 0) {
+					watcher.markUnverified(undefined, sessionId);
+					notifyUi("Could not list local Rex blocks; keeping tracked local panes until reconnect.", "warning");
+				}
+				// Remote panes wait in `unresolvedRemote` until their host has been asked. The hosts are asked while the
+				// local panes come up, so a slow one never holds them back.
+				unresolvedRemote = result.pendingRemote;
+				const remoteReconcile = reconcileRemotePanes(result.pendingRemote, generation, abortController.signal);
+				await Promise.all(
+					result.restored.map((blockId) =>
+						refreshPaneMetadata(rex, registry, blockId, nowMs(), abortController.signal, { host: undefined }),
+					),
+				);
+				if (generation !== reconcileGeneration) return;
+				watcher.sync();
+				refreshStatusBar();
+
+				const remotePruned = await remoteReconcile;
+				if (generation !== reconcileGeneration) return;
+
+				// A single snapshot, once local and remote panes are all reconciled.
+				if (result.pruned.length > 0 || remotePruned > 0) {
+					persistPanes();
 				}
 			}
 
@@ -558,6 +575,32 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			}
 		});
 
+		/**
+		 * `execute`, followed by bringing the pane watcher and the status bar up to date with the panes the call
+		 * touched, however it ended.
+		 */
+		function syncedAfter<Args extends unknown[], Result>(
+			execute: (...args: Args) => Promise<Result>,
+		): (...args: Args) => Promise<Result> {
+			return async (...args) => {
+				try {
+					return await execute(...args);
+				} finally {
+					watcher.sync();
+					refreshStatusBar();
+				}
+			};
+		}
+
+		function registerSyncedTool(tool: RexPaneToolDefinition | RexRemoteToolDefinition): void {
+			// Each branch is typed by the tool it narrows to, so `execute` keeps that tool's own parameters.
+			pi.registerTool?.(
+				tool.name === "rex_pane"
+					? { ...tool, execute: syncedAfter(tool.execute) }
+					: { ...tool, execute: syncedAfter(tool.execute) },
+			);
+		}
+
 		if (rexBlock) {
 			const paneTool = createRexPaneTool({
 				rex,
@@ -573,35 +616,13 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					watcher.suppressBlockEvents(blockId, suppressOpts),
 				subscribeBlockEvents: (blockId, listener, scope) =>
 					watcher.subscribeBlockEvents(blockId, listener, scope),
-				recordProbedStatus: (blockId, status) => watcher.recordProbedStatus(blockId, status),
+				recordProbedStatus: (blockId, status, scope) => watcher.recordProbedStatus(blockId, status, scope),
 				ompBinPath,
 				env,
 				nowMs,
 			});
-			pi.registerTool?.({
-				...paneTool,
-				async execute(...args: Parameters<RexPaneToolDefinition["execute"]>) {
-					try {
-						return await paneTool.execute(...args);
-					} finally {
-						watcher.sync();
-						refreshStatusBar();
-					}
-				},
-			});
-
-			const remoteTool = createRexRemoteTool({ rex, registry, forwards, resolveSessionId });
-			pi.registerTool?.({
-				...remoteTool,
-				async execute(...args: Parameters<RexRemoteToolDefinition["execute"]>) {
-					try {
-						return await remoteTool.execute(...args);
-					} finally {
-						watcher.sync();
-						refreshStatusBar();
-					}
-				},
-			});
+			registerSyncedTool(paneTool);
+			registerSyncedTool(createRexRemoteTool({ rex, registry, forwards, resolveSessionId }));
 		}
 
 		pi.registerMessageRenderer?.("omp-rex:pane-event", (message, rendererOptions, theme) =>

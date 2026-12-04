@@ -1,5 +1,5 @@
 import type { AgentRadarEntry } from "./rex-agents.ts";
-import { shortBlockId, type PaneEntry, type PaneRole } from "./pane-registry.ts";
+import { paneKey, shortBlockId, type PaneEntry, type PaneRole } from "./pane-registry.ts";
 import type { WatcherStatus } from "./pane-watcher.ts";
 import { formatProgramState, formatStatusDetail, normalizeProgramState } from "./program-status.ts";
 import type { RexBlockInfo } from "./rex.ts";
@@ -33,6 +33,7 @@ export interface PickerItem {
 const MAX_LABEL_CHARS = 64;
 const MAX_REASON_CHARS = 160;
 const MAX_DETAIL_CHARS = 80;
+const MAX_HOST_CHARS = 64;
 const MAX_CARD_TAIL_LINES = 40;
 const TAIL_INDENT = "  ";
 const EXPAND_HINT = "(expand for output tail)";
@@ -191,7 +192,8 @@ function paneStateText(entry: PaneEntry): string {
 
 function trackedPaneLabel(entry: PaneEntry): string {
 	const name = displayLabel(entry.label, entry.blockId);
-	return `${name} [${shortBlockId(entry.blockId)}] (${paneRoleTag(entry)}, ${paneStateText(entry)})`;
+	const where = entry.host !== undefined ? `, host: ${sanitizeSingleLine(entry.host, MAX_HOST_CHARS)}` : "";
+	return `${name} [${shortBlockId(entry.blockId)}] (${paneRoleTag(entry)}, ${paneStateText(entry)}${where})`;
 }
 
 function siblingLabel(block: RexBlockInfo): string {
@@ -199,12 +201,14 @@ function siblingLabel(block: RexBlockInfo): string {
 	return `${name} [${shortBlockId(block.blockId)}] (untracked)`;
 }
 
-function dedupeByBlockId<T extends { readonly blockId: string }>(items: readonly T[]): T[] {
+/** Keeps the first of the items that name one pane: a block ID is only unique within one Rex host. */
+function dedupeByPane<T extends { readonly blockId: string; readonly host?: string }>(items: readonly T[]): T[] {
 	const seen = new Set<string>();
 	const out: T[] = [];
 	for (const item of items) {
-		if (seen.has(item.blockId)) continue;
-		seen.add(item.blockId);
+		const key = paneKey(item.blockId, item.host);
+		if (seen.has(key)) continue;
+		seen.add(key);
 		out.push(item);
 	}
 	return out;
@@ -223,11 +227,11 @@ export function buildFocusPickerItems(
 	siblings: readonly RexBlockInfo[],
 ): PickerItem[] {
 	const unique = createLabelAllocator();
-	const ranked = [...dedupeByBlockId(tracked)].sort((a, b) => paneRank(a) - paneRank(b));
+	const ranked = [...dedupeByPane(tracked)].sort((a, b) => paneRank(a) - paneRank(b));
 	// Siblings are blocks of the local session: only a pane tracked locally is one of them, not a remote pane that shares its ID.
 	const trackedLocally = new Set(ranked.filter((e) => e.host === undefined).map((e) => e.blockId));
 	const items: PickerItem[] = ranked.map((entry) => trackedPaneItem(entry, unique));
-	for (const block of dedupeByBlockId(siblings)) {
+	for (const block of dedupeByPane(siblings)) {
 		if (trackedLocally.has(block.blockId)) continue;
 		items.push({ id: block.blockId, label: unique(siblingLabel(block), block.blockId) });
 	}
@@ -260,7 +264,7 @@ export function buildServerFocusPickerItems(
 	}
 	// A scanned agent is a block of the local server: it stands for the pane tracked locally under its ID, not for
 	// a remote pane that shares it.
-	const extra = dedupeByBlockId(tracked)
+	const extra = dedupeByPane(tracked)
 		.filter((entry) => entry.host !== undefined || !seen.has(entry.blockId))
 		.sort((a, b) => paneRank(a) - paneRank(b));
 	for (const entry of extra) {
@@ -271,7 +275,16 @@ export function buildServerFocusPickerItems(
 
 function watchedPaneLabel(entry: PaneEntry): string {
 	const name = displayLabel(entry.label, entry.blockId);
-	return `${name} [${shortBlockId(entry.blockId)}] (${paneRoleTag(entry)}, ${entry.writable ? "rw" : "ro"}${entry.wakeOnFail ? ", wake" : ""})`;
+	const where = entry.host !== undefined ? `, host: ${sanitizeSingleLine(entry.host, MAX_HOST_CHARS)}` : "";
+	return `${name} [${shortBlockId(entry.blockId)}] (${paneRoleTag(entry)}, ${entry.writable ? "rw" : "ro"}${entry.wakeOnFail ? ", wake" : ""}${where})`;
+}
+
+function watchedPaneItem(entry: PaneEntry, unique: LabelAllocator): PickerItem {
+	return {
+		id: entry.blockId,
+		label: unique(watchedPaneLabel(entry), entry.blockId),
+		...(entry.host !== undefined ? { host: entry.host } : {}),
+	};
 }
 
 export function buildWatchPickerItems(
@@ -279,22 +292,19 @@ export function buildWatchPickerItems(
 	watched: readonly PaneEntry[],
 ): PickerItem[] {
 	const unique = createLabelAllocator();
-	const siblings = dedupeByBlockId(untrackedSiblings);
+	const siblings = dedupeByPane(untrackedSiblings);
 	if (siblings.length > 0) {
 		return siblings.map((block) => ({
 			id: block.blockId,
 			label: unique(siblingLabel(block), block.blockId),
 		}));
 	}
-	return dedupeByBlockId(watched).map((entry) => ({
-		id: entry.blockId,
-		label: unique(watchedPaneLabel(entry), entry.blockId),
-	}));
+	return dedupeByPane(watched).map((entry) => watchedPaneItem(entry, unique));
 }
 
 export function buildUnwatchPickerItems(watched: readonly PaneEntry[]): PickerItem[] {
 	const unique = createLabelAllocator();
-	return dedupeByBlockId(watched)
+	return dedupeByPane(watched)
 		.filter((entry) => entry.role === "watched")
-		.map((entry) => ({ id: entry.blockId, label: unique(watchedPaneLabel(entry), entry.blockId) }));
+		.map((entry) => watchedPaneItem(entry, unique));
 }

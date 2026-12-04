@@ -2,7 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import { createPaneRegistry, type PaneRegistry } from "../src/pane-registry.ts";
 import { IDLE_SETTLE_MS } from "../src/pane-wait-primitives.ts";
-import { createPaneWatcher, type BlockEventListener, type BlockEventScope } from "../src/pane-watcher.ts";
+import {
+	createPaneWatcher,
+	type BlockEventListener,
+	type BlockEventScope,
+	type SuppressBlockEventsOptions,
+} from "../src/pane-watcher.ts";
 import { createRexPaneTool, type RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
 import { REX_TERMINAL_CREATOR, createRexClient, type RexClient } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter, type MemoryRexProcessAdapter } from "./adapters.ts";
@@ -3106,6 +3111,8 @@ interface RemoteHarness {
 	readonly subscriptions: Array<{ readonly blockId: string; readonly scope: BlockEventScope | undefined }>;
 	/** Block IDs reported through onBlocksClosed, one entry per call. */
 	readonly closedNotified: string[][];
+	/** Block event suppressions the tool asked for, with the options it passed. */
+	readonly suppressions: Array<{ readonly blockId: string; readonly options: SuppressBlockEventsOptions | undefined }>;
 	localSessionLookups(): number;
 	fireTimer(delayMs: number): void;
 	routed(): RoutedCall[];
@@ -3117,6 +3124,7 @@ function createRemoteHarness(options: RemoteHarnessOptions = {}): RemoteHarness 
 	const exits = new Map<string, number>();
 	const subscriptions: Array<{ blockId: string; scope: BlockEventScope | undefined }> = [];
 	const closedNotified: string[][] = [];
+	const suppressions: RemoteHarness["suppressions"] = [];
 	const timers = createFakeTimers();
 	let localLookups = 0;
 	let spawned = 0;
@@ -3198,6 +3206,10 @@ function createRemoteHarness(options: RemoteHarnessOptions = {}): RemoteHarness 
 			return () => {};
 		},
 		recordProbedStatus: noProbeSink,
+		suppressBlockEvents: (blockId, options) => {
+			suppressions.push({ blockId, options });
+			return () => {};
+		},
 		resolveSessionId: async () => {
 			localLookups++;
 			return "session:s1";
@@ -3217,6 +3229,7 @@ function createRemoteHarness(options: RemoteHarnessOptions = {}): RemoteHarness 
 		exits,
 		subscriptions,
 		closedNotified,
+		suppressions,
 		localSessionLookups: () => localLookups,
 		fireTimer: (delayMs) => timers.fire(delayMs),
 		routed: () =>
@@ -3369,6 +3382,10 @@ describe("rex_pane spawn on a remote host", () => {
 			[{ action: "spawn", command: ["htop"], session: "session:r1" }, /session requires host/],
 			[{ action: "worker", prompt: "x", session: "session:r1" }, /session requires host/],
 			[{ action: "spawn", command: ["htop"], host: "-x" }, /host must be/],
+			[
+				{ action: "spawn", command: ["htop"], host: "-x" },
+				/Rex host label \(from rex_remote hosts\) or server address/,
+			],
 			[{ action: "spawn", command: ["htop"], host: "two words" }, /host must be/],
 			[{ action: "worker", prompt: "x", host: "" }, /host must be/],
 			[{ action: "spawn", command: ["htop"], host: "gpu-box", session: "-bad" }, /session must be/],
@@ -3665,5 +3682,224 @@ describe("rex_pane agents on a remote host", () => {
 		expect(res.details).toMatchObject({ scope: "session", scannedBlocks: 1 });
 		expect(res.details).not.toHaveProperty("host");
 		expect(h.proc.calls.every((call) => call.args[0] !== "-S")).toBe(true);
+	});
+});
+
+describe("rex_pane working directory validation", () => {
+	test("a cwd with control characters is refused before anything is spawned, whichever action takes it", async () => {
+		const h = createRemoteHarness({ sessions: GPU_SESSIONS });
+		const cwds = ["/srv/app\nrm -rf /", "/srv/app\u001b[31m", "/srv/\u0000app", "/srv/app\u009b"];
+		for (const cwd of cwds) {
+			const requests: Array<Record<string, unknown>> = [
+				{ action: "spawn", command: ["htop"], cwd },
+				{ action: "spawn", host: "gpu-box", command: ["htop"], cwd },
+				{ action: "handoff", command: ["vim"], cwd },
+				{ action: "worker", prompt: "fix it", cwd },
+				{ action: "worker", host: "gpu-box", prompt: "fix it", cwd },
+			];
+			for (const params of requests) {
+				const res = await h.tool.execute("c", params as unknown as Parameters<typeof h.tool.execute>[1]);
+				expect({ params, isError: res.isError, text: res.content[0].text }).toEqual({
+					params,
+					isError: true,
+					text: expect.stringContaining("cwd must not contain control characters"),
+				});
+			}
+		}
+		expect(h.proc.calls).toHaveLength(0);
+		expect(h.registry.list()).toHaveLength(2);
+	});
+
+	test("an ordinary cwd, spaces and non-ASCII included, still reaches the spawn", async () => {
+		const h = createRemoteHarness();
+		const res = await h.tool.execute("c", { action: "spawn", command: ["htop"], cwd: "/srv/my app/日本語" });
+
+		expect(res.isError).toBeFalsy();
+		expect(callsFor(h, undefined, "split")[0]).toContain("--cwd=/srv/my app/日本語");
+	});
+});
+
+describe("rex_pane output of untrusted text", () => {
+	const DIRTY = "bad\n\u001b[31mred\u001b[0m\u202e end";
+	const CLEAN = "bad red end";
+	const CONTROL = /[\u0000-\u001f\u007f-\u009f\u202e]/;
+
+	function toolOver(exec: Parameters<typeof createMemoryRexProcessAdapter>[0]["exec"]) {
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({ blockId: "block:01a2-dev001", label: "dev", placement: "split-right", createdAt: 1 });
+		return createRexPaneTool({
+			rex: createRexClient({ processPort: createMemoryRexProcessAdapter({ exec }) }),
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			env: {},
+		});
+	}
+
+	test("a CLI error is shown as one clean line by every action that reports it", async () => {
+		const tool = toolOver(() => ({ ok: false, error: DIRTY }));
+		const requests: Array<Record<string, unknown>> = [
+			{ action: "spawn", command: ["htop"] },
+			{ action: "handoff", command: ["vim"] },
+			{ action: "worker", prompt: "fix it" },
+			{ action: "read", target: "dev" },
+			{ action: "send", target: "dev", text: "ls\n" },
+			{ action: "send", target: "dev", keys: ["enter"] },
+			{ action: "close", target: "dev" },
+		];
+		for (const params of requests) {
+			const res = await tool.execute("c", params as unknown as Parameters<typeof tool.execute>[1]);
+			const out = res.content[0].text;
+			expect({ params, isError: res.isError, showsError: out.includes(CLEAN), hasControl: CONTROL.test(out) }).toEqual({
+				params,
+				isError: true,
+				showsError: true,
+				hasControl: false,
+			});
+		}
+	});
+
+	test("the warning of a pane that could not be floated is one clean line", async () => {
+		const tool = toolOver((_bin, args) =>
+			args[0] === "split"
+				? { ok: true, stdout: JSON.stringify({ block_ids: ["block:01a2-flt001"] }) }
+				: { ok: false, error: DIRTY },
+		);
+		const res = await tool.execute("c", { action: "spawn", command: ["htop"], placement: "float" });
+
+		expect(res.isError).toBeFalsy();
+		const warning = res.content[0].text.split("\n").find((line) => line.includes("warning:"));
+		expect(warning).toBe(`  warning: Could not float pane (${CLEAN}); kept as split-right.`);
+		expect(res.content[0].text.split("\n").some((line) => CONTROL.test(line))).toBe(false);
+	});
+
+	test("the working directory a read reports is one clean line", async () => {
+		const tool = toolOver((_bin, args) => {
+			if (args[0] === "capture") return { ok: true, stdout: "output\n" };
+			if (args[0] === "block" && args[4] === "process") {
+				return { ok: true, stdout: JSON.stringify({ foreground: { pid: 50, name: "bun", cwd: "/repo\n\u001b[31mevil\u202e" } }) };
+			}
+			return { ok: true, stdout: JSON.stringify({ status: "ok", ports: [] }) };
+		});
+		const res = await tool.execute("c", { action: "read", target: "dev" });
+
+		expect(res.isError).toBeFalsy();
+		const lines = res.content[0].text.split("\n");
+		expect(lines).toContain("cwd: /repo evil");
+		expect(lines.some((line) => CONTROL.test(line))).toBe(false);
+	});
+
+	test("the directory a spawn reports has its invisible and reordering characters removed", async () => {
+		const tool = toolOver((_bin, args) =>
+			args[0] === "split" ? { ok: true, stdout: JSON.stringify({ block_ids: ["block:01a2-new001"] }) } : { ok: true, stdout: "" },
+		);
+		const res = await tool.execute("c", { action: "spawn", command: ["htop"], cwd: "/work/\u202esrc\u200b" });
+
+		expect(res.isError).toBeFalsy();
+		expect(res.content[0].text.split("\n")).toContain("  cwd: /work/src");
+	});
+});
+
+describe("rex_pane on a pane that shares its block ID with a pane on another host", () => {
+	/** The local `local-job` and a `gpu-twin` on gpu-box carry one block ID. */
+	function twinHarness() {
+		const h = createRemoteHarness();
+		h.registry.addOwned({
+			blockId: LOCAL_JOB,
+			label: "gpu-twin",
+			placement: "window",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			createdAt: 5,
+		});
+		return h;
+	}
+
+	test("read keeps its read cursor on the pane it read, and sinceLastRead follows that pane's cursor", async () => {
+		const h = twinHarness();
+		h.captures.set(LOCAL_JOB, "line 1\nline 2\n");
+		const first = await h.tool.execute("c1", { action: "read", target: "gpu-twin", sinceLastRead: true, includeMeta: false });
+		expect(first.isError).toBeFalsy();
+		expect(h.registry.get(LOCAL_JOB, { host: "gpu-box" })?.readCursor).toBeDefined();
+		expect(h.registry.get(LOCAL_JOB, { host: undefined })?.readCursor).toBeUndefined();
+
+		h.captures.set(LOCAL_JOB, "line 1\nline 2\nline 3\n");
+		const next = await h.tool.execute("c2", { action: "read", target: "gpu-twin", sinceLastRead: true, includeMeta: false });
+		expect(next.content[0].text).toContain("line 3");
+		expect(next.content[0].text).not.toContain("line 1");
+		expect(callsFor(h, "gpu-box", "capture")).toHaveLength(2);
+		expect(callsFor(h, undefined, "capture")).toHaveLength(0);
+	});
+
+	test("send records the dispatch on the pane it sent to", async () => {
+		const h = twinHarness();
+		const res = await h.tool.execute("c", { action: "send", target: "gpu-twin", text: "ls\n" });
+
+		expect(res.isError).toBeFalsy();
+		expect(h.registry.get(LOCAL_JOB, { host: "gpu-box" })?.lastDispatchedAt).toBeDefined();
+		expect(h.registry.get(LOCAL_JOB, { host: undefined })?.lastDispatchedAt).toBeUndefined();
+	});
+
+	test("list refreshes each pane's process and ports on that pane's own host", async () => {
+		const h = twinHarness();
+		await h.tool.execute("c", { action: "list" });
+
+		const onGpu = callsFor(h, "gpu-box", "block").filter((args) => args.includes(LOCAL_JOB));
+		expect(onGpu.map((args) => args[4]).sort()).toEqual(["ports", "process"]);
+		const onLocal = callsFor(h, undefined, "block").filter((args) => args.includes(LOCAL_JOB));
+		expect(onLocal.map((args) => args[4]).sort()).toEqual(["ports", "process"]);
+	});
+
+	test("close mutes watcher events for the pane's own host and leaves the other pane tracked", async () => {
+		const h = twinHarness();
+		const res = await h.tool.execute("c", { action: "close", target: "gpu-twin" });
+
+		expect(res.isError).toBeFalsy();
+		expect(h.suppressions.map((s) => ({ blockId: s.blockId, host: s.options?.host }))).toEqual([
+			{ blockId: LOCAL_JOB, host: "gpu-box" },
+		]);
+		expect(h.registry.has(LOCAL_JOB, { host: "gpu-box" })).toBe(false);
+		expect(h.registry.has(LOCAL_JOB, { host: undefined })).toBe(true);
+	});
+
+	test("panes on two remote hosts with one block ID are each reached through their own host", async () => {
+		const h = createRemoteHarness();
+		for (const [label, host, sessionId] of [
+			["pa", "host-a", "session:a1"],
+			["pb", "host-b", "session:b1"],
+		] as const) {
+			h.registry.addOwned({ blockId: "block:01a2-shr001", label, placement: "window", host, sessionId, createdAt: 6 });
+		}
+		h.captures.set("block:01a2-shr001", "shared output\n");
+
+		const res = await h.tool.execute("c", { action: "read", target: "pb", includeMeta: false });
+
+		expect(res.isError).toBeFalsy();
+		expect(res.content[0].text).toContain("shared output");
+		expect(callsFor(h, "host-b", "capture")).toHaveLength(1);
+		expect(callsFor(h, "host-a", "capture")).toHaveLength(0);
+	});
+
+	test("a fan-in wait takes panes that share a block ID on different hosts as the distinct panes they are", async () => {
+		const h = twinHarness();
+		h.exits.set(LOCAL_JOB, 0);
+
+		const res = await h.tool.execute("c", {
+			action: "wait",
+			targets: ["local-job", "gpu-twin"],
+			waitFor: "exit",
+			timeoutSeconds: 5,
+			includeOutput: false,
+		});
+
+		expect(res.isError).toBeFalsy();
+		expect(res.content[0].text).toContain('"local-job"');
+		expect(res.content[0].text).toContain('"gpu-twin"');
+		expect(callsFor(h, "gpu-box", "wait")).toHaveLength(1);
+		expect(callsFor(h, undefined, "wait")).toHaveLength(1);
 	});
 });

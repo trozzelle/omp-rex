@@ -329,6 +329,41 @@ describe("buildFocusPickerItems", () => {
 		expect(items[1]).not.toHaveProperty("host");
 		expect(new Set(items.map((i) => i.label)).size).toBe(2);
 	});
+
+	test("a remote pane's label names its host, which a local pane's does not", () => {
+		const items = buildFocusPickerItems(
+			[
+				pane("block:loc111", { label: "train" }),
+				pane("block:rem222", { label: "train", host: "gpu-box", sessionId: "session:r1" }),
+				pane("block:rem333", { label: "bad", host: "far\u0007box", sessionId: "session:r2" }),
+			],
+			[],
+		);
+
+		expect(items.map((i) => i.label)).toEqual([
+			"train [loc111] (owned, running)",
+			"train [rem222] (owned, running, host: gpu-box)",
+			"bad [rem333] (owned, running, host: far box)",
+		]);
+	});
+
+	test("panes that share a block ID on different hosts are each listed under their own host", () => {
+		const items = buildFocusPickerItems(
+			[
+				pane("block:dup111", { label: "logs" }),
+				pane("block:dup111", { label: "train", host: "gpu-box", sessionId: "session:r1" }),
+				pane("block:dup111", { label: "build", host: "ci-box", sessionId: "session:c1" }),
+				pane("block:dup111", { label: "train again", host: "GPU-BOX", sessionId: "session:r1" }),
+			],
+			[],
+		);
+
+		expect(items.map(({ id, host }) => ({ id, host }))).toEqual([
+			{ id: "block:dup111", host: undefined },
+			{ id: "block:dup111", host: "gpu-box" },
+			{ id: "block:dup111", host: "ci-box" },
+		]);
+	});
 });
 
 describe("buildServerFocusPickerItems", () => {
@@ -412,6 +447,22 @@ describe("buildServerFocusPickerItems", () => {
 		expect(items[1].label).toContain("train");
 		expect(items[0]).not.toHaveProperty("host");
 	});
+
+	test("a tracked remote pane is labelled with its host, and remote panes that share a block ID are each listed", () => {
+		const items = buildServerFocusPickerItems(
+			[],
+			[
+				pane("block:dup111", { label: "train", host: "gpu-box", sessionId: "session:r1" }),
+				pane("block:dup111", { label: "build", host: "ci-box", sessionId: "session:c1" }),
+			],
+		);
+
+		expect(items.map((i) => i.label)).toEqual([
+			"train [dup111] (owned, running, host: gpu-box)",
+			"build [dup111] (owned, running, host: ci-box)",
+		]);
+		expect(items.map((i) => i.host)).toEqual(["gpu-box", "ci-box"]);
+	});
 });
 
 describe("buildWatchPickerItems", () => {
@@ -471,5 +522,17 @@ describe("buildUnwatchPickerItems", () => {
 			pane("block:b-abc123", { label: "dev", role: "watched" }),
 		]);
 		expect(new Set(items.map((i) => i.label)).size).toBe(2);
+	});
+
+	test("watched panes on other hosts name their host and carry it on their item, even beside a local pane with their block ID", () => {
+		const items = buildUnwatchPickerItems([
+			pane("block:dup111", { label: "logs", role: "watched" }),
+			pane("block:dup111", { label: "far-logs", role: "watched", host: "gpu-box", sessionId: "session:r1" }),
+		]);
+
+		expect(items).toEqual([
+			{ id: "block:dup111", label: "logs [dup111] (watched, ro)" },
+			{ id: "block:dup111", label: "far-logs [dup111] (watched, ro, host: gpu-box)", host: "gpu-box" },
+		]);
 	});
 });

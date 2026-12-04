@@ -11,10 +11,11 @@ import {
 	type PaneEntry,
 	type PaneRegistry,
 } from "./pane-registry.ts";
-import type { ReleaseBlockSuppression, WatcherStatus } from "./pane-watcher.ts";
+import type { ReleaseBlockSuppression, SuppressBlockEventsOptions, WatcherStatus } from "./pane-watcher.ts";
 import { formatAgentRadar, listBlocksForSessions, scanAgents } from "./rex-agents.ts";
 import {
 	formatManagedForwardSummary,
+	forwardTargetHost,
 	type ForwardCloseAllResult,
 	type ForwardManager,
 } from "./rex-forwards.ts";
@@ -24,7 +25,6 @@ import {
 	writeOmpLuaFile,
 	type OmpLuaGenerationOptions,
 } from "./rex-lua.ts";
-import { forwardTargetHost } from "./rex-remote-tool.ts";
 import {
 	buildFocusPickerItems,
 	buildServerFocusPickerItems,
@@ -35,6 +35,7 @@ import {
 import {
 	REX_TERMINAL_CREATOR,
 	isValidRexBlock,
+	normalizeRexHost,
 	supportsResumeEnvRules,
 	type RexBlockInfo,
 	type RexClient,
@@ -89,7 +90,7 @@ export interface RexCommandDeps {
 	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
 	/** Blocks of the local session that closed; a closed remote pane is never reported, as its ID may be a local sibling's. */
 	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
-	readonly suppressBlockEvents?: (blockId: string) => ReleaseBlockSuppression;
+	readonly suppressBlockEvents?: (blockId: string, options?: SuppressBlockEventsOptions) => ReleaseBlockSuppression;
 	readonly nowMs?: () => number;
 	/** Interactive picker (OMP UI). When absent, commands that need a target keep their usage hints. */
 	readonly select?: (title: string, options: string[]) => Promise<string | undefined>;
@@ -794,9 +795,10 @@ async function handleWatch(
 	let target = explicitTarget;
 	if (target === undefined) {
 		const siblings = getUntrackedSiblingTerminals(listed.blocks, deps.rexBlock, deps.registry);
+		// A pane watched on another host is not a block of this session, so it cannot be watched from here.
 		const items = buildWatchPickerItems(
 			siblings,
-			deps.registry.list().filter((e) => e.role === "watched"),
+			deps.registry.list().filter((e) => e.role === "watched" && e.host === undefined),
 		);
 		if (items.length === 0) {
 			return { level: "info", message: "No Rex panes available to watch." };
@@ -826,9 +828,10 @@ async function handleWatch(
 		};
 	}
 
+	// Unscoped on purpose: without a host, `upsertWatched` below keeps the pane it finds under this ID (the local
+	// one, else the only one on any host), so this block of the local session must not take over a pane that is
+	// tracked on another host under the same ID.
 	const existing = deps.registry.get(block.blockId);
-	// The registry holds one pane per block ID, but IDs are only unique within a Rex server: this block of the
-	// local session must not take over a pane tracked on another host under the same ID.
 	if (existing?.host !== undefined) {
 		const blockRef = formatPaneRef(display(block.label, MAX_PANE_LABEL_CHARS) || shortBlockId(block.blockId), block.blockId);
 		const trackedRef = formatPaneRef(display(existing.label, MAX_PANE_LABEL_CHARS), existing.blockId);
@@ -851,7 +854,7 @@ async function handleWatch(
 		createdAt: nowMs(),
 	});
 
-	await refreshPaneMetadata(deps.rex, deps.registry, block.blockId, nowMs());
+	await refreshPaneMetadata(deps.rex, deps.registry, block.blockId, nowMs(), undefined, { host: undefined });
 	deps.onRegistryChanged();
 
 	const note =
@@ -862,8 +865,14 @@ async function handleWatch(
 }
 
 async function handleUnwatch(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
-	let target = tokens[1];
-	if (!target) {
+	let entry: PaneEntry;
+	if (tokens[1] !== undefined) {
+		const resolved = deps.registry.resolveTarget(tokens[1]);
+		if (!resolved.ok) {
+			return { level: "warning", message: resolved.error };
+		}
+		entry = resolved.entry;
+	} else {
 		if (!deps.select) {
 			return { level: "warning", message: "Usage: /rex unwatch <target>" };
 		}
@@ -874,23 +883,22 @@ async function handleUnwatch(tokens: readonly string[], deps: RexCommandDeps): P
 		const outcome = await pickItem(deps.select, "Unwatch Rex pane", items);
 		if (outcome.failure) return outcome.failure;
 		if (!outcome.item) return CANCELLED;
-		target = outcome.item.id;
+		// A pick names its pane by block ID and host together: panes on several hosts may share the ID.
+		const picked = deps.registry.get(outcome.item.id, { host: outcome.item.host });
+		if (!picked) return { level: "warning", message: "That pane is no longer tracked." };
+		entry = picked;
 	}
-	const resolved = deps.registry.resolveTarget(target);
-	if (!resolved.ok) {
-		return { level: "warning", message: resolved.error };
-	}
-	if (resolved.entry.role === "owned") {
+	if (entry.role === "owned") {
 		return {
 			level: "warning",
-			message: `${formatPaneRef(resolved.entry.label, resolved.entry.blockId)} is an owned companion pane. Use /rex clean or rex_pane close instead.`,
+			message: `${formatPaneRef(entry.label, entry.blockId)} is an owned companion pane. Use /rex clean or rex_pane close instead.`,
 		};
 	}
-	deps.registry.remove(resolved.entry.blockId);
+	deps.registry.remove(entry.blockId, { host: entry.host });
 	deps.onRegistryChanged();
 	return {
 		level: "info",
-		message: `Stopped watching ${formatPaneRef(resolved.entry.label, resolved.entry.blockId)} (pane left open).`,
+		message: `Stopped watching ${formatPaneRef(entry.label, entry.blockId)} (pane left open).`,
 	};
 }
 
@@ -902,8 +910,8 @@ export interface OwnedPaneCloseGroup {
 }
 
 /**
- * Closes every owned pane with one `rex block close` per host, all hosts concurrently. A group's
- * panes leave the registry only when its close succeeded, so a failed host keeps its panes
+ * Closes every owned pane with one `rex block close` per host (hosts compare without regard to case), all hosts
+ * concurrently. A group's panes leave the registry only when its close succeeded, so a failed host keeps its panes
  * tracked. Watched panes are never touched.
  */
 export async function closeOwnedPanes(
@@ -911,21 +919,26 @@ export async function closeOwnedPanes(
 	registry: PaneRegistry,
 	options: {
 		readonly timeoutMs?: number;
-		/** Mutes the watcher's close notifications for each pane until the closes finish. */
-		readonly suppress?: (blockId: string) => ReleaseBlockSuppression;
+		/** Mutes the watcher's close notifications for each pane, on the host it runs on, until the closes finish. */
+		readonly suppress?: (blockId: string, options?: SuppressBlockEventsOptions) => ReleaseBlockSuppression;
 	} = {},
 ): Promise<OwnedPaneCloseGroup[]> {
-	const idsByHost = new Map<string | undefined, string[]>();
+	// A group keeps the spelling of the host its first pane was tracked under.
+	const panesByHost = new Map<string, { readonly host: string | undefined; readonly panes: PaneEntry[] }>();
 	for (const entry of registry.list()) {
 		if (entry.role !== "owned") continue;
-		const ids = idsByHost.get(entry.host);
-		if (ids) ids.push(entry.blockId);
-		else idsByHost.set(entry.host, [entry.blockId]);
+		const key = normalizeRexHost(entry.host);
+		const group = panesByHost.get(key);
+		if (group) group.panes.push(entry);
+		else panesByHost.set(key, { host: entry.host, panes: [entry] });
 	}
-	const releases = [...idsByHost.values()].flat().map((id) => options.suppress?.(id));
+	const releases = [...panesByHost.values()]
+		.flatMap(({ panes }) => panes)
+		.map((pane) => options.suppress?.(pane.blockId, { host: pane.host }));
 	try {
 		return await Promise.all(
-			[...idsByHost].map(async ([host, blockIds]) => {
+			[...panesByHost.values()].map(async ({ host, panes }) => {
+				const blockIds = panes.map((pane) => pane.blockId);
 				const result = await rex.closeBlocks(
 					blockIds,
 					undefined,
@@ -933,7 +946,7 @@ export async function closeOwnedPanes(
 					paneServerScope({ host }),
 				);
 				if (result.ok) {
-					for (const id of blockIds) registry.remove(id);
+					for (const pane of panes) registry.remove(pane.blockId, { host: pane.host });
 				}
 				return { host, blockIds, result };
 			}),
@@ -1176,7 +1189,7 @@ function buildOpenPickerItems(tracked: readonly PaneEntry[]): PickerItem[] {
 		let label = openPickerLabel(entry);
 		if (used.has(label)) label = `${label} (${display(entry.blockId, 128)})`;
 		used.add(label);
-		return { id: entry.blockId, label };
+		return { id: entry.blockId, label, ...(entry.host !== undefined ? { host: entry.host } : {}) };
 	});
 }
 
@@ -1198,7 +1211,7 @@ async function openPanePort(
 	const probed = await deps.rex.queryBlockPorts(entry.blockId, undefined, paneServerScope(entry));
 	if (probed.ok) {
 		ports = probed.ports;
-		deps.registry.recordPorts(entry.blockId, probed.ports);
+		deps.registry.recordPorts(entry.blockId, probed.ports, { host: entry.host });
 	} else {
 		notes.push(
 			`Could not refresh listening ports (${display(probed.error, MAX_ERROR_CHARS)}); used the last known ports.`,
@@ -1252,7 +1265,7 @@ async function openViaPicker(
 	const outcome = await pickItem(select, "Open Rex pane port", buildOpenPickerItems(tracked));
 	if (outcome.failure) return outcome.failure;
 	if (!outcome.item) return CANCELLED;
-	const entry = deps.registry.get(outcome.item.id);
+	const entry = deps.registry.get(outcome.item.id, { host: outcome.item.host });
 	if (!entry) return { level: "warning", message: "That pane is no longer tracked." };
 	return openPanePort(entry, urlOnly, deps);
 }

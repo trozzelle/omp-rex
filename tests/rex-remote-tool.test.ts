@@ -49,6 +49,8 @@ interface HarnessOptions {
 	/** Answers a `rex` invocation (a leading `-S <host>` is still in `args`); undefined falls back to an empty `{}` reply. */
 	readonly exec?: (args: readonly string[]) => Reply | undefined;
 	readonly sessionId?: string | null;
+	/** Runs as each `rex` invocation starts (a leading `-S <host>` is still in `args`), before it is answered. */
+	readonly onExec?: (args: readonly string[]) => void;
 }
 
 interface Harness {
@@ -64,7 +66,10 @@ interface Harness {
 function harness(options: HarnessOptions = {}): Harness {
 	const timers = createFakeTimers();
 	const proc = createMemoryRexProcessAdapter({
-		exec: (_bin, args) => options.exec?.(args) ?? { ok: true, stdout: "{}" },
+		exec: (_bin, args) => {
+			options.onExec?.(args);
+			return options.exec?.(args) ?? { ok: true, stdout: "{}" };
+		},
 	});
 	const rex = createRexClient({ processPort: proc });
 	const registry = createPaneRegistry("block:self");
@@ -299,6 +304,14 @@ describe("rex_remote hosts", () => {
 		expect(text(res)).not.toContain("tcp://studio:2");
 	});
 
+	test("a check asks about the host by the label it is configured under, whatever case was typed", async () => {
+		const h = harness({ exec: hostsExec() });
+		const res = await run(h, { action: "hosts", host: "BOX", check: true });
+
+		expect(callArgs(h)[1]).toEqual(["hosts", "check", "--json", "--", "box"]);
+		expect(text(res)).toContain("status: down (not rex)");
+	});
+
 	test("a label that is not configured is an error naming the configured hosts, and no check runs", async () => {
 		const h = harness({ exec: hostsExec() });
 		const res = await run(h, { action: "hosts", host: "nowhere", check: true });
@@ -331,6 +344,7 @@ describe("rex_remote hosts", () => {
 	test("rejects invalid hosts, non-boolean checks, and parameters from other actions before running rex", async () => {
 		const h = harness({ exec: hostsExec() });
 		await expectRejected(h, { action: "hosts", host: "-x" }, "host");
+		await expectRejected(h, { action: "hosts", host: "-x" }, "server address");
 		await expectRejected(h, { action: "hosts", host: "two words" }, "host");
 		await expectRejected(h, { action: "hosts", check: "yes" }, "check");
 		await expectRejected(h, { action: "hosts", source: "/etc" }, "source");
@@ -474,6 +488,10 @@ describe("rex_remote open", () => {
 			["::", "127.0.0.1"],
 			["[::]", "127.0.0.1"],
 			["::0", "127.0.0.1"],
+			["::ffff:0.0.0.0", "127.0.0.1"],
+			["[::ffff:0.0.0.0]", "127.0.0.1"],
+			["::ffff:0:0", "127.0.0.1"],
+			["::ffff:10.0.0.5", "[::ffff:10.0.0.5]"],
 			["not an address", "127.0.0.1"],
 		];
 		for (const [address, targetHost] of cases) {
@@ -614,6 +632,99 @@ describe("rex_remote open", () => {
 			[{ action: "open", url: "http://x", session: "session:s1" }, "session"],
 		];
 		for (const [params, fragment] of cases) await expectRejected(h, params, fragment);
+	});
+
+	test("a url must be an absolute http(s) URL with a host, so no other scheme reaches the Rex client or a forward", async () => {
+		const h = harness();
+		const refused = [
+			"file:///etc/passwd",
+			"javascript:alert(1)",
+			"smb://fileserver/share",
+			"vscode://file/etc/hosts",
+			"ftp://example.com/archive",
+			"mailto:someone@example.com",
+			"localhost:8080",
+			"//example.com/docs",
+			"example.com/docs",
+			"http://",
+			"https:///",
+		];
+		for (const url of refused) {
+			await expectRejected(h, { action: "open", url }, "http");
+			await expectRejected(h, { action: "open", host: "gpu-box", url }, "http");
+			await expectRejected(h, { action: "forward", op: "start", url }, "http");
+		}
+	});
+
+	test("http and https urls reach the Rex client exactly as given", async () => {
+		const h = harness();
+		const urls = ["http://x", "https://example.com/docs?q=1#top", "HTTPS://EXAMPLE.COM/A", "http://[::1]:3000/", "http://me@localhost:8080/app"];
+		for (const url of urls) {
+			const res = await run(h, { action: "open", url });
+			expect({ url, isError: res.isError ?? false }).toEqual({ url, isError: false });
+		}
+		expect(callArgs(h)).toEqual(urls.map((url) => ["open", "--", url]));
+	});
+
+	test("a path must be a filesystem path: a URI scheme prefix is refused, a drive letter or a relative name with a colon is not", async () => {
+		const h = harness();
+		const refused = [
+			"file:///etc/passwd",
+			"http://example.com/a",
+			"smb://fileserver/share",
+			"vscode://file/etc/hosts",
+			"javascript:alert(1)",
+			"mailto:someone@example.com",
+			"  file:///etc/passwd",
+		];
+		for (const path of refused) await expectRejected(h, { action: "open", path }, "path");
+
+		const allowed = [
+			"/tmp/my report.pdf",
+			"~/notes.md",
+			"report.pdf",
+			"./notes:todo.txt",
+			"docs/a:b.txt",
+			"C:\\Users\\me\\a.txt",
+			"C:/Users/me/a.txt",
+		];
+		for (const path of allowed) {
+			const res = await run(h, { action: "open", path });
+			expect({ path, isError: res.isError ?? false }).toEqual({ path, isError: false });
+		}
+		expect(callArgs(h)).toEqual(allowed.map((path) => ["open", "--", path]));
+	});
+
+	test("a tracked pane is found, probed, forwarded, and updated on its own host even when panes on other hosts share its block ID", async () => {
+		const portsOn = (args: readonly string[]) =>
+			args.includes("ports") ? portsReply({ address: "127.0.0.1", port: 3000 }) : undefined;
+
+		const twoRemote = harness({ exec: portsOn });
+		for (const [label, host, sessionId] of [
+			["web-a", "host-a", "session:a1"],
+			["web-b", "host-b", "session:b1"],
+		] as const) {
+			twoRemote.registry.addOwned({ blockId: WEB_BLOCK, label, placement: "window", host, sessionId, createdAt: 1 });
+		}
+		const remote = await startWith(twoRemote, { action: "open", target: "web-b" }, printUrl("http://127.0.0.1:54321"));
+		expect(remote.res.isError).toBeFalsy();
+		expect(remote.stream.args).toEqual(["-S", "host-b", "forward", "open", "-s", "session:b1", "--", "http://127.0.0.1:3000"]);
+		expect(twoRemote.registry.get(WEB_BLOCK, { host: "host-b" })?.ports.map((p) => p.port)).toEqual([3000]);
+		expect(twoRemote.registry.get(WEB_BLOCK, { host: "host-a" })?.ports).toEqual([]);
+
+		const withLocal = harness({ exec: portsOn });
+		addLocalPane(withLocal);
+		withLocal.registry.addOwned({
+			blockId: WEB_BLOCK,
+			label: "web-remote",
+			placement: "window",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			createdAt: 2,
+		});
+		await startWith(withLocal, { action: "open", target: "web-remote" }, printUrl("http://127.0.0.1:54322"));
+		expect(withLocal.registry.get(WEB_BLOCK, { host: "gpu-box" })?.ports.map((p) => p.port)).toEqual([3000]);
+		expect(withLocal.registry.get(WEB_BLOCK, { host: undefined })?.ports).toEqual([]);
 	});
 });
 
@@ -803,6 +914,28 @@ describe("rex_remote forward list", () => {
 		expect(callArgs(h)).toEqual([["-S", "gpu-box", "forward", "ls", "-s", "session:r1", "--json", "--short=false"]]);
 		expect(text(res)).toContain("No managed");
 		expect(text(res)).toContain("No forwards");
+	});
+
+	test("a session limits the managed forwards listed to that server's forwards in it, matching the server query", async () => {
+		const h = harness({ exec: () => ({ ok: true, stdout: JSON.stringify({ forwards: [] }) }) });
+		await seedTunnel(h, { host: "gpu-box", sessionId: "session:r1" });
+		await seedTunnel(h, { host: "gpu-box", sessionId: "session:r2" });
+		await seedTunnel(h, { sessionId: "session:r1" });
+		await seedTunnel(h);
+
+		const managedIds = async (params: Record<string, unknown>) => {
+			const res = await run(h, { action: "forward", op: "list", ...params });
+			const managed = res.details?.managed as ReadonlyArray<{ readonly id: string }>;
+			return { ids: managed.map((fwd) => fwd.id), text: text(res) };
+		};
+
+		const hostAndSession = await managedIds({ host: "gpu-box", session: "session:r1" });
+		expect(hostAndSession.ids).toEqual(["fwd-1"]);
+		expect(hostAndSession.text).toContain("Managed forwards (1):");
+
+		expect((await managedIds({ session: "session:r1" })).ids).toEqual(["fwd-3"]);
+		expect((await managedIds({ host: "GPU-BOX" })).ids).toEqual(["fwd-1", "fwd-2"]);
+		expect((await managedIds({})).ids).toEqual(["fwd-1", "fwd-2", "fwd-3", "fwd-4"]);
 	});
 
 	test("without a host, lists every managed forward and the local server's forwards", async () => {
@@ -1188,6 +1321,23 @@ describe("rex_remote forward close", () => {
 		expect(text(res)).toContain("no such forward");
 	});
 
+	test("an abort that lands while managed forwards are closing is reported as aborted, not as a clean close", async () => {
+		const controller = new AbortController();
+		const h = harness({
+			exec: newForwardAppearsOn("gpu-box", "block:t1"),
+			onExec: (args) => {
+				if (args.includes("close")) controller.abort();
+			},
+		});
+		await seedTunnel(h, { host: "gpu-box" });
+
+		const res = await run(h, { action: "forward", op: "close", all: true }, controller.signal);
+
+		expect(res.isError).toBe(true);
+		expect(text(res)).toContain("aborted");
+		expect(h.forwards.list()).toEqual([]);
+	});
+
 	test("rejects ambiguous or malformed close requests before running rex", async () => {
 		const h = harness();
 		const close = { action: "forward", op: "close" };
@@ -1227,6 +1377,17 @@ describe("rex_remote tool", () => {
 
 		expect(res.isError).toBeFalsy();
 		expect(callArgs(h)).toEqual([["hosts", "--json"]]);
+	});
+
+	test("op belongs to forward alone: hosts, open, and cp refuse it before running rex", async () => {
+		const h = harness({ exec: hostsExec() });
+		await expectRejected(h, { action: "hosts", op: "list" }, "does not accept op");
+		await expectRejected(h, { action: "open", url: "https://example.com", op: "start" }, "does not accept op");
+		await expectRejected(
+			h,
+			{ action: "cp", host: "gpu-box", direction: "to-host", source: "./a", destination: "/b", op: "close" },
+			"does not accept op",
+		);
 	});
 
 	test("the schema advertises exactly the specified values, and the tool accepts each of them", async () => {
