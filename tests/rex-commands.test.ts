@@ -3,11 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_CONFIG } from "../src/config.ts";
-import { createPaneRegistry } from "../src/pane-registry.ts";
+import { createPaneRegistry, type PaneRegistry } from "../src/pane-registry.ts";
 import { getRexArgumentCompletions, runRexCommand, type RexCommandResult } from "../src/rex-commands.ts";
+import type { ForwardManager, ManagedForward, StartForwardOpenOptions } from "../src/rex-forwards.ts";
 import { writeOmpLuaFile } from "../src/rex-lua.ts";
 import { createRexClient, type ProcessExecResult } from "../src/rex.ts";
-import { createMemoryRexProcessAdapter } from "./adapters.ts";
+import { createMemoryRexProcessAdapter, type MemoryRexProcessAdapter } from "./adapters.ts";
 
 describe("/rex commands", () => {
 	test("watch, panes, unwatch, and clean manage registry and watcher cleanly", async () => {
@@ -536,6 +537,9 @@ describe("/rex commands", () => {
 			"clean",
 			"rule",
 			"lua",
+			"hosts",
+			"open",
+			"forward",
 		]);
 
 		const agentsFlags = getRexArgumentCompletions("agents ");
@@ -1626,5 +1630,924 @@ describe("interactive /rex pickers", () => {
 		expect(registry.has("block:01a2-trk111")).toBe(false);
 		expect(registry.has("block:01a2-sib222")).toBe(true);
 		expect(registry.has("block:01a2-own999")).toBe(true);
+	});
+});
+
+// -- Rex hosts, client open, port forwards, and multi-host pane commands --
+
+type Answer = (args: readonly string[], server: string | undefined) => ProcessExecResult | undefined;
+
+/** A fake `rex` process: `answer` sees the arguments without a leading `-S <host>`, and that host. */
+function hostProc(answer: Answer = () => undefined): MemoryRexProcessAdapter {
+	return createMemoryRexProcessAdapter({
+		exec: (_bin, args) => {
+			const server = args[0] === "-S" ? args[1] : undefined;
+			return answer(server === undefined ? args : args.slice(2), server) ?? { ok: true, stdout: "" };
+		},
+	});
+}
+
+const okJson = (value: unknown): ProcessExecResult => ({ ok: true, stdout: JSON.stringify(value) });
+
+const LOCAL_PANE = "block:01a2-own111";
+const REMOTE_PANE = "block:01a2-rem777";
+const callsOf = (proc: MemoryRexProcessAdapter) => proc.calls.map((call) => [...call.args]);
+
+/** Answers `block call -b <id> ports` from `byBlock`; a block it does not know fails. */
+function portsAnswer(
+	byBlock: Readonly<Record<string, ReadonlyArray<{ address: string; port: number }>>>,
+): Answer {
+	return (args) => {
+		if (args[0] !== "block" || args[1] !== "call" || args[4] !== "ports") return undefined;
+		const ports = byBlock[args[3]];
+		return ports
+			? okJson({ status: "ok", ports: ports.map((p) => ({ ...p, protocol: "tcp" })) })
+			: { ok: false, error: "no_such_block" };
+	};
+}
+
+function forwardFixture(id: string, overrides: Partial<ManagedForward> = {}): ManagedForward {
+	return { id, kind: "open", target: "http://127.0.0.1:3000", createdAt: 1, ...overrides };
+}
+
+interface FakeForwards {
+	readonly manager: ForwardManager;
+	readonly started: StartForwardOpenOptions[];
+	readonly closedIds: string[];
+	closeAllCalls: number;
+	closeAllWarnings: string[];
+	startError?: string;
+	closeError?: string;
+	closeWarning?: string;
+}
+
+/** A ForwardManager that records what the commands ask of it (the real one has its own suite). */
+function fakeForwards(initial: readonly ManagedForward[] = []): FakeForwards {
+	const live = [...initial];
+	const fake: FakeForwards = {
+		started: [],
+		closedIds: [],
+		closeAllCalls: 0,
+		closeAllWarnings: [],
+		manager: {
+			async startOpen(opts) {
+				fake.started.push(opts);
+				if (fake.startError !== undefined) return { ok: false, error: fake.startError };
+				const forward = forwardFixture(`fwd-${live.length + 1}`, {
+					target: opts.target,
+					url: "http://127.0.0.1:54321",
+					...(opts.host !== undefined ? { host: opts.host } : {}),
+					...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
+					...(opts.paneBlockId !== undefined ? { paneBlockId: opts.paneBlockId } : {}),
+				});
+				live.push(forward);
+				return { ok: true, forward };
+			},
+			async startTunnel() {
+				return { ok: false, error: "unused" };
+			},
+			list: () => [...live],
+			async close(id) {
+				const index = live.findIndex((fwd) => fwd.id === id);
+				if (index < 0) return { ok: false, error: `unknown managed forward: ${id}` };
+				if (fake.closeError !== undefined) return { ok: false, error: fake.closeError };
+				const [closed] = live.splice(index, 1);
+				fake.closedIds.push(id);
+				return { ok: true, closed, ...(fake.closeWarning ? { warning: fake.closeWarning } : {}) };
+			},
+			async closeAll() {
+				fake.closeAllCalls++;
+				const closedCount = live.length;
+				live.length = 0;
+				return { closedCount, warnings: fake.closeAllWarnings };
+			},
+		},
+	};
+	return fake;
+}
+
+describe("/rex hosts", () => {
+	const hostsReply = (warnings: unknown[] = []) =>
+		okJson({
+			home: { label: "home", endpoint: "tcp://h:1", this_machine: false, reached: true },
+			hosts: [
+				{ host: { id: "h1", label: "studio", endpoints: ["tcp://s:2"], source: "cfg" } },
+				{ label: "box", endpoint: "tcp://b:1" },
+			],
+			warnings,
+		});
+	const checkReply = okJson({
+		hosts: [
+			{ label: "studio", endpoint: "tcp://s:2", status: "reachable" },
+			{ label: "box", status: "down", detail: "not rex" },
+		],
+	});
+
+	function hostsSetup(replies: { list?: ProcessExecResult; check?: ProcessExecResult } = {}) {
+		const proc = hostProc((args) => {
+			if (args[0] !== "hosts") return undefined;
+			return args[1] === "check" ? (replies.check ?? checkReply) : (replies.list ?? hostsReply());
+		});
+		return { proc, deps: baseDeps(createRexClient({ processPort: proc })) };
+	}
+
+	test("lists the home server and configured hosts without probing them", async () => {
+		const { proc, deps } = hostsSetup();
+		expect(await runRexCommand("hosts", deps)).toEqual({
+			level: "info",
+			message: [
+				"Rex hosts",
+				"  Home: home (tcp://h:1) [another machine, reached]",
+				"  Configured hosts (2):",
+				"    - studio (tcp://s:2)  source: cfg",
+				"    - box (tcp://b:1)",
+				"  Run /rex hosts --check to test reachability.",
+			].join("\n"),
+		});
+		expect(callsOf(proc)).toEqual([["hosts", "--json"]]);
+	});
+
+	test("--check adds each host's reachability", async () => {
+		const { proc, deps } = hostsSetup();
+		expect(await runRexCommand("hosts --check", deps)).toEqual({
+			level: "info",
+			message: [
+				"Rex hosts",
+				"  Home: home (tcp://h:1) [another machine, reached]",
+				"  Configured hosts (2):",
+				"    - studio (tcp://s:2)  source: cfg  status: reachable",
+				"    - box (tcp://b:1)  status: down (not rex)",
+			].join("\n"),
+		});
+		expect(callsOf(proc)).toEqual([
+			["hosts", "--json"],
+			["hosts", "check", "--json"],
+		]);
+	});
+
+	test("a failed host check keeps the host list and warns; a failed listing is an error", async () => {
+		const checked = await runRexCommand(
+			"hosts --check",
+			hostsSetup({ check: { ok: false, error: "rex_exit_1" } }).deps,
+		);
+		expect(checked.level).toBe("warning");
+		expect(checked.message).toContain("- studio (tcp://s:2)");
+		expect(checked.message).toContain("warning: host check failed: rex_exit_1");
+		expect(checked.message).not.toContain("status:");
+
+		const failing = hostsSetup({ list: { ok: false, error: "rex_server_unavailable" } });
+		expect(await runRexCommand("hosts", failing.deps)).toEqual({
+			level: "error",
+			message: "Failed to list Rex hosts: rex_server_unavailable",
+		});
+	});
+
+	test("reports list warnings and an empty host list", async () => {
+		const warned = await runRexCommand(
+			"hosts",
+			hostsSetup({ list: hostsReply([{ server: "studio", message: "stale" }]) }).deps,
+		);
+		expect(warned.level).toBe("warning");
+		expect(warned.message).toContain("  warning: studio: stale");
+
+		const none = await runRexCommand("hosts", hostsSetup({ list: okJson({ hosts: [] }) }).deps);
+		expect(none).toEqual({
+			level: "info",
+			message: ["Rex hosts", "  No configured hosts (add one with `rex hosts add`)."].join("\n"),
+		});
+	});
+
+	test("rejects unknown arguments without running rex and strips terminal control text from hosts", async () => {
+		const { proc, deps } = hostsSetup();
+		expect(await runRexCommand("hosts --bogus extra", deps)).toEqual({
+			level: "warning",
+			message: "Unknown /rex hosts argument(s): --bogus, extra. Usage: /rex hosts [--check]",
+		});
+		expect(proc.calls).toHaveLength(0);
+
+		const hostile = hostsSetup({
+			list: okJson({ hosts: [{ label: "evil\u001b[31m\nhost", endpoint: "tcp://e:1\u0007" }] }),
+		});
+		const res = await runRexCommand("hosts", hostile.deps);
+		expect(res.message).not.toMatch(/[\u001b\u0007]/);
+		expect(res.message).toContain("- evil host (tcp://e:1)");
+	});
+});
+
+describe("/rex open", () => {
+	const portsByBlock = {
+		[LOCAL_PANE]: [
+			{ address: "127.0.0.1", port: 3000 },
+			{ address: "::", port: 5173 },
+		],
+		[REMOTE_PANE]: [{ address: "::1", port: 8000 }],
+	};
+
+	function openSetup(opts: { answer?: Answer; noForwards?: boolean } = {}) {
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({ blockId: LOCAL_PANE, label: "dev", placement: "split-right", createdAt: 1 });
+		registry.addOwned({
+			blockId: REMOTE_PANE,
+			label: "build",
+			placement: "window",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			createdAt: 2,
+		});
+		const proc = hostProc((args, server) => opts.answer?.(args, server) ?? portsAnswer(portsByBlock)(args, server));
+		const forwards = fakeForwards();
+		const deps = {
+			...baseDeps(createRexClient({ processPort: proc }), registry),
+			...(opts.noForwards ? {} : { forwards: forwards.manager }),
+		};
+		return { proc, registry, forwards, deps };
+	}
+
+	test("forwards a tracked local pane's first listening port after refreshing its ports", async () => {
+		const { proc, registry, forwards, deps } = openSetup();
+		const res = await runRexCommand("open dev", deps);
+		expect(forwards.started).toEqual([
+			{ sessionId: "session:s1", target: "http://127.0.0.1:3000", paneBlockId: LOCAL_PANE },
+		]);
+		expect(res.level).toBe("info");
+		expect(res.message).toContain('Forwarding "dev" [own111] port 3000.');
+		expect(res.message).toContain("Also listening: 5173.");
+		expect(res.message).toContain("Rex opens the URL unless --url-only is set.");
+		expect(res.message).toContain("/rex forward close fwd-1");
+		expect(registry.get(LOCAL_PANE)?.ports.map((p) => p.port)).toEqual([3000, 5173]);
+		expect(callsOf(proc)).toEqual([["block", "call", "-b", LOCAL_PANE, "ports"]]);
+	});
+
+	test("--url-only is passed to the forward and drops the opens-the-URL note", async () => {
+		const { forwards, deps } = openSetup();
+		const res = await runRexCommand("open dev --url-only", deps);
+		expect(forwards.started[0]).toMatchObject({ urlOnly: true, paneBlockId: LOCAL_PANE });
+		expect(res.message).not.toContain("Rex opens the URL");
+		await runRexCommand("open --url-only dev", deps);
+		expect(forwards.started[1]).toMatchObject({ urlOnly: true });
+	});
+
+	test("a remote pane is probed and forwarded on its own host, in its own session", async () => {
+		const { proc, forwards, deps } = openSetup();
+		const res = await runRexCommand("open rem777", deps);
+		expect(forwards.started).toEqual([
+			{
+				host: "gpu-box",
+				sessionId: "session:r1",
+				target: "http://[::1]:8000",
+				paneBlockId: REMOTE_PANE,
+			},
+		]);
+		expect(callsOf(proc)).toEqual([["-S", "gpu-box", "block", "call", "-b", REMOTE_PANE, "ports"]]);
+		expect(res.message).toContain("(host: gpu-box, session: session:r1, pane: block:01a2-rem777)");
+	});
+
+	test("a wildcard listener is forwarded through loopback", async () => {
+		const { forwards, deps } = openSetup({
+			answer: portsAnswer({ [LOCAL_PANE]: [{ address: "0.0.0.0", port: 9000 }] }),
+		});
+		await runRexCommand("open dev", deps);
+		expect(forwards.started[0]?.target).toBe("http://127.0.0.1:9000");
+	});
+
+	test("falls back to the last known ports when the refresh fails, and says so when there are none", async () => {
+		const { registry, forwards, deps } = openSetup({
+			answer: () => ({ ok: false, error: "rex_server_unavailable" }),
+		});
+		registry.recordPorts(LOCAL_PANE, [{ address: "127.0.0.1", port: 4000, protocol: "tcp" }]);
+		const res = await runRexCommand("open dev", deps);
+		expect(forwards.started[0]?.target).toBe("http://127.0.0.1:4000");
+		expect(res.message).toContain(
+			"Could not refresh listening ports (rex_server_unavailable); used the last known ports.",
+		);
+
+		const none = await runRexCommand("open build", deps);
+		expect(none.level).toBe("warning");
+		expect(none.message).toContain('Pane "build" [rem777] has no listening ports yet; start its server first.');
+		expect(forwards.started).toHaveLength(1);
+	});
+
+	test("reports a failed forward and a missing forward manager", async () => {
+		const failing = openSetup();
+		failing.forwards.startError = "invalid_forward_target";
+		expect(await runRexCommand("open dev", failing.deps)).toEqual({
+			level: "error",
+			message: 'Failed to forward "dev" [own111] port 3000: invalid_forward_target',
+		});
+
+		const bare = openSetup({ noForwards: true });
+		expect(await runRexCommand("open dev", bare.deps)).toEqual({
+			level: "error",
+			message: "Port forwarding is not available in this session.",
+		});
+	});
+
+	test("an ambiguous pane name is an error, never a path handed to the Rex client", async () => {
+		const { proc, registry, forwards, deps } = openSetup();
+		registry.addOwned({ blockId: "block:01a2-dup888", label: "dev", placement: "split-below", createdAt: 3 });
+		const res = await runRexCommand("open dev", deps);
+		expect(res.level).toBe("error");
+		expect(res.message).toContain("ambiguous");
+		expect(proc.calls).toHaveLength(0);
+		expect(forwards.started).toEqual([]);
+	});
+
+	test("opens a URL or path on the Rex client when the target is not a tracked pane", async () => {
+		const { proc, forwards, deps } = openSetup();
+		expect(await runRexCommand("open https://example.com/docs", deps)).toEqual({
+			level: "info",
+			message: "Asked the Rex client to open https://example.com/docs.",
+		});
+		await runRexCommand("open ./notes/todo.md", deps);
+		expect(callsOf(proc)).toEqual([
+			["open", "--", "https://example.com/docs"],
+			["open", "--", "./notes/todo.md"],
+		]);
+		expect(forwards.started).toEqual([]);
+	});
+
+	test("explains an unsupported Rex CLI, surfaces open failures, and validates arguments", async () => {
+		const unsupported = openSetup({
+			answer: (args) => (args[0] === "open" ? { ok: false, error: 'unknown command "open"' } : undefined),
+		});
+		const upgrade = await runRexCommand("open https://example.com", unsupported.deps);
+		expect(upgrade.level).toBe("error");
+		expect(upgrade.message).toContain("upgrade Rex CLI to >= 0.1.0-preview.27");
+
+		const failing = openSetup({
+			answer: (args) => (args[0] === "open" ? { ok: false, error: "no_client" } : undefined),
+		});
+		const failed = await runRexCommand("open ./missing.txt", failing.deps);
+		expect(failed.level).toBe("error");
+		expect(failed.message).toContain("Failed to open ./missing.txt: no_client");
+		expect(failed.message).toContain("/rex panes");
+
+		const { proc, deps } = openSetup();
+		const urlOnly = await runRexCommand("open https://example.com --url-only", deps);
+		expect(urlOnly.level).toBe("warning");
+		expect(urlOnly.message).toContain("--url-only only applies when forwarding a pane port");
+		expect(await runRexCommand("open dev --bogus", deps)).toEqual({
+			level: "warning",
+			message: 'Unknown /rex open option "--bogus". Usage: /rex open [<target|url|path>] [--url-only]',
+		});
+		expect(await runRexCommand("open dev build", deps)).toEqual({
+			level: "warning",
+			message: "Usage: /rex open [<target|url|path>] [--url-only]",
+		});
+		expect(proc.calls).toHaveLength(0);
+	});
+
+	test("without a target it offers tracked panes with listening ports first and forwards the pick", async () => {
+		const { registry, forwards, deps } = openSetup();
+		registry.recordPorts(REMOTE_PANE, [{ address: "::1", port: 8000, protocol: "tcp" }]);
+		registry.upsertWatched({ blockId: "block:01a2-wat333", label: "logs", createdAt: 3 });
+		registry.addOwned({ blockId: "block:01a2-ext444", label: "old", placement: "split-right", createdAt: 4 });
+		registry.recordExit("block:01a2-ext444", { exitCode: 2, at: 5 });
+
+		const picker = recordingSelect((options) => options.find((o) => o.startsWith("dev")));
+		const res = await runRexCommand("open --url-only", { ...deps, select: picker.select });
+		expect(picker.calls[0].title).toBe("Open Rex pane port");
+		expect(picker.calls[0].options).toEqual([
+			"build [rem777] (owned, running, ports: 8000, host: gpu-box)",
+			"dev [own111] (owned, running, no ports yet)",
+			"logs [wat333] (watched, running, no ports yet)",
+			"old [ext444] (owned, exited(2), no ports yet)",
+		]);
+		expect(res.level).toBe("info");
+		expect(forwards.started).toEqual([
+			{ sessionId: "session:s1", target: "http://127.0.0.1:3000", urlOnly: true, paneBlockId: LOCAL_PANE },
+		]);
+	});
+
+	test("the picker handles no tracked panes, cancellation, failure, a vanished pane, and a missing UI", async () => {
+		const empty = openSetup();
+		empty.registry.clear();
+		const never = recordingSelect(() => "never");
+		expect(await runRexCommand("open", { ...empty.deps, select: never.select })).toEqual({
+			level: "info",
+			message: "No tracked panes to open. Pass a URL, file path, or pane target.",
+		});
+		expect(never.calls).toHaveLength(0);
+
+		const { registry, forwards, deps } = openSetup();
+		const cancelled = recordingSelect(() => undefined);
+		expect(await runRexCommand("open", { ...deps, select: cancelled.select })).toEqual({
+			level: "info",
+			message: "Cancelled.",
+		});
+		const rejecting = async () => {
+			throw new Error("ui closed");
+		};
+		expect(await runRexCommand("open", { ...deps, select: rejecting })).toEqual({
+			level: "error",
+			message: "Interactive picker failed: ui closed",
+		});
+		const vanishing = recordingSelect((options) => {
+			registry.remove(LOCAL_PANE);
+			return options.find((o) => o.startsWith("dev"));
+		});
+		expect(await runRexCommand("open", { ...deps, select: vanishing.select })).toEqual({
+			level: "warning",
+			message: "That pane is no longer tracked.",
+		});
+		expect(await runRexCommand("open --url-only", deps)).toEqual({
+			level: "warning",
+			message: "Usage: /rex open [<target|url|path>] [--url-only]",
+		});
+		expect(forwards.started).toEqual([]);
+	});
+});
+
+describe("/rex forward", () => {
+	const FORWARD_USAGE = "Usage: /rex forward [ls | close [<id> | --all | --orphaned]]";
+	const CLOSE_USAGE = "Usage: /rex forward close <id> | --all | --orphaned";
+
+	function forwardSetup(opts: { initial?: ManagedForward[]; answer?: Answer; rexBlock?: string | null } = {}) {
+		const forwards = fakeForwards(opts.initial ?? []);
+		const proc = hostProc(opts.answer);
+		const deps = {
+			...baseDeps(createRexClient({ processPort: proc })),
+			forwards: forwards.manager,
+			...(opts.rexBlock !== undefined ? { rexBlock: opts.rexBlock } : {}),
+		};
+		return { proc, forwards, deps };
+	}
+	const onForwardCommand = (reply: ProcessExecResult): Answer => (args) => (args[0] === "forward" ? reply : undefined);
+
+	test("ls lists managed forwards and the local server's forwards, linking the two by server ID", async () => {
+		const { proc, deps } = forwardSetup({
+			initial: [
+				forwardFixture("fwd-1", { kind: "tunnel", target: "-L 8080:localhost:80", serverForwardId: "srv-1" }),
+				forwardFixture("fwd-2", { host: "gpu-box", sessionId: "session:r1", serverForwardId: "srv-2" }),
+			],
+			answer: onForwardCommand(
+				okJson({
+					forwards: [
+						{
+							block_id: "srv-1",
+							session_id: "session:s1",
+							state: "active",
+							direction: "client -> server",
+							listen: "127.0.0.1:8080",
+							connect: "localhost:80",
+						},
+						{ block_id: "srv-2", state: "orphaned" },
+					],
+				}),
+			),
+		});
+		const res = await runRexCommand("forward", deps);
+		expect(res).toEqual({
+			level: "info",
+			message: [
+				"Managed forwards (2):",
+				"  - fwd-1 [tunnel] -L 8080:localhost:80 (server id: srv-1)",
+				"  - fwd-2 [open] http://127.0.0.1:3000 (host: gpu-box, session: session:r1, server id: srv-2)",
+				"Forwards on the local Rex server (2):",
+				"  - srv-1 [active] client -> server 127.0.0.1:8080 -> localhost:80 (session: session:s1, managed as fwd-1)",
+				"  - srv-2 [orphaned]",
+			].join("\n"),
+		});
+		expect(callsOf(proc)).toEqual([["forward", "ls", "-A", "--json", "--short=false"]]);
+		expect(await runRexCommand("forward ls", deps)).toEqual(res);
+	});
+
+	test("ls reports when nothing is forwarded and when the server listing fails", async () => {
+		const empty = forwardSetup({ answer: onForwardCommand(okJson({ forwards: [] })) });
+		expect(await runRexCommand("forward ls", empty.deps)).toEqual({
+			level: "info",
+			message: ["No managed forwards.", "No forwards on the local Rex server."].join("\n"),
+		});
+
+		const failing = forwardSetup({
+			initial: [forwardFixture("fwd-1")],
+			answer: onForwardCommand({ ok: false, error: "rex_server_unavailable" }),
+		});
+		const res = await runRexCommand("forward", failing.deps);
+		expect(res.level).toBe("warning");
+		expect(res.message).toContain("Managed forwards (1):");
+		expect(res.message).toContain("Could not list the local Rex server's forwards: rex_server_unavailable");
+	});
+
+	test("rejects stray arguments and unknown subcommands without running rex", async () => {
+		const { proc, deps } = forwardSetup();
+		expect(await runRexCommand("forward ls now", deps)).toEqual({ level: "warning", message: FORWARD_USAGE });
+		expect(await runRexCommand("forward bogus", deps)).toEqual({
+			level: "warning",
+			message: `Unknown /rex forward subcommand "bogus". ${FORWARD_USAGE}`,
+		});
+		expect(proc.calls).toHaveLength(0);
+	});
+
+	test("close <id> closes a managed forward by its own ID or its local server forward ID", async () => {
+		const { proc, forwards, deps } = forwardSetup({
+			initial: [forwardFixture("fwd-1", { serverForwardId: "srv-1" }), forwardFixture("fwd-2")],
+		});
+		expect(await runRexCommand("forward close fwd-2", deps)).toEqual({
+			level: "info",
+			message: "Closed managed forward fwd-2 [open] http://127.0.0.1:3000.",
+		});
+		const byServerId = await runRexCommand("forward close srv-1", deps);
+		expect(byServerId.message).toBe(
+			"Closed managed forward fwd-1 [open] http://127.0.0.1:3000 (server id: srv-1).",
+		);
+		expect(forwards.closedIds).toEqual(["fwd-2", "fwd-1"]);
+		expect(proc.calls).toHaveLength(0);
+	});
+
+	test("close <id> surfaces a managed forward's cleanup warning and close failure", async () => {
+		const warned = forwardSetup({ initial: [forwardFixture("fwd-1")] });
+		warned.forwards.closeWarning = "Server forward cleanup failed: boom";
+		const res = await runRexCommand("forward close fwd-1", warned.deps);
+		expect(res.level).toBe("warning");
+		expect(res.message).toContain("warning: Server forward cleanup failed: boom");
+
+		const failing = forwardSetup({ initial: [forwardFixture("fwd-1")] });
+		failing.forwards.closeError = "already gone";
+		expect(await runRexCommand("forward close fwd-1", failing.deps)).toEqual({
+			level: "error",
+			message: "Failed to close managed forward fwd-1: already gone",
+		});
+	});
+
+	test("close <id> falls back to a server forward, never to another host's managed forward", async () => {
+		const { proc, forwards, deps } = forwardSetup({
+			initial: [forwardFixture("fwd-1", { host: "gpu-box", serverForwardId: "srv-9" })],
+		});
+		expect(await runRexCommand("forward close srv-9", deps)).toEqual({
+			level: "info",
+			message: "Closed forward srv-9 on the local Rex server.",
+		});
+		expect(callsOf(proc)).toEqual([["forward", "close", "--", "srv-9"]]);
+		expect(forwards.closedIds).toEqual([]);
+
+		const failing = forwardSetup({ answer: onForwardCommand({ ok: false, error: "not_found" }) });
+		expect(await runRexCommand("forward close srv-404", failing.deps)).toEqual({
+			level: "error",
+			message: "Failed to close forward srv-404: not_found",
+		});
+		const invalid = await runRexCommand("forward close bad/id", forwardSetup().deps);
+		expect(invalid).toEqual({ level: "error", message: "Failed to close forward bad/id: invalid_forward_id" });
+	});
+
+	test("close --all closes every managed forward and sweeps the local session's forwards", async () => {
+		const { proc, forwards, deps } = forwardSetup({
+			initial: [forwardFixture("fwd-1"), forwardFixture("fwd-2", { host: "gpu-box" })],
+		});
+		expect(await runRexCommand("forward close --all", deps)).toEqual({
+			level: "info",
+			message: ["Closed 2 managed forwards.", "Closed every forward in this Rex session on the server."].join("\n"),
+		});
+		expect(forwards.closeAllCalls).toBe(1);
+		expect(callsOf(proc)).toEqual([["forward", "close", "-s", "session:s1", "--all"]]);
+	});
+
+	test("close --all outside Rex only closes managed forwards; warnings and a failed sweep are reported", async () => {
+		const outside = forwardSetup({ initial: [forwardFixture("fwd-1")], rexBlock: null });
+		expect(await runRexCommand("forward close --all", outside.deps)).toEqual({
+			level: "info",
+			message: "Closed 1 managed forward.",
+		});
+		expect(outside.proc.calls).toHaveLength(0);
+
+		const warned = forwardSetup({ initial: [forwardFixture("fwd-1")] });
+		warned.forwards.closeAllWarnings = ["fwd-1: Server forward cleanup failed: x"];
+		const res = await runRexCommand("forward close --all", warned.deps);
+		expect(res.level).toBe("warning");
+		expect(res.message).toContain("warning: fwd-1: Server forward cleanup failed: x");
+
+		const sweep = forwardSetup({
+			initial: [forwardFixture("fwd-1")],
+			answer: onForwardCommand({ ok: false, error: "rex_down" }),
+		});
+		const failed = await runRexCommand("forward close --all", sweep.deps);
+		expect(failed.level).toBe("error");
+		expect(failed.message).toContain("Closed 1 managed forward.");
+		expect(failed.message).toContain("Closing every forward in this Rex session failed: rex_down");
+	});
+
+	test("close --orphaned asks the server to close this session's orphaned forwards and leaves managed ones alone", async () => {
+		const { proc, forwards, deps } = forwardSetup({ initial: [forwardFixture("fwd-1")] });
+		expect(await runRexCommand("forward close --orphaned", deps)).toEqual({
+			level: "info",
+			message: "Closed orphaned forwards in this Rex session.",
+		});
+		expect(callsOf(proc)).toEqual([["forward", "close", "-s", "session:s1", "--orphaned"]]);
+		expect(forwards.closeAllCalls).toBe(0);
+		expect(forwards.closedIds).toEqual([]);
+
+		const outside = forwardSetup({ rexBlock: null });
+		expect((await runRexCommand("forward close --orphaned", outside.deps)).message).toBe(
+			"Closed orphaned forwards on the local Rex server.",
+		);
+		expect(callsOf(outside.proc)).toEqual([["forward", "close", "--orphaned"]]);
+
+		const failing = forwardSetup({ answer: onForwardCommand({ ok: false, error: "rex_down" }) });
+		expect(await runRexCommand("forward close --orphaned", failing.deps)).toEqual({
+			level: "error",
+			message: "Failed to close orphaned forwards: rex_down",
+		});
+	});
+
+	test("close validates its selector before touching anything", async () => {
+		const { proc, forwards, deps } = forwardSetup({ initial: [forwardFixture("fwd-1")] });
+		expect(await runRexCommand("forward close", deps)).toEqual({ level: "warning", message: CLOSE_USAGE });
+		for (const args of ["fwd-1 --all", "--all --orphaned", "fwd-1 fwd-2"]) {
+			const res = await runRexCommand(`forward close ${args}`, deps);
+			expect(res.level, args).toBe("warning");
+			expect(res.message, args).toBe(`Pass only one of <id>, --all, or --orphaned. ${CLOSE_USAGE}`);
+		}
+		expect(await runRexCommand("forward close --bogus", deps)).toEqual({
+			level: "warning",
+			message: `Unknown /rex forward close option "--bogus". ${CLOSE_USAGE}`,
+		});
+		expect(proc.calls).toHaveLength(0);
+		expect(forwards.closedIds).toEqual([]);
+		expect(forwards.closeAllCalls).toBe(0);
+	});
+});
+
+describe("multi-host /rex clean, focus, and status", () => {
+	function trackedPanes(registry: PaneRegistry) {
+		registry.addOwned({ blockId: LOCAL_PANE, label: "dev", placement: "split-right", createdAt: 1 });
+		registry.addOwned({
+			blockId: "block:01a2-own112",
+			label: "api",
+			placement: "split-below",
+			createdAt: 2,
+		});
+		registry.addOwned({
+			blockId: REMOTE_PANE,
+			label: "build",
+			placement: "window",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			createdAt: 3,
+		});
+		registry.upsertWatched({ blockId: "block:01a2-wat333", label: "logs", createdAt: 4 });
+		registry.upsertWatched({
+			blockId: "block:01a2-wat444",
+			label: "far",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			createdAt: 5,
+		});
+	}
+
+	function cleanSetup(answer?: Answer, forwardsOn = true) {
+		const registry = createPaneRegistry("block:self");
+		trackedPanes(registry);
+		const proc = hostProc(answer);
+		const forwards = fakeForwards([forwardFixture("fwd-1"), forwardFixture("fwd-2", { host: "gpu-box" })]);
+		const closedBlocks: string[][] = [];
+		const state = { changed: 0 };
+		const deps = {
+			...baseDeps(createRexClient({ processPort: proc }), registry),
+			...(forwardsOn ? { forwards: forwards.manager } : {}),
+			onBlocksClosed: (ids: readonly string[]) => void closedBlocks.push([...ids]),
+			onRegistryChanged: () => void state.changed++,
+		};
+		return { proc, registry, forwards, closedBlocks, state, deps };
+	}
+
+	test("/rex clean closes owned panes host by host, leaves watched panes, and closes managed forwards", async () => {
+		const { proc, registry, forwards, closedBlocks, state, deps } = cleanSetup();
+		expect(await runRexCommand("clean", deps)).toEqual({
+			level: "info",
+			message: "Closed 3 owned companion panes and 2 managed port forwards (watched panes untouched).",
+		});
+		expect(callsOf(proc)).toEqual([
+			["block", "close", LOCAL_PANE, "block:01a2-own112"],
+			["-S", "gpu-box", "block", "close", REMOTE_PANE],
+		]);
+		expect(registry.list().map((e) => e.blockId)).toEqual(["block:01a2-wat333", "block:01a2-wat444"]);
+		expect(forwards.closeAllCalls).toBe(1);
+		expect(closedBlocks).toEqual([[LOCAL_PANE, "block:01a2-own112", REMOTE_PANE]]);
+		expect(state.changed).toBe(1);
+	});
+
+	test("/rex clean keeps the panes of a host that fails to close, reports it, and still closes forwards", async () => {
+		const failingHost: Answer = (args, server) =>
+			args[0] === "block" && args[1] === "close" && server === "gpu-box"
+				? { ok: false, error: "host_unreachable" }
+				: undefined;
+		const { registry, forwards, state, deps } = cleanSetup(failingHost);
+		const res = await runRexCommand("clean", deps);
+		expect(res).toEqual({
+			level: "error",
+			message: [
+				"Closed 2 owned companion panes and 2 managed port forwards (watched panes untouched).",
+				"Failed to close owned panes on gpu-box: host_unreachable",
+			].join("\n"),
+		});
+		expect(registry.has(LOCAL_PANE)).toBe(false);
+		expect(registry.has("block:01a2-own112")).toBe(false);
+		expect(registry.has(REMOTE_PANE)).toBe(true);
+		expect(forwards.closeAllCalls).toBe(1);
+		expect(state.changed).toBe(1);
+
+		const allFail = cleanSetup((args) =>
+			args[0] === "block" && args[1] === "close" ? { ok: false, error: "server_down" } : undefined,
+		);
+		const failed = await runRexCommand("clean", { ...allFail.deps, forwards: undefined });
+		expect(failed.level).toBe("error");
+		expect(failed.message).toBe(
+			["Failed to close owned panes: server_down", "Failed to close owned panes on gpu-box: server_down"].join("\n"),
+		);
+		expect(allFail.state.changed).toBe(0);
+		expect(allFail.registry.has(LOCAL_PANE)).toBe(true);
+	});
+
+	test("/rex clean reports forwards alone, nothing to close, forward cleanup warnings, and clients without forwards", async () => {
+		const watchedOnly = cleanSetup();
+		for (const entry of watchedOnly.registry.list()) {
+			if (entry.role === "owned") watchedOnly.registry.remove(entry.blockId);
+		}
+		expect(await runRexCommand("clean", watchedOnly.deps)).toEqual({
+			level: "info",
+			message: "Closed 2 managed port forwards (watched panes untouched).",
+		});
+		expect(watchedOnly.state.changed).toBe(0);
+
+		// Closing forwards is also how a start still in flight is cancelled, so it runs even with none registered.
+		expect(await runRexCommand("clean", watchedOnly.deps)).toEqual({
+			level: "info",
+			message: "No owned companion panes or managed port forwards to close.",
+		});
+		expect(watchedOnly.forwards.closeAllCalls).toBe(2);
+
+		const warned = cleanSetup();
+		warned.forwards.closeAllWarnings = ["fwd-2: Server forward cleanup failed: x"];
+		const res = await runRexCommand("clean", warned.deps);
+		expect(res.level).toBe("warning");
+		expect(res.message.split("\n").at(-1)).toBe("warning: fwd-2: Server forward cleanup failed: x");
+
+		const bare = cleanSetup(undefined, false);
+		expect((await runRexCommand("clean", bare.deps)).message).toBe(
+			"Closed 3 owned companion panes (watched panes untouched).",
+		);
+	});
+
+	test("/rex clean mutes watcher close events for every owned pane until all closes finish", async () => {
+		const events: string[] = [];
+		const { deps } = cleanSetup((args) => {
+			if (args[0] === "block" && args[1] === "close") events.push("close");
+			return undefined;
+		});
+		await runRexCommand("clean", {
+			...deps,
+			suppressBlockEvents: (id: string) => {
+				events.push(`mute ${id}`);
+				return () => {
+					events.push(`release ${id}`);
+				};
+			},
+		});
+		expect(events).toEqual([
+			`mute ${LOCAL_PANE}`,
+			"mute block:01a2-own112",
+			`mute ${REMOTE_PANE}`,
+			"close",
+			"close",
+			`release ${LOCAL_PANE}`,
+			"release block:01a2-own112",
+			`release ${REMOTE_PANE}`,
+		]);
+	});
+
+	test("/rex focus focuses a tracked remote pane on its own host and names the host", async () => {
+		const focused: string[][] = [];
+		let unreachable = false;
+		const proc = hostProc((args, server) => {
+			if (args[0] !== "block" || args[1] !== "focus") return undefined;
+			focused.push([server ?? "local", args[2]]);
+			return unreachable && server === "gpu-box" ? { ok: false, error: "host_unreachable" } : undefined;
+		});
+		const registry = createPaneRegistry("block:self");
+		trackedPanes(registry);
+		const deps = baseDeps(createRexClient({ processPort: proc }), registry);
+
+		expect(await runRexCommand("focus build", deps)).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "build" [rem777] on gpu-box.',
+		});
+		expect(await runRexCommand("focus dev", deps)).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "dev" [own111].',
+		});
+		expect(focused).toEqual([
+			["gpu-box", REMOTE_PANE],
+			["local", LOCAL_PANE],
+		]);
+
+		const picker = recordingSelect((options) => options.find((o) => o.startsWith("build")));
+		await runRexCommand("focus", { ...deps, select: picker.select });
+		expect(focused.at(-1)).toEqual(["gpu-box", REMOTE_PANE]);
+
+		unreachable = true;
+		expect(await runRexCommand("focus build", deps)).toEqual({
+			level: "error",
+			message: 'Failed to focus Rex pane "build" [rem777] on gpu-box: host_unreachable',
+		});
+	});
+
+	test("/rex status counts remote panes per host and managed forwards, and omits both when there are none", async () => {
+		const registry = createPaneRegistry("block:self");
+		trackedPanes(registry);
+		registry.addOwned({
+			blockId: "block:01a2-bld555",
+			label: "ci",
+			placement: "window",
+			host: "build-1",
+			sessionId: "session:b1",
+			createdAt: 6,
+		});
+		const forwards = fakeForwards([forwardFixture("fwd-1"), forwardFixture("fwd-2")]);
+		const rex = createRexClient({ processPort: hostProc() });
+		const both = await runRexCommand("status", { ...baseDeps(rex, registry), forwards: forwards.manager });
+		expect(both.message).toContain(
+			"  Tracked panes: 4 owned, 2 watched\n  Remote panes: gpu-box (2), build-1 (1)\n  Managed forwards: 2\n  Config:",
+		);
+
+		const plain = await runRexCommand("status", baseDeps(rex));
+		expect(plain.message).not.toContain("Remote panes:");
+		expect(plain.message).not.toContain("Managed forwards:");
+	});
+});
+
+describe("completions for hosts, open, and forward", () => {
+	const registry = createPaneRegistry("block:self");
+	registry.addOwned({ blockId: LOCAL_PANE, label: "dev", placement: "split-right", createdAt: 1 });
+	registry.upsertWatched({
+		blockId: REMOTE_PANE,
+		label: "build",
+		host: "gpu-box",
+		sessionId: "session:r1",
+		createdAt: 2,
+	});
+	const forwards = fakeForwards([
+		forwardFixture("fwd-1", { target: "http://127.0.0.1:3000" }),
+		forwardFixture("fwd-2", { kind: "tunnel", target: "-L 8080:localhost:80" }),
+	]).manager;
+
+	test("completes the new subcommand names", () => {
+		expect(getRexArgumentCompletions("ho")?.map((c) => c.value)).toEqual(["hosts"]);
+		expect(getRexArgumentCompletions("o")?.map((c) => c.value)).toEqual(["open"]);
+		expect(getRexArgumentCompletions("f")?.map((c) => c.value)).toEqual(["focus", "forward"]);
+	});
+
+	test("hosts completes --check once", () => {
+		expect(getRexArgumentCompletions("hosts ")).toEqual([{ value: "hosts --check", label: "--check" }]);
+		expect(getRexArgumentCompletions("hosts --c")).toEqual([{ value: "hosts --check", label: "--check" }]);
+		expect(getRexArgumentCompletions("hosts --check ")).toBeNull();
+	});
+
+	test("open completes --url-only and tracked panes, one target at most", () => {
+		expect(getRexArgumentCompletions("open ", registry)).toEqual([
+			{ value: "open --url-only", label: "--url-only" },
+			{ value: "open own111", label: "dev [own111]" },
+			{ value: "open rem777", label: "build [rem777]" },
+		]);
+		expect(getRexArgumentCompletions("open --url-only ", registry)).toEqual([
+			{ value: "open --url-only own111", label: "dev [own111]" },
+			{ value: "open --url-only rem777", label: "build [rem777]" },
+		]);
+		expect(getRexArgumentCompletions("open de", registry)).toEqual([
+			{ value: "open own111", label: "dev [own111]" },
+		]);
+		expect(getRexArgumentCompletions("open dev ", registry)).toEqual([
+			{ value: "open dev --url-only", label: "--url-only" },
+		]);
+		expect(getRexArgumentCompletions("open -", registry)).toEqual([
+			{ value: "open --url-only", label: "--url-only" },
+		]);
+		expect(getRexArgumentCompletions("open dev --url-only ", registry)).toBeNull();
+		expect(getRexArgumentCompletions("open nothing", registry)).toBeNull();
+		expect(getRexArgumentCompletions("open ")).toEqual([{ value: "open --url-only", label: "--url-only" }]);
+	});
+
+	test("forward completes ls and close, then close's flags and active managed forward IDs", () => {
+		expect(getRexArgumentCompletions("forward ")).toEqual([
+			{ value: "forward ls", label: "ls" },
+			{ value: "forward close", label: "close" },
+		]);
+		expect(getRexArgumentCompletions("forward c")).toEqual([{ value: "forward close", label: "close" }]);
+		expect(getRexArgumentCompletions("forward ls ")).toBeNull();
+		expect(getRexArgumentCompletions("forward close ", registry, forwards)).toEqual([
+			{ value: "forward close --all", label: "--all" },
+			{ value: "forward close --orphaned", label: "--orphaned" },
+			{ value: "forward close fwd-1", label: "fwd-1 [open] http://127.0.0.1:3000" },
+			{ value: "forward close fwd-2", label: "fwd-2 [tunnel] -L 8080:localhost:80" },
+		]);
+		expect(getRexArgumentCompletions("forward close --o", registry, forwards)).toEqual([
+			{ value: "forward close --orphaned", label: "--orphaned" },
+		]);
+		expect(getRexArgumentCompletions("forward close fwd-2", registry, forwards)).toEqual([
+			{ value: "forward close fwd-2", label: "fwd-2 [tunnel] -L 8080:localhost:80" },
+		]);
+		expect(getRexArgumentCompletions("forward close ")?.map((c) => c.label)).toEqual(["--all", "--orphaned"]);
+		expect(getRexArgumentCompletions("forward close fwd-1 ", registry, forwards)).toBeNull();
+		expect(getRexArgumentCompletions("forward close --all ", registry, forwards)).toBeNull();
+		expect(getRexArgumentCompletions("forward close zzz", registry, forwards)).toBeNull();
 	});
 });

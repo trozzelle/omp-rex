@@ -1,13 +1,13 @@
 # omp-rex
 
-An OMP (`oh-my-pi >= 19.3.0`) extension integrating interactive sessions with the Rex terminal multiplexer via managed companion panes (`rex_pane`), interactive floating handoff, Agent Radar and visible `omp` pane workers, event-driven `/rex watch`, session-persisted pane state, workspace topology & auto-naming, and `omp >= 19.3.0` trust-rule management.
+An OMP (`oh-my-pi >= 19.3.0`) extension integrating interactive sessions with the Rex terminal multiplexer via managed companion panes (`rex_pane`) on the local session or any configured Rex host, interactive floating handoff, Agent Radar and visible `omp` pane workers, event-driven `/rex watch`, the `rex_remote` tool (Rex hosts, client open, supervised port forwards, and `rex cp`), session-persisted pane state, workspace topology & auto-naming, and `omp >= 19.3.0` trust-rule management.
 
 > Note: `omp >= 19.3.0` handles OSC 7577 Program Resume and OSC 7501 Program Status natively. `omp-rex` does not emit terminal escape sequences or read `OSC7577_TOKEN`.
 
 ## Language
 
 **Companion Pane**:
-A visible Rex terminal block (`role: "owned"`) spawned by the current OMP session via `rex_pane` (`spawn`, `handoff`, or `worker`), tracked in the **Pane Registry** with read, write, wait, and close permissions.
+A visible Rex terminal block (`role: "owned"`) spawned by the current OMP session via `rex_pane` (`spawn`, `handoff`, or `worker`; `spawn` and `worker` may target a **Rex Host**), tracked in the **Pane Registry** with read, write, wait, and close permissions.
 _Avoid_: Background job, child pane, sub-terminal
 
 **Interactive Handoff**:
@@ -26,12 +26,20 @@ _Avoid_: Subagent pane, background worker, headless agent
 An existing sibling Rex terminal block (`role: "watched"`) attached by the user via `/rex watch`. Read- and wait-only by default (opt-in `--writable` for `send`), never closed by the agent or `/rex clean`.
 _Avoid_: Monitored pane, attached block
 
+**Rex Host**:
+A remote Rex server configured on the home server (`rex hosts`) and addressed by label with `-S <host>` (`RexServerScope` and `isValidRexHost` in `src/rex.ts`: 1-128 characters, no whitespace or control characters, never starting with `-`). omp-rex lists and checks hosts but never adds, edits, or removes them.
+_Avoid_: Remote machine, server alias
+
+**Remote Pane**:
+A **Companion Pane** or **Watched Pane** that runs on a **Rex Host**. Its **Pane Registry** entry carries `host` and `sessionId` (local panes carry neither, so their persisted shape never changes); every call about it (capture, send, wait, close, ports, program status, focus) is scoped with `-S <host>` and its own session, and it is persisted in `omp-rex:panes` with both.
+_Avoid_: Remote session, SSH pane
+
 **Pane Registry**:
-The session-scoped state machine (`PaneRegistry` in `src/pane-registry.ts`) tracking **Companion Panes** and **Watched Panes**, enforcing the permission boundary, resolving targets (block ID, short suffix, unique label), buffering unread pane events, and persisting/reconciling snapshots via `omp-rex:panes` custom session entries.
+The session-scoped state machine (`PaneRegistry` in `src/pane-registry.ts`) tracking **Companion Panes** and **Watched Panes** (**Remote Panes** with their `host` and `sessionId`), enforcing the permission boundary, resolving targets (block ID, short suffix, unique label), buffering unread pane events, and persisting/reconciling snapshots via `omp-rex:panes` custom session entries. A local reconcile (`reconcileFromPersisted`) restores only local panes and returns the persisted remote ones as `pendingRemote`; `reconcileRemoteGroup` then restores or prunes each `(host, sessionId)` against that host's own block listing. On session start the extension reconciles the remote groups concurrently and prunes one only against a listing its host really returned: a host that does not answer keeps every pane of the group, and until a group is resolved every snapshot still carries its persisted panes.
 _Avoid_: Pane store, global state
 
 **Pane Watcher**:
-The lazy event-stream supervisor (`PaneWatcher` in `src/pane-watcher.ts`) over `rex events -s <sessionId> --json` that runs while live panes are tracked or any block subscriber is active, updates the **Pane Registry**, emits UI notifications, and dispatches cooldown-throttled opt-in failure wakes. Block subscribers (`subscribeBlockEvents`) receive every parsed event for their block, a `stream_resumed` event whenever the stream reopens after a reconnect or session reset, and a synthetic `block_closed` for a block that vanished while the stream was down. `recordProbedStatus` applies a probed status exactly like a live one (registry update, toasts, wakes).
+The lazy event-stream supervisor (`PaneWatcher` in `src/pane-watcher.ts`) over `rex events -s <sessionId> --json` (one stream for the local session, and one per `(host, sessionId)` of a **Remote Pane** through `rex -S <host> events ...`) that runs while live panes are tracked there or any block subscriber is active, updates the **Pane Registry**, emits UI notifications, and dispatches cooldown-throttled opt-in failure wakes. Block subscribers (`subscribeBlockEvents`) receive every parsed event for their block, a `stream_resumed` event whenever the stream reopens after a reconnect or session reset, and a synthetic `block_closed` for a block that vanished while the stream was down. `recordProbedStatus` applies a probed status exactly like a live one (registry update, toasts, wakes).
 _Avoid_: Poller, event loop
 
 **Status Wait**:
@@ -51,8 +59,16 @@ The in-memory per-pane marker (`PaneReadCursor` in `src/pane-output.ts`, held on
 _Avoid_: Scroll offset, bookmark
 
 **Rex Client**:
-The boundary client (`RexClient` in `src/rex.ts`) wrapping the `rex` CLI behind `RexProcessPort` (`exec` + streaming `spawnEvents`) for pane/block operations, waiting, focusing, renaming, session inspection, server status and action queries, session event streaming, trust-rule queries, drift detection, and atomic `omp-resume.lua` writes.
+The boundary client (`RexClient` in `src/rex.ts`) wrapping the `rex` CLI behind `RexProcessPort` (`exec` + streaming `spawnEvents`) for pane/block operations, waiting, focusing, renaming, session inspection, server status and action queries, session event streaming, trust-rule queries, drift detection, and atomic `omp-resume.lua` writes. Block, session, event, and server calls take an optional `-S <host>` scope; the client also wraps `rex hosts` (list and check), `rex session new`, `rex cp`, `rex open` (an unsupported CLI is reported as `unsupported`), `rex forward ls` and `close`, and the streaming `rex forward open` and `new` processes (`spawnForward`).
 _Avoid_: Rex CLI wrapper, Rex helper
+
+**Managed Forward**:
+A session-scoped port forward supervised by the `ForwardManager` (`createForwardManager` and `ManagedForward` in `src/rex-forwards.ts`): a `rex forward open` or `rex forward new` child process registered as `fwd-N` once it is listening (a printed URL, or the end of its startup or settle window), with the server-side forward IDs it created tracked best-effort. An unexpected exit removes it and notifies the UI. It is closed by `close(id)`, `closeAll()`, `rex_remote` `forward` `close`, `/rex forward close`, and `/rex clean`, and always on `session_shutdown` whatever `closeOwnedOnExit` says; it is never persisted.
+_Avoid_: Background tunnel, port mapping
+
+**Rex Remote**:
+The `rex_remote` tool (`src/rex-remote-tool.ts`, registered alongside `rex_pane` when `REX_BLOCK` is set) with four actions: `hosts` (list and check **Rex Hosts**), `open` (open a URL or path on the Rex client with `rex open`, or start a **Managed Forward** of a tracked pane's listening port or of a host's `url` or `port`), `forward` (`start`, `list`, or `close` **Managed Forwards** and the server's own forwards), and `cp` (`rex cp` between this machine and a host). Host labels, paths, and all CLI output are validated or sanitized before they reach CLI arguments or the UI.
+_Avoid_: Remote shell, SSH tool
 
 **Rex Trust Rule**:
 A `resume.trust.omp` rule (`RexTrustRule` in `src/rex.ts`) in Rex's Lua configuration matching `omp >= 19.3.0`'s native `<abs-omp-path> --restore <session-jsonl>` OSC 7577 reports, launch flags, and (on Rex Server `>= 0.1.0-preview.27`) kept environment variables (`PI_CODING_AGENT_DIR`, `OMP_PROFILE`).
@@ -67,7 +83,7 @@ The paired-marker system-prompt block (`src/rex-context.ts`, `<!-- omp-rex:conte
 _Avoid_: Prompt injection, pane metadata
 
 **Rex Commands**:
-The UI-only `/rex` slash-command surface (`src/rex-commands.ts`: `status`, `panes`, `agents`, `focus`, `watch`, `unwatch`, `clean`, `rule`, `lua`) and argument completions. `focus`, `focus --all`, `watch`, and `unwatch` open an OMP UI picker (`ctx.ui.select`) only when the target is omitted and the UI is available; explicit targets and headless calls behave as before.
+The UI-only `/rex` slash-command surface (`src/rex-commands.ts`: `status`, `panes`, `agents`, `focus`, `watch`, `unwatch`, `clean`, `rule`, `lua`, `hosts`, `open`, `forward`) and argument completions (including tracked panes and the IDs of active **Managed Forwards**). `focus`, `focus --all`, `watch`, `unwatch`, and `open` open an OMP UI picker (`ctx.ui.select`) only when the target is omitted and the UI is available; explicit targets and headless calls behave as before. `open` forwards a tracked pane's first listening port as a **Managed Forward** on the pane's own host (any other target is a URL or path for the Rex client), `clean` closes the owned panes host by host plus every **Managed Forward**, and `focus` runs a **Remote Pane**'s focus on its host.
 _Avoid_: Debug command
 
 **Status Bar**:

@@ -5,13 +5,16 @@ A Rex terminal multiplexer harness integration for [OMP (`oh-my-pi`)](https://gi
 - **Managed companion panes (`rex_pane`):** Let the agent spawn, inspect, read (whole buffer, only new output, or regex-filtered), send input/keys to, wait on (exit, OSC 7501 status, a listening port, or an output pattern, for one pane or several at once), hand off interactive floating TUIs in, and close visible Rex splits, tabs, or floating panes instead of hidden background shells.
 - **Agent Radar & visible `omp` workers (`rex_pane` `agents`/`worker`, `/rex agents`, `/rex focus`):** Scan live OSC 7501 program-status reports across the current session or entire Rex server to surface `blocked` and `error` agents without stealing focus, launch visible `omp` workers in interactive or print mode, and jump to any pane with `/rex focus <target>`.
 - **Event-driven pane watching (`/rex watch`):** Attach existing sibling panes in your Rex session, stream live exit/process/status/port events over `rex events`, notify the UI immediately, inject unread events into the next turn, and optionally auto-wake the agent on failure (`--wake`).
+- **Multi-host panes (`rex_pane` `host`, `session`):** Spawn companion panes and visible `omp` workers, scan agents, and then read, send to, wait on, and close panes on any Rex host configured on your home server (`rex hosts`). Remote panes are tracked and persisted per host and session, and watched over lazy per-session event streams like local ones.
+- **Remote hosts, client open, forwards, and file copy (`rex_remote`):** A second tool with four actions: list and check configured Rex hosts (`hosts`), open a URL or file on your Rex client or forward a pane's listening port to a local URL (`open`), start, list, and close supervised TCP port forwards (`forward`), and copy files or directories to and from a host (`cp`). `/rex hosts`, `/rex open`, and `/rex forward` give you the same reach from the command line.
+- **Managed port forwards:** Forwards started by the agent or `/rex open` are supervised processes tied to your OMP session: `/rex forward close` and `/rex clean` close them, and OMP shutdown always does (whatever `closeOwnedOnExit` says), so none is left running.
 - **Workspace lifecycle:** Automatically renames your Rex pane (or optionally session) from OMP's session title (`autoRename`), injects compact session topology (`REX_BLOCK`, session label, window count, tracked panes, untracked sibling panes), and persists tracked panes across restarts (`omp-rex:panes`).
-- **Interactive `/rex` pickers:** Run `/rex focus`, `/rex focus --all`, `/rex watch`, or `/rex unwatch` without a target in the OMP UI to choose a pane from a list (tracked panes, sibling terminals, or agents across all Rex sessions).
+- **Interactive `/rex` pickers:** Run `/rex focus`, `/rex focus --all`, `/rex watch`, `/rex unwatch`, or `/rex open` without a target in the OMP UI to choose a pane from a list (tracked panes, sibling terminals, or agents across all Rex sessions; `/rex open` lists tracked panes, those with listening ports first).
 - **Live status bar and wake cards:** A compact `rex: N panes · …` indicator in OMP's status line shows tracked pane counts and flags blocked, errored, or working panes (`statusBar`); opt-in failure wakes render as collapsible cards that expand to show the pane's output tail.
 - **Rex Command Palette actions (`/rex lua`):** Generates `~/.config/rex/omp.lua`, which combines the trust rule with Command Palette actions to jump to an agent pane, launch `omp` in a new pane, and send a pane's output tail to an `omp` pane.
 - **`omp >= 19.3.0` trust rule helper (`/rex rule`, `/rex lua` & `/rex status`):** Generates and drift-checks a `resume.trust.omp` rule matching `omp`'s native OSC 7577 Program Resume reports (`<abs-omp-path> --restore <session.jsonl>`), with automatic Rex Server `>= 0.1.0-preview.27` `env` keep-rule detection.
 
-Requires OMP v19.3.0+ (which handles OSC 7577 Program Resume and OSC 7501 Program Status natively) and Rex Server `0.1.0-preview.25` or newer. Outside Rex (`REX_BLOCK` unset), `rex_pane` is not registered and the extension stays inert.
+Requires OMP v19.3.0+ (which handles OSC 7577 Program Resume and OSC 7501 Program Status natively) and Rex Server `0.1.0-preview.25` or newer. Outside Rex (`REX_BLOCK` unset), `rex_pane` and `rex_remote` are not registered and the extension stays inert. Opening a URL or file on the Rex client (`rex open`) needs Rex CLI `0.1.0-preview.27` or newer; older CLIs get an upgrade message, and forwarding a pane port still works.
 
 ## Install
 
@@ -32,7 +35,7 @@ omp -e /path/to/omp-rex
 
 ## Managed Companion Panes (`rex_pane`)
 
-When running inside Rex, `omp-rex` registers a single `rex_pane` tool with nine actions:
+When running inside Rex, `omp-rex` registers a `rex_pane` tool with nine actions (and the `rex_remote` tool described below):
 
 | Action | Allowed targets | What it does |
 | --- | --- | --- |
@@ -64,6 +67,31 @@ Each tracked pane keeps an in-memory read cursor (never persisted across restart
 - `read` with `sinceLastRead: true` returns only lines added since the cursor (`(no new output since last read)` when nothing changed) and says so when the screen was cleared or scrolled past it. The cursor always moves past every new line: when there are more new lines than `lines`, the earlier ones are skipped for good and the banner says how many.
 - `read` with `pattern` and no `sinceLastRead` searches the full buffer and leaves the cursor untouched; with `sinceLastRead: true` it filters only the new lines and advances the cursor.
 
+### Remote hosts (`host` and `session`)
+
+`spawn`, `worker`, and `agents` accept `host`, a label from `rex_remote` `hosts`, to work on that Rex host instead of your OMP session's server. Hosts are configured with `rex hosts`; omp-rex never adds or edits them.
+
+- **Placement:** `session` (a session ID or label on that host; it requires `host`) says where a new pane goes. By default the host's first session is used, and a session named `omp-remote` is created when it has none. A pane on a host defaults to `placement: "window"` and starts in the host's default directory unless `cwd` (a path on that host) is set.
+- **Workers:** a `worker` on a host runs `omp` from that host's `PATH`, never this machine's binary path. It gets this machine's `OMP_PROFILE` and `PI_PROFILE` (when set) through `--env` when the host's Rex Server supports it (`>= 0.1.0-preview.26`; otherwise the result warns), and never `PI_CODING_AGENT_DIR`, which is a path on this machine.
+- **Agents:** `agents` with `host` scans that host's whole server by default; `scope: "session"` with `session` scans just that session.
+- **Tracked like local panes:** a remote pane is an `owned` companion pane like any other, so `list`, `read`, `send`, `wait`, and `close` follow it to its own host and session without a `host` argument. `handoff` always runs in your local session and rejects `host` and `session`.
+- **Persistence and events:** remote panes are saved in `omp-rex:panes` with their host and session. When a session starts, each host and session is listed concurrently, and a pane is dropped only when its host lists that session's blocks and the pane is gone. A host that does not answer keeps its panes tracked (OMP warns which host), and the watcher reconciles them once its event stream connects. The watcher opens one event stream per host and session, and only while a live pane there (or a status wait) needs it.
+
+## Remote Hosts, Client Open, Forwards, and File Copy (`rex_remote`)
+
+When running inside Rex, `omp-rex` also registers `rex_remote`, a tool with four actions that reach beyond your own session:
+
+| Action | What it does |
+| --- | --- |
+| `hosts` | Lists the Rex home server and the hosts configured on it. `check: true` also tests whether each host is reachable; `host` narrows the list to one label. |
+| `open` | Opens a `url` or `path` on the Rex client (`rex open`; needs Rex CLI `>= 0.1.0-preview.27`, older CLIs get an upgrade hint). With `target` (a tracked pane) it forwards that pane's listening port (its first one, or `port`) on the pane's own host to a local URL and opens it; with `host` plus `url` or `port` it does the same for that host's service. `bind`, `localPort`, and `urlOnly` (only print the local URL) tune the forward. |
+| `forward` | `op: "start"` runs a supervised forward: a `-L`/`-R` tunnel (`local`/`remote` specs) or an open-style forward of a pane `target`, a `url`, or a `port`. `op: "list"` shows the managed forwards plus the server's own. `op: "close"` closes one managed forward (`forwardId`), every managed forward (`all: true`), or the server's orphaned ones (`orphaned: true`). `host` and `session` scope a forward to a host and session. |
+| `cp` | Copies files or directories between this machine and a host with `rex cp`: `direction` (`"to-host"` or `"from-host"`), `source`, `destination`, `recursive`, and an optional `session`. Paths are validated, and a local path with a `:` before its first `/` is refused because `rex cp` would read it as `host:path`. |
+
+### Managed forwards
+
+Every forward the agent starts (and every `/rex open <pane>`) is a managed forward: a supervised `rex forward open` or `rex forward new` process that omp-rex registers as `fwd-N` once it is listening, and drops, with a notification, if it later exits. Managed forwards belong to your live OMP session and are not persisted across restarts. `rex_remote` `forward` `close`, `/rex forward close`, and `/rex clean` close them (and the server-side forward each one created); OMP shutdown always closes them, even with `closeOwnedOnExit: false`, bounded by a short timeout so an unresponsive host cannot stall exit.
+
 ## Watching Existing Panes (`/rex watch`)
 
 Run `/rex panes` to see tracked panes and untracked sibling terminal blocks in your current Rex session, then attach one:
@@ -78,17 +106,20 @@ Run `/rex panes` to see tracked panes and untracked sibling terminal blocks in y
 
 ## Commands
 
-All `/rex` commands notify the UI only and are never written to the conversation transcript. Tab completion is supported for subcommands, flags, and watched panes.
+All `/rex` commands notify the UI only and are never written to the conversation transcript. Tab completion is supported for subcommands, flags, tracked and watched panes, and managed forward IDs.
 
 | Command | What it does |
 | --- | --- |
-| `/rex` or `/rex status` | Shows `REX_BLOCK`, Rex session ID, Rex server version, watcher state, tracked pane counts, config summary (including `statusBar`), `resume.trust.omp` rule + kept env + drift check, whether the `omp_*` Command Palette actions are loaded in Rex, and live Rex server resume trust status. |
+| `/rex` or `/rex status` | Shows `REX_BLOCK`, Rex session ID, Rex server version, watcher state, tracked pane counts (and how many run on each remote host), the managed port forward count, config summary (including `statusBar`), `resume.trust.omp` rule + kept env + drift check, whether the `omp_*` Command Palette actions are loaded in Rex, and live Rex server resume trust status. |
 | `/rex panes` | Lists tracked owned/watched panes and untracked sibling terminal blocks in the current Rex session. |
 | `/rex agents [--all] [--blocked] [--self]` | Scans agents reporting OSC 7501 status in the current session (or across all Rex sessions with `--all`), optionally filtered to `--blocked` or including the current pane (`--self`). Warns when any agent is `blocked` or `error` without stealing focus. |
-| `/rex focus [<target>\|--all]` | Focuses a tracked pane, or any Rex block by label, short ID, or full ID: the current session is searched first, then the other sessions (so IDs shown by `/rex agents --all` work). With no target in the OMP UI it opens a picker over tracked panes and untracked sibling terminals; `--all` opens a picker over agents and panes across every Rex session. Without the OMP UI, pass a target. |
+| `/rex focus [<target>\|--all]` | Focuses a tracked pane, or any Rex block by label, short ID, or full ID: the current session is searched first, then the other sessions (so IDs shown by `/rex agents --all` work). A tracked pane on a remote host is focused on that host. With no target in the OMP UI it opens a picker over tracked panes and untracked sibling terminals; `--all` opens a picker over agents and panes across every Rex session. Without the OMP UI, pass a target. |
 | `/rex watch [<target>] [--writable\|--readonly] [--wake\|--no-wake]` | Attaches a sibling terminal block, updates flags on an already-watched pane, or toggles `--wake`/`--no-wake` on an owned pane. Omitted flags preserve existing settings. With no target in the OMP UI it opens a picker over untracked sibling terminals (or over watched panes when none are untracked) and applies the flags to the pick. |
 | `/rex unwatch [<target>]` | Detaches a watched pane without closing it. With no target in the OMP UI it opens a picker over watched panes. |
-| `/rex clean` | Closes all live **owned** companion panes while leaving watched panes untouched. |
+| `/rex clean` | Closes all live **owned** companion panes (one close per Rex host; a host that fails to close keeps its panes tracked) and all managed port forwards, while leaving watched panes untouched. |
+| `/rex hosts [--check]` | Lists the Rex home server and the hosts configured on it; `--check` also tests whether each host is reachable. |
+| `/rex open [<target>] [--url-only]` | With a tracked pane (label, short ID, or block ID) it forwards the pane's first listening port on the pane's own host and opens the local URL on your Rex client as a managed forward; `--url-only` only prints the URL. Any other target is a URL or file path for the Rex client to open (`rex open`; needs Rex CLI `>= 0.1.0-preview.27`). With no target in the OMP UI it opens a picker over tracked panes, those with listening ports first. |
+| `/rex forward [ls\|close [<id>\|--all\|--orphaned]]` | `ls` (the default) lists managed forwards and the local Rex server's forwards. `close <id>` closes a managed forward (by its `fwd-N` ID or its local server forward ID), or else a server forward; `close --all` closes every managed forward and every forward in this Rex session; `close --orphaned` closes this session's orphaned server forwards. |
 | `/rex rule [full\|minimal] [--write] [--env\|--no-env]` | Prints or atomically writes (`0600`) `~/.config/rex/omp-resume.lua` for `omp >= 19.3.0`. Automatically includes `PI_CODING_AGENT_DIR` / `OMP_PROFILE` env keep rules on Rex Server `>= 0.1.0-preview.27` (or override with `--env` / `--no-env`). |
 | `/rex lua [full\|minimal] [--write] [--env\|--no-env] [--no-actions]` | Prints or atomically writes (`0600`) `~/.config/rex/omp.lua`: the same trust rule as `/rex rule` plus the Rex Command Palette actions below (`--no-actions` emits the rule only). Env keep-rule detection works like `/rex rule`. |
 
@@ -158,7 +189,7 @@ Optional config at `~/.omp/agent/omp-rex/config.json` (or `$PI_CODING_AGENT_DIR/
 | Field | Default | Description |
 | --- | --- | --- |
 | `sessionContext` | `true` | Injects `REX_BLOCK`, session topology, tracked panes, untracked siblings, and unread pane events into interactive turns. |
-| `closeOwnedOnExit` | `false` | When `true`, closes live `owned` companion panes on clean OMP shutdown (never closes watched panes). |
+| `closeOwnedOnExit` | `false` | When `true`, closes live `owned` companion panes on clean OMP shutdown, on every Rex host (never closes watched panes). Managed port forwards are always closed on shutdown. |
 | `defaultPlacement` | `"split-right"` | Default placement for `rex_pane` `spawn` and `worker`: `split-right`, `split-below`, `split-left`, `split-above`, `window`, or `float`. |
 | `captureMaxLines` | `200` | Default trailing line limit for `rex_pane` `read`/`handoff`/`wait`/`worker` (clamped `1..2000`). |
 | `wakeCooldownMs` | `3000` | Per-pane minimum interval in ms between opt-in failure wake messages (clamped `0..300000`). |

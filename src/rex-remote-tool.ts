@@ -417,7 +417,7 @@ async function handleCp(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSignal)
  * itself (an IPv6 one in brackets, without its zone), or loopback for a wildcard or anything that is
  * not an IP address.
  */
-function forwardTargetHost(address: string): string {
+export function forwardTargetHost(address: string): string {
 	const host = address.trim().replace(/^\[(.*)\]$/, "$1").replace(/%.*$/, "");
 	if (WILDCARD_ADDRESS_RE.test(host)) return "127.0.0.1";
 	const family = isIP(host);

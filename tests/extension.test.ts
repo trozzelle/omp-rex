@@ -8,12 +8,14 @@ import {
 	type OmpExtensionApi,
 	type OmpExtensionContext,
 } from "../extensions/index.ts";
-import { DEFAULT_CONFIG } from "../src/config.ts";
+import { DEFAULT_CONFIG, type OmpRexConfig } from "../src/config.ts";
 import { PANES_ENTRY_TYPE } from "../src/pane-registry.ts";
 import { REX_CONTEXT_MARKER } from "../src/rex-context.ts";
 import type { RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
+import type { RexRemoteToolDefinition } from "../src/rex-remote-tool.ts";
 import type { RexUiComponent, RexUiTheme } from "../src/rex-ui.ts";
-import { createMemoryRexProcessAdapter } from "./adapters.ts";
+import type { ProcessExecResult } from "../src/rex.ts";
+import { createMemoryRexProcessAdapter, type MemoryRexProcessAdapter } from "./adapters.ts";
 import { blockClosedLine, blockEventLine, flushAsync } from "./helpers.ts";
 function createFakePi() {
 	const handlers = new Map<string, (event: unknown, ctx: OmpExtensionContext) => unknown>();
@@ -26,6 +28,7 @@ function createFakePi() {
 		}
 	>();
 	const tools = new Map<string, RexPaneToolDefinition>();
+	const remoteTools = new Map<string, RexRemoteToolDefinition>();
 	const appended: Array<{ customType: string; data: unknown }> = [];
 	const sentMessages: Array<{ msg: unknown; opts: unknown }> = [];
 	const renderers = new Map<
@@ -45,7 +48,8 @@ function createFakePi() {
 			commands.set(name, def);
 		},
 		registerTool(tool) {
-			tools.set(tool.name, tool);
+			if (tool.name === "rex_remote") remoteTools.set(tool.name, tool);
+			else tools.set(tool.name, tool);
 		},
 		appendEntry(customType, data) {
 			appended.push({ customType, data });
@@ -58,7 +62,7 @@ function createFakePi() {
 		},
 	};
 
-	return { pi, handlers, commands, tools, appended, sentMessages, renderers };
+	return { pi, handlers, commands, tools, remoteTools, appended, sentMessages, renderers };
 }
 
 describe("omp-rex v2 extension integration", () => {
@@ -2476,5 +2480,431 @@ describe("omp-rex /rex interactive and lua wiring", () => {
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
+	});
+});
+
+// -- Multi-host panes, rex_remote, managed forwards, and their cleanup --
+
+const GPU = "gpu-box";
+const GPU_SESSION = "session:r1";
+const LIVE = "block:01a2-live01";
+const REM1 = "block:01a2-rem001";
+const REM2 = "block:01a2-rem002";
+const FAR1 = "block:01a2-far001";
+
+interface HostCall {
+	/** The Rex host the call is scoped to with `-S`; undefined for the local server. */
+	readonly server: string | undefined;
+	/** The arguments without a leading `-S <host>`. */
+	readonly args: readonly string[];
+	readonly signal: AbortSignal | undefined;
+}
+
+interface MultiHostProcOptions {
+	/** What `block ls` lists per host (the empty key is the local session); a host without an entry does not answer. */
+	readonly blocks?: Record<string, readonly unknown[]>;
+	/** Runs before every reply, so a test can hold one back. */
+	readonly before?: (call: HostCall) => Promise<void> | void;
+	/** Replies ahead of the defaults; undefined falls through to them. */
+	readonly reply?: (call: HostCall) => ProcessExecResult | undefined;
+}
+
+/** A `rex` process for a local session with a self block, plus whatever remote hosts a test configures. */
+function createMultiHostProc(options: MultiHostProcOptions = {}): MemoryRexProcessAdapter {
+	let spawned = 0;
+	return createMemoryRexProcessAdapter({
+		exec: async (_bin, args, _timeoutMs, signal) => {
+			const server = args[0] === "-S" ? args[1] : undefined;
+			const call: HostCall = { server, args: server === undefined ? args : args.slice(2), signal };
+			await options.before?.(call);
+			const custom = options.reply?.(call);
+			if (custom) return custom;
+			const [first, second] = call.args;
+			if (first === "block" && second === "inspect") {
+				return {
+					ok: true,
+					stdout: JSON.stringify({ session_id: "session:s1", block: terminal(SELF, "omp") }),
+				};
+			}
+			if (first === "session" && second === "inspect") {
+				return {
+					ok: true,
+					stdout: JSON.stringify({ session_id: "session:s1", label: "work", windows: [{}] }),
+				};
+			}
+			if (first === "block" && second === "ls") {
+				const listed = options.blocks?.[server ?? ""];
+				return listed
+					? { ok: true, stdout: JSON.stringify({ blocks: listed }) }
+					: { ok: false, error: "rex_server_unavailable" };
+			}
+			if (first === "split") {
+				spawned++;
+				const blockId = `block:01a2-new${String(spawned).padStart(3, "0")}`;
+				return { ok: true, stdout: JSON.stringify({ block_ids: [blockId] }) };
+			}
+			if (first === "block" && second === "call" && call.args[4] === "process") {
+				return { ok: true, stdout: JSON.stringify({ foreground: null, last_exit: null }) };
+			}
+			if (first === "block" && second === "call" && call.args[4] === "ports") {
+				return { ok: true, stdout: JSON.stringify({ status: "ok", ports: [] }) };
+			}
+			return { ok: true, stdout: "{}" };
+		},
+	});
+}
+
+function multiHostSetup(options: MultiHostProcOptions & { config?: Partial<OmpRexConfig> } = {}) {
+	const fake = createFakePi();
+	const proc = createMultiHostProc(options);
+	createOmpRexExtension({
+		config: { ...DEFAULT_CONFIG, autoRename: "off", ...options.config },
+		env: { REX_BLOCK: SELF },
+		argv: ["omp", "cli.ts"],
+		rexProcess: proc,
+	})(fake.pi);
+	return { fake, proc };
+}
+
+/** Holds back `gpu-box`'s block listing until `release()`; `held` settles once that listing is in flight. */
+function holdGpuListing() {
+	const held = Promise.withResolvers<void>();
+	const open = Promise.withResolvers<void>();
+	return {
+		held: held.promise,
+		release: open.resolve,
+		before: async ({ server, args }: HostCall) => {
+			if (server === GPU && args[0] === "block" && args[1] === "ls") {
+				held.resolve();
+				await open.promise;
+			}
+		},
+	};
+}
+
+/** Stays pending until `signal` aborts, like a Rex call that hangs. */
+function pendingUntilAborted(signal: AbortSignal | undefined): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	signal?.addEventListener("abort", () => resolve(), { once: true });
+	return promise;
+}
+
+function persistedPane(blockId: string, extra: Record<string, unknown> = {}) {
+	return {
+		blockId,
+		label: blockId.slice(-6),
+		role: "owned",
+		writable: true,
+		wakeOnFail: false,
+		placement: "split-right",
+		createdAt: 1,
+		...extra,
+	};
+}
+
+const remotePane = (blockId: string, host: string, sessionId: string, extra: Record<string, unknown> = {}) =>
+	persistedPane(blockId, { host, sessionId, ...extra });
+
+function sessionWithPanes(panes: readonly unknown[]): OmpExtensionContext["sessionManager"] {
+	return {
+		getBranch: () => [
+			{ type: "custom", customType: PANES_ENTRY_TYPE, data: { version: 1, sessionId: "session:s1", panes } },
+		],
+	};
+}
+
+interface PersistedSnapshot {
+	readonly panes: ReadonlyArray<{ readonly blockId: string; readonly host?: string; readonly sessionId?: string }>;
+}
+
+const snapshotOf = (entry: { readonly data: unknown } | undefined) => entry?.data as PersistedSnapshot;
+const idsOf = (snapshot: PersistedSnapshot) => snapshot.panes.map((pane) => pane.blockId).sort();
+const argsOf = (proc: MemoryRexProcessAdapter) => proc.calls.map((call) => [...call.args]);
+
+/** Starts a `forward open` on `gpu-box` through rex_remote and settles its startup with a printed URL. */
+async function startGpuForward(tool: RexRemoteToolDefinition, proc: MemoryRexProcessAdapter) {
+	const pending = tool.execute("fw", { action: "forward", op: "start", host: GPU, url: "http://127.0.0.1:3000" });
+	await flushAsync();
+	const stream = proc.eventStreams.find((s) => s.args.includes("forward"));
+	if (!stream) throw new Error("no forward process was spawned");
+	stream.emitLine("Forwarding http://127.0.0.1:54000");
+	await pending;
+	return stream;
+}
+
+describe("omp-rex rex_remote registration", () => {
+	test("registers rex_pane and rex_remote inside Rex, and neither outside it", () => {
+		const inside = createFakePi();
+		createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: SELF },
+			argv: ["omp", "cli.ts"],
+			rexProcess: createMultiHostProc(),
+		})(inside.pi);
+		expect([...inside.tools.keys()]).toEqual(["rex_pane"]);
+		expect([...inside.remoteTools.keys()]).toEqual(["rex_remote"]);
+
+		const outside = createFakePi();
+		createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: {},
+			argv: ["omp", "cli.ts"],
+			rexProcess: createMultiHostProc(),
+		})(outside.pi);
+		expect(outside.tools.size + outside.remoteTools.size).toBe(0);
+		expect(outside.commands.has("rex")).toBe(true);
+	});
+});
+
+describe("omp-rex remote pane reconciliation", () => {
+	test("restores persisted remote panes per host and session, prunes only what a host lists as gone, and persists once", async () => {
+		const blocks: Record<string, readonly unknown[]> = {
+			"": [terminal(SELF, "omp"), terminal(LIVE, "dev")],
+			[GPU]: [terminal(REM1, "remote-dev")],
+		};
+		const { fake, proc } = multiHostSetup({ blocks });
+		const ui = createUiCtx();
+		ui.ctx.sessionManager = sessionWithPanes([
+			persistedPane(LIVE, { label: "dev" }),
+			persistedPane("block:01a2-dead99"),
+			remotePane(REM1, GPU, GPU_SESSION, { label: "remote-dev" }),
+			remotePane(REM2, GPU, GPU_SESSION),
+			remotePane(FAR1, "far-host", "session:f1"),
+		]);
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+
+		const calls = argsOf(proc);
+		expect(calls).toContainEqual(["-S", GPU, "block", "ls", "-s", GPU_SESSION, "--json", "--short=false"]);
+		expect(calls).toContainEqual(["-S", "far-host", "block", "ls", "-s", "session:f1", "--json", "--short=false"]);
+		expect(calls).toContainEqual(["-S", GPU, "block", "call", "-b", REM1, "process"]);
+		expect(calls.some((c) => c.includes(FAR1) && c.includes("call"))).toBe(false);
+
+		// One snapshot, holding every pane that was not definitively gone.
+		expect(fake.appended).toHaveLength(1);
+		const snapshot = snapshotOf(fake.appended[0]);
+		expect(idsOf(snapshot)).toEqual([LIVE, REM1, FAR1].sort());
+		expect(snapshot.panes.find((p) => p.blockId === REM1)).toMatchObject({ host: GPU, sessionId: GPU_SESSION });
+		expect(snapshot.panes.find((p) => p.blockId === FAR1)).toMatchObject({
+			host: "far-host",
+			sessionId: "session:f1",
+		});
+		expect(snapshot.panes.find((p) => p.blockId === LIVE)).not.toHaveProperty("host");
+		expect(ui.notes).toContainEqual({
+			level: "warning",
+			msg: "Rex host far-host did not answer; keeping 1 tracked pane on it.",
+		});
+
+		const listed = (await fake.tools.get("rex_pane")!.execute("l1", { action: "list" })).content[0].text;
+		expect(listed).toContain("remote-dev [rem001]");
+		expect(listed).toContain("host=gpu-box");
+		expect(listed).toContain("[far001]");
+		expect(listed).toContain("host=far-host");
+		expect(listed).toContain("dev [live01]");
+		expect(listed).not.toContain("dead99");
+		expect(listed).not.toContain("rem002");
+
+		const streams = proc.eventStreams.map((s) => s.args.join(" "));
+		expect(streams).toContain("events -s session:s1 --json");
+		expect(streams).toContain(`-S ${GPU} events -s ${GPU_SESSION} --json`);
+		expect(streams).toContain("-S far-host events -s session:f1 --json");
+
+		// far-host answers again and no longer has its pane: that listing is definitive.
+		blocks["far-host"] = [];
+		const next = createUiCtx();
+		next.ctx.sessionManager = { getBranch: () => [{ type: "custom", customType: PANES_ENTRY_TYPE, data: snapshot }] };
+		await fake.handlers.get("session_start")?.({}, next.ctx);
+		expect(next.notes).toEqual([]);
+		expect(fake.appended).toHaveLength(2);
+		expect(idsOf(snapshotOf(fake.appended[1]))).toEqual([LIVE, REM1].sort());
+		const after = (await fake.tools.get("rex_pane")!.execute("l2", { action: "list" })).content[0].text;
+		expect(after).not.toContain("far001");
+		expect(after).toContain("remote-dev [rem001]");
+	});
+
+	test("a snapshot taken while a remote host is still being asked keeps its persisted panes", async () => {
+		const gpu = holdGpuListing();
+		const { fake } = multiHostSetup({
+			blocks: { "": [terminal(SELF, "omp")], [GPU]: [terminal(REM1, "remote-dev")] },
+			before: gpu.before,
+		});
+		const ui = createUiCtx();
+		ui.ctx.sessionManager = sessionWithPanes([remotePane(REM1, GPU, GPU_SESSION, { label: "remote-dev" })]);
+		const started = fake.handlers.get("session_start")?.({}, ui.ctx);
+		await gpu.held;
+
+		// A tool call lands while the host has not answered yet: its snapshot must still carry the remote pane.
+		const tool = fake.tools.get("rex_pane")!;
+		await tool.execute("sp1", { action: "spawn", command: ["bun", "dev"], label: "dev" }, undefined, undefined, {
+			cwd: "/repo",
+		});
+		const during = snapshotOf(fake.appended.at(-1));
+		expect(idsOf(during)).toEqual([REM1, "block:01a2-new001"].sort());
+		expect(during.panes.find((p) => p.blockId === REM1)).toMatchObject({ host: GPU, sessionId: GPU_SESSION });
+
+		gpu.release();
+		await started;
+		expect((await tool.execute("l1", { action: "list" })).content[0].text).toContain("remote-dev [rem001]");
+		await tool.execute("sp2", { action: "spawn", command: ["bun", "test"], label: "api" }, undefined, undefined, {
+			cwd: "/repo",
+		});
+		// Now tracked in the registry, the remote pane is persisted once, not twice.
+		expect(idsOf(snapshotOf(fake.appended.at(-1)))).toEqual(
+			[REM1, "block:01a2-new001", "block:01a2-new002"].sort(),
+		);
+	});
+
+	test("a superseded reconcile never restores its remote panes into the newer session", async () => {
+		const gpu = holdGpuListing();
+		const { fake } = multiHostSetup({
+			blocks: {
+				"": [terminal(SELF, "omp"), terminal("block:01a2-sib200", "logs")],
+				[GPU]: [terminal(REM1, "remote-dev")],
+			},
+			before: gpu.before,
+		});
+		const first = createUiCtx();
+		first.ctx.sessionManager = sessionWithPanes([remotePane(REM1, GPU, GPU_SESSION, { label: "remote-dev" })]);
+		const started = fake.handlers.get("session_start")?.({}, first.ctx);
+		await gpu.held;
+
+		await fake.handlers.get("session_switch")?.({}, createUiCtx().ctx);
+		gpu.release();
+		await started;
+
+		const tool = fake.tools.get("rex_pane")!;
+		expect((await tool.execute("l1", { action: "list" })).content[0].text).toContain("No tracked Rex panes.");
+		// Neither the registry nor later snapshots carry the superseded session's remote pane.
+		await fake.commands.get("rex")!.handler("watch sib200", createUiCtx().ctx);
+		expect(idsOf(snapshotOf(fake.appended.at(-1)))).toEqual(["block:01a2-sib200"]);
+	});
+});
+
+describe("omp-rex shutdown cleanup of forwards and host-grouped panes", () => {
+	const shutdownBlocks = {
+		"": [terminal(SELF, "omp"), terminal(LIVE, "dev")],
+		[GPU]: [terminal(REM1, "remote-dev")],
+	};
+
+	/** The remote server reports a forward only once the `forward open` process has been started. */
+	function forwardAppearsOnGpu(forwardListings: { count: number }) {
+		return ({ server, args }: HostCall): ProcessExecResult | undefined => {
+			if (server !== GPU || args[0] !== "forward" || args[1] !== "ls") return undefined;
+			forwardListings.count++;
+			const forwards = forwardListings.count === 1 ? [] : [{ block_id: "fwd-srv-1", state: "active" }];
+			return { ok: true, stdout: JSON.stringify({ forwards }) };
+		};
+	}
+
+	test("closes managed forwards on shutdown whatever closeOwnedOnExit says, and owned panes host by host only when asked", async () => {
+		for (const closeOwnedOnExit of [false, true]) {
+			const { fake, proc } = multiHostSetup({
+				config: { closeOwnedOnExit },
+				blocks: shutdownBlocks,
+				reply: forwardAppearsOnGpu({ count: 0 }),
+			});
+			const ui = createUiCtx();
+			ui.ctx.sessionManager = sessionWithPanes([
+				persistedPane(LIVE, { label: "dev" }),
+				remotePane(REM1, GPU, GPU_SESSION, { label: "remote-dev" }),
+			]);
+			await fake.handlers.get("session_start")?.({}, ui.ctx);
+			const stream = await startGpuForward(fake.remoteTools.get("rex_remote")!, proc);
+			const before = proc.calls.length;
+
+			await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+
+			expect(stream.killed).toBe(true);
+			const after = proc.calls.slice(before);
+			expect(after.map((c) => [...c.args])).toContainEqual(["-S", GPU, "forward", "close", "--", "fwd-srv-1"]);
+			const closes = after.filter((c) => c.args.includes("block") && c.args.includes("close"));
+			if (closeOwnedOnExit) {
+				expect(closes.map((c) => [...c.args])).toEqual([
+					["block", "close", LIVE],
+					["-S", GPU, "block", "close", REM1],
+				]);
+				expect(closes.every((c) => c.timeoutMs === 1500)).toBe(true);
+			} else {
+				expect(closes).toEqual([]);
+			}
+			expect(proc.eventStreams.every((s) => s.killed)).toBe(true);
+		}
+	});
+
+	test("a forward whose server cleanup hangs delays shutdown by no more than the close timeout and never blocks pane cleanup", async () => {
+		const { fake, proc } = multiHostSetup({
+			config: { closeOwnedOnExit: true },
+			blocks: shutdownBlocks,
+			reply: forwardAppearsOnGpu({ count: 0 }),
+			before: ({ args, signal }) =>
+				args[0] === "forward" && args[1] === "close" ? pendingUntilAborted(signal) : undefined,
+		});
+		const ui = createUiCtx();
+		ui.ctx.sessionManager = sessionWithPanes([
+			persistedPane(LIVE, { label: "dev" }),
+			remotePane(REM1, GPU, GPU_SESSION, { label: "remote-dev" }),
+		]);
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		const stream = await startGpuForward(fake.remoteTools.get("rex_remote")!, proc);
+
+		const startedAt = performance.now();
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+		expect(performance.now() - startedAt).toBeLessThan(4000);
+		expect(stream.killed).toBe(true);
+		expect(argsOf(proc)).toContainEqual(["block", "close", LIVE]);
+		expect(argsOf(proc)).toContainEqual(["-S", GPU, "block", "close", REM1]);
+	});
+});
+
+describe("omp-rex /rex forward commands share the tools' forward manager", () => {
+	test("/rex open forwards a pane port; the tool, status, completions, and /rex clean all see that forward", async () => {
+		const { fake, proc } = multiHostSetup({
+			blocks: { "": [terminal(SELF, "omp"), terminal(LIVE, "dev")] },
+			reply: ({ server, args }) =>
+				server === undefined && args[0] === "block" && args[1] === "call" && args[4] === "ports"
+					? {
+							ok: true,
+							stdout: JSON.stringify({
+								status: "ok",
+								ports: [{ address: "127.0.0.1", port: 3000, protocol: "tcp" }],
+							}),
+						}
+					: undefined,
+		});
+		const ui = createUiCtx();
+		ui.ctx.sessionManager = sessionWithPanes([persistedPane(LIVE, { label: "dev" })]);
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		const rexCmd = fake.commands.get("rex")!;
+
+		const opening = rexCmd.handler("open dev", ui.ctx);
+		await flushAsync();
+		const stream = proc.eventStreams.find((s) => s.args.includes("forward"));
+		if (!stream) throw new Error("no forward process was spawned");
+		expect(stream.args).toEqual(["forward", "open", "-s", "session:s1", "--", "http://127.0.0.1:3000"]);
+		stream.emitLine("http://127.0.0.1:54000");
+		await opening;
+		expect(ui.notes.at(-1)?.level).toBe("info");
+		expect(ui.notes.at(-1)?.msg).toContain(
+			"Started port forward fwd-1 [open] http://127.0.0.1:3000 -> http://127.0.0.1:54000 (session: session:s1, pane: block:01a2-live01)",
+		);
+
+		const listed = await fake.remoteTools.get("rex_remote")!.execute("fl", { action: "forward", op: "list" });
+		expect(listed.content[0].text).toContain("Managed forwards (1):");
+		await rexCmd.handler("status", ui.ctx);
+		expect(ui.notes.at(-1)?.msg).toContain("Managed forwards: 1");
+		expect(rexCmd.getArgumentCompletions?.("forward close ")?.map((c) => c.value)).toEqual([
+			"forward close --all",
+			"forward close --orphaned",
+			"forward close fwd-1",
+		]);
+
+		await rexCmd.handler("clean", ui.ctx);
+		expect(ui.notes.at(-1)?.msg).toContain("Closed 1 owned companion pane and 1 managed port forward");
+		expect(stream.killed).toBe(true);
+		await rexCmd.handler("forward", ui.ctx);
+		expect(ui.notes.at(-1)?.msg).toContain("No managed forwards.");
+		expect(rexCmd.getArgumentCompletions?.("forward close ")?.map((c) => c.value)).toEqual([
+			"forward close --all",
+			"forward close --orphaned",
+		]);
 	});
 });
