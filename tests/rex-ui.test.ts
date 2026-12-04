@@ -1,0 +1,440 @@
+import { describe, expect, test } from "bun:test";
+import type { PaneEntry } from "../src/pane-registry.ts";
+import type { AgentRadarEntry } from "../src/rex-agents.ts";
+import {
+	buildFocusPickerItems,
+	buildServerFocusPickerItems,
+	buildUnwatchPickerItems,
+	buildWatchPickerItems,
+	formatRexStatusBar,
+	renderPaneEventCard,
+	type RexUiTheme,
+} from "../src/rex-ui.ts";
+import { REX_TERMINAL_CREATOR, type RexBlockInfo, type RexProgramStatus } from "../src/rex.ts";
+
+function pane(blockId: string, overrides: Partial<PaneEntry> = {}): PaneEntry {
+	return {
+		blockId,
+		label: blockId.slice(-6),
+		role: "owned",
+		writable: false,
+		wakeOnFail: false,
+		placement: "split-right",
+		createdAt: 1,
+		state: "running",
+		ports: [],
+		unreadEvents: [],
+		...overrides,
+	};
+}
+
+function withStatus(blockId: string, state: string, overrides: Partial<PaneEntry> = {}): PaneEntry {
+	return pane(blockId, { programStatus: { state }, ...overrides });
+}
+
+function sibling(blockId: string, label = blockId.slice(-6)): RexBlockInfo {
+	return {
+		blockId,
+		label,
+		creatorName: REX_TERMINAL_CREATOR,
+		flavor: "terminal",
+		placement: "tiled",
+	};
+}
+
+function agent(
+	blockId: string,
+	state: AgentRadarEntry["state"],
+	status: Partial<RexProgramStatus> = {},
+	overrides: Partial<AgentRadarEntry> = {},
+): AgentRadarEntry {
+	return {
+		sessionId: "session:s1",
+		sessionLabel: "main",
+		blockId,
+		label: blockId.slice(-6),
+		isSelf: false,
+		trackedRole: null,
+		state,
+		status: { state, ...status },
+		...overrides,
+	};
+}
+
+const markerTheme: RexUiTheme = { fg: (color, text) => `<${color}>${text}</${color}>` };
+
+describe("formatRexStatusBar", () => {
+	test("returns undefined when no panes are tracked, regardless of watcher status", () => {
+		expect(formatRexStatusBar([], "idle")).toBeUndefined();
+		expect(formatRexStatusBar([], "reconnecting", markerTheme)).toBeUndefined();
+	});
+
+	test("calm count is dim and pluralises", () => {
+		expect(formatRexStatusBar([pane("block:a1")], "running")).toBe("rex: 1 pane");
+		expect(formatRexStatusBar([pane("block:a1"), pane("block:a2")], "running", markerTheme)).toBe(
+			"<dim>rex: 2 panes</dim>",
+		);
+	});
+
+	test("working is accent", () => {
+		const entries = [withStatus("block:a1", "working"), withStatus("block:a2", "WORKING"), pane("block:a3")];
+		expect(formatRexStatusBar(entries, "running", markerTheme)).toBe(
+			"<accent>rex: 3 panes · 2 working</accent>",
+		);
+	});
+
+	test("reconnecting is a warning that outranks calm but not working", () => {
+		expect(formatRexStatusBar([pane("block:a1")], "reconnecting", markerTheme)).toBe(
+			"<warning>rex: 1 pane (reconnecting)</warning>",
+		);
+		expect(formatRexStatusBar([withStatus("block:a1", "working")], "reconnecting")).toBe(
+			"rex: 1 pane · 1 working",
+		);
+	});
+
+	test("error status and non-zero exits count as errors; clean exits do not", () => {
+		const entries = [
+			withStatus("block:a1", "error"),
+			pane("block:a2", { state: "exited", lastExit: { exitCode: 3, at: 1 } }),
+			pane("block:a3", { state: "exited", lastExit: { exitCode: 0, at: 1 } }),
+			withStatus("block:a4", "working"),
+		];
+		expect(formatRexStatusBar(entries, "running", markerTheme)).toBe(
+			"<error>rex: 4 panes · 2 errors</error>",
+		);
+		expect(
+			formatRexStatusBar([pane("block:a2", { state: "exited", lastExit: { exitCode: 3, at: 1 } })], "idle"),
+		).toBe("rex: 1 pane · 1 error");
+		expect(
+			formatRexStatusBar([pane("block:a3", { state: "exited", lastExit: { exitCode: 0, at: 1 } })], "idle"),
+		).toBe("rex: 1 pane");
+	});
+
+	test("blocked outranks error and working", () => {
+		const entries = [
+			withStatus("block:a1", "blocked"),
+			withStatus("block:a2", "error"),
+			withStatus("block:a3", "working"),
+		];
+		expect(formatRexStatusBar(entries, "reconnecting", markerTheme)).toBe(
+			"<warning>rex: 3 panes · 1 blocked!</warning>",
+		);
+	});
+
+	test("unknown or missing program status is calm", () => {
+		const entries = [withStatus("block:a1", "mystery"), pane("block:a2", { programStatus: null })];
+		expect(formatRexStatusBar(entries, "running")).toBe("rex: 2 panes");
+	});
+
+	test("a theme without fg falls back to plain text", () => {
+		expect(formatRexStatusBar([pane("block:a1")], "idle", {})).toBe("rex: 1 pane");
+	});
+});
+
+describe("renderPaneEventCard", () => {
+	const base = {
+		blockId: "block:01a2-abc123",
+		label: "tests",
+		role: "owned",
+		reason: "exited with code 1",
+	} as const;
+
+	test("returns undefined for malformed details", () => {
+		expect(renderPaneEventCard(undefined, false)).toBeUndefined();
+		expect(renderPaneEventCard(null, true)).toBeUndefined();
+		expect(renderPaneEventCard("text", false)).toBeUndefined();
+		expect(renderPaneEventCard({ ...base, blockId: 7 }, false)).toBeUndefined();
+		expect(renderPaneEventCard({ ...base, label: undefined }, false)).toBeUndefined();
+		expect(renderPaneEventCard({ blockId: "b", label: "l" }, false)).toBeUndefined();
+	});
+
+	test("collapsed card is one line with icon, role, label, short id, reason, and expand hint", () => {
+		const lines = renderPaneEventCard({ ...base, tail: "FAIL x\n" }, false)?.render(200);
+		expect(lines).toEqual([
+			'⚠ Rex companion pane "tests" [abc123] exited with code 1 (expand for output tail)',
+		]);
+	});
+
+	test("collapsed card omits the hint without a tail and labels watched panes", () => {
+		const lines = renderPaneEventCard({ ...base, role: "watched", tail: "  \n" }, false)?.render(200);
+		expect(lines).toEqual(['⚠ Rex watched pane "tests" [abc123] exited with code 1']);
+	});
+
+	test("collapsed card clips to the width and keeps the reason intact when it fits", () => {
+		const card = renderPaneEventCard({ ...base, tail: "x" }, false);
+		for (const width of [10, 20, 40, 60]) {
+			const [line] = card?.render(width) ?? [];
+			expect(Array.from(line).length).toBeLessThanOrEqual(width);
+		}
+		expect(card?.render(20)?.[0].endsWith("…")).toBe(true);
+	});
+
+	test("themed collapsed card colors the header and dims the hint without breaking the clip", () => {
+		const [line] = renderPaneEventCard({ ...base, tail: "x" }, false, markerTheme)?.render(200) ?? [];
+		expect(line).toBe(
+			'<warning>⚠ Rex companion pane "tests" [abc123] exited with code 1</warning><dim> (expand for output tail)</dim>',
+		);
+		const [narrow] = renderPaneEventCard({ ...base, tail: "x" }, false, markerTheme)?.render(30) ?? [];
+		expect(narrow.replace(/<\/?\w+>/g, "").length).toBeLessThanOrEqual(30);
+		expect(narrow.startsWith("<warning>")).toBe(true);
+	});
+
+	test("expanded card shows a header plus indented, clipped tail lines", () => {
+		const tail = ["first", "second line that is quite long indeed", "third"].join("\n");
+		const lines = renderPaneEventCard({ ...base, tail }, true)?.render(24) ?? [];
+		expect(lines).toHaveLength(4);
+		expect(lines[0].startsWith("⚠ Rex companion pane")).toBe(true);
+		expect(lines[1]).toBe("  first");
+		expect(lines[2]).toHaveLength(24);
+		expect(lines[2].endsWith("…")).toBe(true);
+		expect(lines[3]).toBe("  third");
+		for (const line of lines) expect(Array.from(line).length).toBeLessThanOrEqual(24);
+	});
+
+	test("expanded card without a tail is just the header and notes truncation only with output", () => {
+		expect(renderPaneEventCard(base, true)?.render(200)).toHaveLength(1);
+		const truncated = renderPaneEventCard({ ...base, tail: "a", truncated: true }, true)?.render(200) ?? [];
+		expect(truncated[0]).toContain("(output truncated)");
+		const plain = renderPaneEventCard({ ...base, tail: "a" }, true)?.render(200) ?? [];
+		expect(plain[0]).not.toContain("truncated");
+	});
+
+	test("expanded card caps the tail to the last 40 lines", () => {
+		const tail = Array.from({ length: 100 }, (_, i) => `row ${i}`).join("\n");
+		const lines = renderPaneEventCard({ ...base, tail }, true)?.render(200) ?? [];
+		expect(lines).toHaveLength(41);
+		expect(lines[1]).toBe("  row 60");
+		expect(lines.at(-1)).toBe("  row 99");
+	});
+
+	test("expanded themed lines use toolOutput color", () => {
+		const lines = renderPaneEventCard({ ...base, tail: "out" }, true, markerTheme)?.render(80) ?? [];
+		expect(lines[1]).toBe("<toolOutput>  out</toolOutput>");
+	});
+
+	test("strips ANSI, control, and format characters from every untrusted field", () => {
+		const evil = {
+			blockId: "block:x-\u001b[31mabc123\u0007",
+			label: "ev\u001b]0;title\u0007il\u202e\n\rlabel",
+			role: "watched",
+			reason: "died\u0000\u009b with\u200b code\u001b[2J 9",
+			tail: "ok\u001b[31m red\u001b[0m\nbell\u0007 line\r\n\u202ehidden\u2066",
+		};
+		for (const expanded of [false, true]) {
+			const lines = renderPaneEventCard(evil, expanded)?.render(300) ?? [];
+			for (const line of lines) {
+				expect(line).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b\u202e\u2066]/);
+				expect(line).not.toContain("\u001b");
+			}
+		}
+		const expanded = renderPaneEventCard(evil, true)?.render(300) ?? [];
+		expect(expanded[0]).toBe('⚠ Rex watched pane "ev il label" [abc123] died with code 9');
+		expect(expanded.slice(1)).toEqual(["  ok red", "  bell line", "  hidden"]);
+	});
+
+	test("an empty sanitized label falls back to the short id and unknown roles read as watched", () => {
+		const [line] =
+			renderPaneEventCard({ ...base, label: "\u001b[0m", role: "bogus" }, false)?.render(200) ?? [];
+		expect(line).toBe('⚠ Rex watched pane "abc123" [abc123] exited with code 1');
+	});
+
+	test("render is repeatable and invalidate is safe", () => {
+		const card = renderPaneEventCard({ ...base, tail: "a\nb" }, true);
+		const first = card?.render(80);
+		card?.invalidate();
+		expect(card?.render(80)).toEqual(first);
+	});
+
+	test("never emits a line wider than a tiny width, and tolerates non-finite widths", () => {
+		const card = renderPaneEventCard({ ...base, tail: "abcdefgh" }, true);
+		for (const line of card?.render(3) ?? []) expect(Array.from(line).length).toBeLessThanOrEqual(3);
+		expect(card?.render(Number.NaN).length).toBe(2);
+	});
+});
+
+describe("buildFocusPickerItems", () => {
+	test("ranks blocked, error, working, then others, followed by untracked siblings", () => {
+		const tracked = [
+			pane("block:idle01", { label: "idle" }),
+			withStatus("block:work01", "working", { label: "work" }),
+			pane("block:exit01", { label: "crash", state: "exited", lastExit: { exitCode: 2, at: 1 } }),
+			withStatus("block:blck01", "blocked", { label: "ask" }),
+			withStatus("block:erro01", "error", { label: "err" }),
+		];
+		const items = buildFocusPickerItems(tracked, [sibling("block:sib001", "extra")]);
+		expect(items.map((i) => i.id)).toEqual([
+			"block:blck01",
+			"block:exit01",
+			"block:erro01",
+			"block:work01",
+			"block:idle01",
+			"block:sib001",
+		]);
+		expect(items[0].label).toContain("blocked");
+		expect(items[1].label).toContain("exited(2)");
+		expect(items[5].label).toContain("untracked");
+	});
+
+	test("excludes siblings that are already tracked and dedupes repeated blocks", () => {
+		const items = buildFocusPickerItems(
+			[pane("block:aaa111", { label: "one" }), pane("block:aaa111", { label: "one" })],
+			[sibling("block:aaa111", "one"), sibling("block:bbb222", "two"), sibling("block:bbb222", "two")],
+		);
+		expect(items.map((i) => i.id)).toEqual(["block:aaa111", "block:bbb222"]);
+	});
+
+	test("labels are unique, carry [shortId], and survive identical names and colliding short ids", () => {
+		const items = buildFocusPickerItems(
+			[pane("block:one-abc123", { label: "dev" }), pane("block:two-abc123", { label: "dev" })],
+			[sibling("block:three-abc123", "dev")],
+		);
+		expect(new Set(items.map((i) => i.label)).size).toBe(3);
+		for (const item of items) expect(item.label).toContain("[abc123]");
+	});
+
+	test("labels are sanitized single lines", () => {
+		const items = buildFocusPickerItems(
+			[pane("block:aaa111", { label: "bad\u001b[31m\nname\u202e" })],
+			[sibling("block:bbb222", "\u0007\u001b[0m")],
+		);
+		expect(items[0].label).toMatch(/^bad name \[aaa111\]/);
+		expect(items[1].label).toContain("(unlabeled) [bbb222]");
+		for (const item of items) expect(item.label).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202e]/);
+	});
+
+	test("empty input yields no items", () => {
+		expect(buildFocusPickerItems([], [])).toEqual([]);
+	});
+
+	test("shows worker mode and foreground process", () => {
+		const [item] = buildFocusPickerItems(
+			[pane("block:wrk111", { label: "w", workerMode: "interactive", foreground: { pid: 3, name: "omp" } })],
+			[],
+		);
+		expect(item.label).toBe("w [wrk111] (worker:interactive, running: omp)");
+	});
+});
+
+describe("buildServerFocusPickerItems", () => {
+	test("keeps scan order, shows state/app/session/detail, and appends only untracked-by-scan panes", () => {
+		const agents = [
+			agent("block:blck01", "blocked", { kind: "permission", app: "claude", title: "Approve edit" }, {
+				label: "agent-a",
+				sessionLabel: "work",
+			}),
+			agent("block:work01", "working", { owner: { pid: 1, name: "omp" } }, { label: "agent-b" }),
+		];
+		const tracked = [
+			withStatus("block:work01", "working", { label: "agent-b" }),
+			pane("block:calm01", { label: "shell" }),
+			withStatus("block:erro01", "error", { label: "broken" }),
+		];
+		const items = buildServerFocusPickerItems(agents, tracked);
+		expect(items.map((i) => i.id)).toEqual([
+			"block:blck01",
+			"block:work01",
+			"block:erro01",
+			"block:calm01",
+		]);
+		expect(items[0].label).toBe(
+			"agent-a [blck01] (blocked(permission), claude, session work): Approve edit",
+		);
+		expect(items[1].label).toContain("omp");
+		expect(items[1].label).toContain("working");
+	});
+
+	test("dedupes repeated agents and keeps labels unique", () => {
+		const items = buildServerFocusPickerItems(
+			[
+				agent("block:one-abc123", "idle", {}, { label: "x" }),
+				agent("block:one-abc123", "idle", {}, { label: "x" }),
+				agent("block:two-abc123", "idle", {}, { label: "x" }),
+			],
+			[],
+		);
+		expect(items).toHaveLength(2);
+		expect(new Set(items.map((i) => i.label)).size).toBe(2);
+	});
+
+	test("sanitizes untrusted title, message, label, and session text", () => {
+		const [item] = buildServerFocusPickerItems(
+			[
+				agent(
+					"block:aaa111",
+					"blocked",
+					{ title: "\u001b[31mtitle\u001b[0m", message: "mes\nsage\u202e" },
+					{ label: "l\u0007bl", sessionLabel: "se\u001b]0;x\u0007ss" },
+				),
+			],
+			[],
+		);
+		expect(item.label).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202e]/);
+		expect(item.label).toContain("[aaa111]");
+		expect(item.label).toContain("title — mes sage");
+	});
+
+	test("with no agents falls back to tracked panes alone", () => {
+		const items = buildServerFocusPickerItems([], [pane("block:aaa111", { label: "only" })]);
+		expect(items.map((i) => i.id)).toEqual(["block:aaa111"]);
+	});
+});
+
+describe("buildWatchPickerItems", () => {
+	test("lists untracked siblings first and ignores watched panes while any exist", () => {
+		const items = buildWatchPickerItems(
+			[sibling("block:sib001", "api"), sibling("block:sib002", "web")],
+			[pane("block:w00001", { role: "watched" })],
+		);
+		expect(items.map((i) => i.id)).toEqual(["block:sib001", "block:sib002"]);
+		expect(items[0].label).toBe("api [sib001] (untracked)");
+	});
+
+	test("falls back to watched panes with their flags when nothing is untracked", () => {
+		const items = buildWatchPickerItems(
+			[],
+			[
+				pane("block:w00001", { label: "api", role: "watched", writable: true, wakeOnFail: true }),
+				pane("block:w00002", { label: "web", role: "watched" }),
+			],
+		);
+		expect(items.map((i) => i.label)).toEqual([
+			"api [w00001] (watched, rw, wake)",
+			"web [w00002] (watched, ro)",
+		]);
+	});
+
+	test("returns empty when there is nothing to watch", () => {
+		expect(buildWatchPickerItems([], [])).toEqual([]);
+	});
+
+	test("labels stay unique for duplicate names and sanitized", () => {
+		const items = buildWatchPickerItems(
+			[sibling("block:a-abc123", "dev\u001b[0m"), sibling("block:b-abc123", "dev")],
+			[],
+		);
+		expect(new Set(items.map((i) => i.label)).size).toBe(2);
+		for (const item of items) {
+			expect(item.label).toContain("[abc123]");
+			expect(item.label).not.toContain("\u001b");
+		}
+	});
+});
+
+describe("buildUnwatchPickerItems", () => {
+	test("lists only watched panes with short id and flags", () => {
+		const items = buildUnwatchPickerItems([
+			pane("block:own001", { label: "mine" }),
+			pane("block:wat001", { label: "theirs", role: "watched", writable: true }),
+		]);
+		expect(items).toEqual([{ id: "block:wat001", label: "theirs [wat001] (watched, rw)" }]);
+	});
+
+	test("returns empty with no watched panes and keeps duplicate names distinguishable", () => {
+		expect(buildUnwatchPickerItems([pane("block:own001")])).toEqual([]);
+		const items = buildUnwatchPickerItems([
+			pane("block:a-abc123", { label: "dev", role: "watched" }),
+			pane("block:b-abc123", { label: "dev", role: "watched" }),
+		]);
+		expect(new Set(items.map((i) => i.label)).size).toBe(2);
+	});
+});
