@@ -26,6 +26,7 @@ export interface PaneWaitDeps extends WaitPrimitiveDeps {
 	readonly registry: PaneRegistry;
 	readonly resolveSessionId: () => Promise<string | null>;
 	readonly onRegistryChanged: () => void;
+	/** Blocks of the local session that closed; a closed remote pane is never reported, as its ID may be a local sibling's. */
 	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
 	readonly suppressBlockEvents?: (
 		blockId: string,
@@ -37,10 +38,11 @@ export type CloseOn = "clean" | "any_exit" | "never";
 
 export function removeClosedBlock(
 	deps: Pick<PaneWaitDeps, "registry" | "onBlocksClosed" | "onRegistryChanged">,
-	blockId: string,
+	pane: Pick<PaneEntry, "blockId" | "host">,
 ): void {
-	deps.registry.remove(blockId);
-	deps.onBlocksClosed?.([blockId]);
+	deps.registry.remove(pane.blockId);
+	// Only a block of the local session can be one of its siblings: a pane on another host may share its ID.
+	if (pane.host === undefined) deps.onBlocksClosed?.([pane.blockId]);
 	deps.onRegistryChanged();
 }
 
@@ -85,9 +87,11 @@ export function applyWaitResult(
 				at: nowMs(),
 			});
 			return;
-		case "closed":
-			if (deps.registry.has(blockId)) removeClosedBlock(deps, blockId);
+		case "closed": {
+			const pane = deps.registry.get(blockId);
+			if (pane) removeClosedBlock(deps, pane);
 			return;
+		}
 		case "status_done":
 		case "status_error":
 		case "status_blocked":
@@ -168,7 +172,8 @@ async function closeHostPanes(
 	}
 	if (closedIds.length > 0) {
 		for (const id of closedIds) deps.registry.remove(id);
-		deps.onBlocksClosed?.(closedIds);
+		// Only blocks of the local session can be its siblings: a pane on another host may share an ID.
+		if (host === undefined) deps.onBlocksClosed?.(closedIds);
 		deps.onRegistryChanged();
 	}
 }

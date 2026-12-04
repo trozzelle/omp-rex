@@ -5,6 +5,7 @@ import {
 	createPaneRegistry,
 	extractLatestPersistedPanes,
 	formatPaneSummary,
+	getUntrackedSiblingTerminals,
 	isValidWorkerMode,
 	refreshPaneMetadata,
 	shortBlockId,
@@ -1073,5 +1074,80 @@ describe("PaneRegistry multi-host panes", () => {
 		for (const call of localCalls) expect(call.args).not.toContain("-S");
 		expect(reg.get("block:r1")?.foreground?.name).toBe("python");
 		expect(reg.get("block:r1")?.ports).toHaveLength(1);
+	});
+
+	test("a remote pane that shares the OMP pane's block ID is tracked, readable, writable, closable, and reconciled like any remote pane", () => {
+		// Block IDs are only unique within one Rex server, so another host may hold a different pane under this one.
+		const reg = createPaneRegistry("block:self");
+		const owned = reg.addOwned({
+			blockId: "block:self",
+			label: "train",
+			placement: "window",
+			host: HOST,
+			sessionId: SESSION,
+			createdAt: 1,
+		});
+		expect(owned).toMatchObject({ role: "owned", host: HOST, sessionId: SESSION });
+		expect([reg.canRead("block:self"), reg.canWrite("block:self"), reg.canClose("block:self")]).toEqual([true, true, true]);
+		// Re-watching without naming a location keeps the pane where it lives, so it is still a remote pane.
+		reg.upsertWatched({ blockId: "block:self", label: "train", wakeOnFail: true, createdAt: 2 });
+		expect(reg.get("block:self")).toMatchObject({ role: "owned", host: HOST, wakeOnFail: true });
+
+		const watching = createPaneRegistry("block:self");
+		expect(
+			watching.upsertWatched({ blockId: "block:self", label: "logs", host: HOST, sessionId: SESSION, createdAt: 3 }),
+		).toMatchObject({ role: "watched", host: HOST, sessionId: SESSION });
+		expect([watching.canRead("block:self"), watching.canWrite("block:self"), watching.canClose("block:self")]).toEqual([
+			true,
+			false,
+			false,
+		]);
+
+		const reconciled = createPaneRegistry("block:self");
+		expect(
+			reconciled.reconcileRemoteGroup([remoteItem("block:self")], HOST, SESSION, [liveBlock("block:self", "train")]),
+		).toEqual({ restored: ["block:self"], pruned: [] });
+		expect(reconciled.get("block:self")).toMatchObject({ host: HOST, sessionId: SESSION });
+	});
+
+	test("a local pane with the OMP pane's block ID is still refused, pruned on reconcile, and never readable", () => {
+		const reg = createPaneRegistry("block:self");
+		expect(() =>
+			reg.addOwned({ blockId: "block:self", label: "me", placement: "split-right", createdAt: 1 }),
+		).toThrow(/self/i);
+		expect(() => reg.upsertWatched({ blockId: "block:self", label: "me", createdAt: 2 })).toThrow(/self/i);
+		expect([reg.canRead("block:self"), reg.canWrite("block:self"), reg.canClose("block:self")]).toEqual([false, false, false]);
+
+		const result = reg.reconcileFromPersisted(
+			{ version: 1, sessionId: "session:local", panes: [localItem("block:self"), localItem("block:l1")] },
+			[liveBlock("block:self", "omp"), liveBlock("block:l1", "dev")],
+		);
+		expect(result).toMatchObject({ restored: ["block:l1"], pruned: ["block:self"] });
+		expect(reg.has("block:self")).toBe(false);
+	});
+
+	test("a block of the local session counts as tracked only by a local pane, never by a remote pane sharing its ID", () => {
+		const reg = createPaneRegistry("block:self");
+		reg.addOwned({
+			blockId: "block:dup",
+			label: "remote-train",
+			placement: "window",
+			host: HOST,
+			sessionId: SESSION,
+			createdAt: 1,
+		});
+		reg.addOwned({ blockId: "block:own", label: "dev", placement: "split-right", createdAt: 2 });
+		const blocks = [
+			liveBlock("block:self", "omp"),
+			liveBlock("block:dup", "local-logs"),
+			liveBlock("block:own", "dev"),
+			liveBlock("block:sib", "other"),
+			{ ...liveBlock("block:web", "docs"), creatorName: "com.superlogical.browser" },
+		];
+
+		expect(getUntrackedSiblingTerminals(blocks, "block:self", reg).map((b) => b.blockId)).toEqual([
+			"block:dup",
+			"block:sib",
+		]);
 	});
 });

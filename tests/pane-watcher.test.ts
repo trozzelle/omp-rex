@@ -1473,6 +1473,7 @@ describe("PaneWatcher multi-host streams", () => {
 		const wakes: PaneWakePayload[] = [];
 		const stateChanges: WatcherStatus[] = [];
 		const sessionBlocksListed: Array<readonly RexBlockInfo[]> = [];
+		const blocksClosed: string[][] = [];
 		let persistCount = 0;
 		// What `rex block ls` reports for the local session and for the remote one.
 		const listed = { local: [LOCAL_BLOCK], remote: [REMOTE_BLOCK] } as { local: string[]; remote: string[] };
@@ -1523,6 +1524,7 @@ describe("PaneWatcher multi-host streams", () => {
 				persistCount++;
 			},
 			onSessionBlocksListed: (blocks) => sessionBlocksListed.push(blocks),
+			onBlocksClosed: (blockIds) => blocksClosed.push([...blockIds]),
 			onStateChanged: () => stateChanges.push(watcher.status()),
 		});
 		const addLocal = (blockId = LOCAL_BLOCK, extra: { wakeOnFail?: boolean } = {}) =>
@@ -1560,6 +1562,7 @@ describe("PaneWatcher multi-host streams", () => {
 			wakes,
 			stateChanges,
 			sessionBlocksListed,
+			blocksClosed,
 			listed,
 			persistCount: () => persistCount,
 			addLocal,
@@ -1752,6 +1755,26 @@ describe("PaneWatcher multi-host streams", () => {
 		expect(h.registry.has(REMOTE_BLOCK)).toBe(true);
 		expect(h.streamsFor(HOST)).toHaveLength(1);
 		expect(h.sessionBlocksListed.map((blocks) => blocks.map((b) => b.blockId))).toEqual([[LOCAL_BLOCK]]);
+		h.watcher.stop();
+	});
+
+	test("a closed remote block is never reported for sibling pruning, since its ID may be a local sibling's", () => {
+		const h = setup();
+		h.addLocal();
+		h.addRemote();
+		h.watcher.setSessionId(LOCAL_SESSION);
+		// An untracked remote block that a status wait follows is just as remote.
+		const waited = "block:01a2-wait01";
+		h.watcher.subscribeBlockEvents(waited, () => {}, { host: HOST, sessionId: REMOTE_SESSION });
+
+		h.stream(HOST).emitLine(blockClosedLine(REMOTE_BLOCK));
+		h.stream(HOST).emitLine(blockClosedLine(waited));
+		expect(h.registry.has(REMOTE_BLOCK)).toBe(false);
+		expect(h.blocksClosed).toEqual([]);
+
+		h.stream().emitLine(blockClosedLine(LOCAL_BLOCK));
+		expect(h.registry.has(LOCAL_BLOCK)).toBe(false);
+		expect(h.blocksClosed).toEqual([[LOCAL_BLOCK]]);
 		h.watcher.stop();
 	});
 

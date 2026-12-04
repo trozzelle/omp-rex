@@ -550,7 +550,8 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 						: [],
 				]);
 				for (const group of closedPanes) {
-					if (group.result.ok) pruneSiblingTopology(group.blockIds);
+					// Only a pane of the local session can have been a sibling of the OMP pane: a remote pane may share its ID.
+					if (group.result.ok && group.host === undefined) pruneSiblingTopology(group.blockIds);
 				}
 			} finally {
 				clearUnrefTimer(boundTimer);

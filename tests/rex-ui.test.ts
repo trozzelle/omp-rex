@@ -313,6 +313,22 @@ describe("buildFocusPickerItems", () => {
 		);
 		expect(item.label).toBe("w [wrk111] (worker:interactive, running: omp)");
 	});
+
+	test("lists a local sibling that shares its block ID with a tracked remote pane, each item naming its own host", () => {
+		const items = buildFocusPickerItems(
+			[pane("block:dup111", { label: "train", host: "gpu-box", sessionId: "session:r1" })],
+			[sibling("block:dup111", "logs")],
+		);
+
+		expect(items.map(({ id, host }) => ({ id, host }))).toEqual([
+			{ id: "block:dup111", host: "gpu-box" },
+			{ id: "block:dup111", host: undefined },
+		]);
+		expect(items[0].label).toContain("train");
+		expect(items[1].label).toContain("logs");
+		expect(items[1]).not.toHaveProperty("host");
+		expect(new Set(items.map((i) => i.label)).size).toBe(2);
+	});
 });
 
 describe("buildServerFocusPickerItems", () => {
@@ -376,6 +392,25 @@ describe("buildServerFocusPickerItems", () => {
 	test("with no agents falls back to tracked panes alone", () => {
 		const items = buildServerFocusPickerItems([], [pane("block:aaa111", { label: "only" })]);
 		expect(items.map((i) => i.id)).toEqual(["block:aaa111"]);
+	});
+
+	test("lists a tracked remote pane that shares its block ID with a local agent, next to the agent", () => {
+		const items = buildServerFocusPickerItems(
+			[agent("block:dup111", "working", {}, { label: "agent-a" })],
+			[
+				pane("block:dup111", { label: "train", host: "gpu-box", sessionId: "session:r1" }),
+				pane("block:own222", { label: "dev" }),
+			],
+		);
+
+		expect(items.map(({ id, host }) => ({ id, host }))).toEqual([
+			{ id: "block:dup111", host: undefined },
+			{ id: "block:dup111", host: "gpu-box" },
+			{ id: "block:own222", host: undefined },
+		]);
+		expect(items[0].label).toContain("agent-a");
+		expect(items[1].label).toContain("train");
+		expect(items[0]).not.toHaveProperty("host");
 	});
 });
 

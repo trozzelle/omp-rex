@@ -20,7 +20,15 @@ import {
 	type PaneWaitTimers,
 	type WaitCondition,
 } from "../src/pane-wait-primitives.ts";
-import { captureBoundedTail, runPaneWait, type PaneWaitDeps, type PaneWaitReport, type PaneWaitRequest } from "../src/pane-wait.ts";
+import {
+	applyWaitResult,
+	captureBoundedTail,
+	closeOwnedPanes,
+	runPaneWait,
+	type PaneWaitDeps,
+	type PaneWaitReport,
+	type PaneWaitRequest,
+} from "../src/pane-wait.ts";
 import { createPaneWatcher, type BlockEventListener, type BlockStreamEvent } from "../src/pane-watcher.ts";
 import type { RexBlockPortsResult, RexBlockProcessResult, RexCaptureResult, RexListeningPort } from "../src/rex.ts";
 import { blockEventLine, flushAsync } from "./helpers.ts";
@@ -2638,5 +2646,70 @@ describe("runMultiPaneWait", () => {
 		);
 		expect(report).toEqual({ ok: false, error: "rex_pane wait aborted." });
 		expect(h.suppressed.length).toBe(h.released.length);
+	});
+});
+
+describe("panes closed on different Rex hosts", () => {
+	// Block IDs are only unique within one Rex server: a pane closed on a remote host can share its ID with a
+	// block of this session, so only local closes may prune the sibling topology.
+	const SHARED = "block:01a2-dup777";
+	const LOCAL = "block:01a2-loc001";
+
+	function setup() {
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: SHARED,
+			label: "train",
+			placement: "window",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			createdAt: 1,
+		});
+		registry.addOwned({ blockId: LOCAL, label: "dev", placement: "split-right", createdAt: 2 });
+		const notified: string[][] = [];
+		const closeCalls: Array<{ ids: readonly string[]; server: string | undefined }> = [];
+		let changed = 0;
+		const rex = {
+			closeBlocks: async (
+				ids: readonly string[],
+				_signal?: AbortSignal,
+				_timeoutMs?: number,
+				scope?: { server?: string },
+			) => {
+				closeCalls.push({ ids: [...ids], server: scope?.server });
+				return { ok: true };
+			},
+		} as unknown as PaneWaitDeps["rex"];
+		const deps = {
+			rex,
+			registry,
+			onBlocksClosed: (blockIds: readonly string[]) => void notified.push([...blockIds]),
+			onRegistryChanged: () => void changed++,
+		};
+		return { registry, notified, closeCalls, deps, changed: () => changed };
+	}
+
+	test("a pane that closed during a wait is reported for sibling pruning only when it is local", () => {
+		const h = setup();
+		applyWaitResult(h.deps, SHARED, { outcome: "closed" }, () => 1);
+		applyWaitResult(h.deps, LOCAL, { outcome: "closed" }, () => 1);
+
+		expect(h.registry.list()).toEqual([]);
+		expect(h.notified).toEqual([[LOCAL]]);
+		expect(h.changed()).toBe(2);
+	});
+
+	test("auto-closing panes on several hosts reports only the local ones for sibling pruning", async () => {
+		const h = setup();
+		const warnings = await closeOwnedPanes(h.deps, h.registry.list(), "pane");
+
+		expect([...warnings]).toEqual([]);
+		expect(h.closeCalls).toEqual([
+			{ ids: [SHARED], server: "gpu-box" },
+			{ ids: [LOCAL], server: undefined },
+		]);
+		expect(h.registry.list()).toEqual([]);
+		expect(h.notified).toEqual([[LOCAL]]);
+		expect(h.changed()).toBe(2);
 	});
 });

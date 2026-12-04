@@ -3104,6 +3104,8 @@ interface RemoteHarness {
 	readonly exits: Map<string, number>;
 	/** Block event subscriptions the tool's waits made, with the scope they declared. */
 	readonly subscriptions: Array<{ readonly blockId: string; readonly scope: BlockEventScope | undefined }>;
+	/** Block IDs reported through onBlocksClosed, one entry per call. */
+	readonly closedNotified: string[][];
 	localSessionLookups(): number;
 	fireTimer(delayMs: number): void;
 	routed(): RoutedCall[];
@@ -3114,6 +3116,7 @@ function createRemoteHarness(options: RemoteHarnessOptions = {}): RemoteHarness 
 	const captures = new Map<string, string>();
 	const exits = new Map<string, number>();
 	const subscriptions: Array<{ blockId: string; scope: BlockEventScope | undefined }> = [];
+	const closedNotified: string[][] = [];
 	const timers = createFakeTimers();
 	let localLookups = 0;
 	let spawned = 0;
@@ -3200,6 +3203,7 @@ function createRemoteHarness(options: RemoteHarnessOptions = {}): RemoteHarness 
 			return "session:s1";
 		},
 		onRegistryChanged: () => {},
+		onBlocksClosed: (blockIds) => closedNotified.push([...blockIds]),
 		setTimer: timers.setTimer,
 		clearTimer: timers.clearTimer,
 		ompBinPath: "/Users/me/.local/bin/omp",
@@ -3212,6 +3216,7 @@ function createRemoteHarness(options: RemoteHarnessOptions = {}): RemoteHarness 
 		captures,
 		exits,
 		subscriptions,
+		closedNotified,
 		localSessionLookups: () => localLookups,
 		fireTimer: (delayMs) => timers.fire(delayMs),
 		routed: () =>
@@ -3502,6 +3507,17 @@ describe("rex_pane on tracked remote panes", () => {
 		expect(toHost(LOCAL_JOB).every((call) => call.host === undefined)).toBe(true);
 		expect(h.registry.has(GPU_JOB)).toBe(false);
 		expect(h.localSessionLookups()).toBe(0);
+	});
+
+	test("closing a remote pane never reports it for local sibling pruning, but closing a local pane does", async () => {
+		const h = createRemoteHarness();
+
+		expect((await h.tool.execute("c1", { action: "close", target: "gpu-job" })).isError).toBeFalsy();
+		expect(h.registry.has(GPU_JOB)).toBe(false);
+		expect(h.closedNotified).toEqual([]);
+
+		expect((await h.tool.execute("c2", { action: "close", target: "local-job" })).isError).toBeFalsy();
+		expect(h.closedNotified).toEqual([[LOCAL_JOB]]);
 	});
 
 	test("an exit wait runs in the pane's own session on its host, and closeOnExit closes it there", async () => {

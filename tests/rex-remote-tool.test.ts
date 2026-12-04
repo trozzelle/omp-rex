@@ -121,8 +121,12 @@ const printUrl =
 const settleTunnel = (h: Harness): void => h.timers.fire(FORWARD_TUNNEL_SETTLE_MS);
 
 /** A managed tunnel registered through the manager, for tests that act on existing forwards. */
-async function seedTunnel(h: Harness, scope: { host?: string; sessionId?: string } = {}) {
-	const pending = h.forwards.startTunnel({ ...scope, local: ["8080:localhost:80"] });
+async function seedTunnel(
+	h: Harness,
+	scope: { host?: string; sessionId?: string } = {},
+	local: readonly string[] = ["8080:localhost:80"],
+) {
+	const pending = h.forwards.startTunnel({ ...scope, local });
 	await flushAsync();
 	settleTunnel(h);
 	const started = await pending;
@@ -130,17 +134,38 @@ async function seedTunnel(h: Harness, scope: { host?: string; sessionId?: string
 	return started.forward;
 }
 
+interface ServerForwardFixture {
+	readonly blockId: string;
+	/** The session the server reports the forward in; omitted when it reports none. */
+	readonly sessionId?: string;
+}
+
 /**
- * Makes `host`'s server report `blockId` as a forward from its second `forward ls` on: a tunnel started
- * on that host sees it appear and is correlated with it. Anything else is left to the harness default.
+ * Makes the server of `host` (the local one when `host` is undefined) report `forwards` from its second `forward ls`
+ * on: a forward started there sees them appear and is correlated with them. Anything else is left to the harness default.
  */
-function newForwardAppearsOn(host: string, blockId: string): (args: readonly string[]) => Reply | undefined {
+function newForwardsAppearOn(
+	host: string | undefined,
+	...forwards: ServerForwardFixture[]
+): (args: readonly string[]) => Reply | undefined {
 	let listings = 0;
 	return (args) => {
-		if (args[0] !== "-S" || args[1] !== host || !args.includes("ls")) return undefined;
-		const forwards = listings++ === 0 ? [] : [{ block_id: blockId, state: "active" }];
-		return { ok: true, stdout: JSON.stringify({ forwards }) };
+		const onHost = host === undefined ? args[0] !== "-S" : args[0] === "-S" && args[1] === host;
+		if (!onHost || !args.includes("forward") || !args.includes("ls")) return undefined;
+		const listed =
+			listings++ === 0
+				? []
+				: forwards.map(({ blockId, sessionId }) => ({
+						block_id: blockId,
+						state: "active",
+						...(sessionId !== undefined ? { session_id: sessionId } : {}),
+					}));
+		return { ok: true, stdout: JSON.stringify({ forwards: listed }) };
 	};
+}
+
+function newForwardAppearsOn(host: string, blockId: string, sessionId?: string) {
+	return newForwardsAppearOn(host, { blockId, sessionId });
 }
 
 /** Starts a tunnel as `started` says, then asks to close it by its managed ID, adding `request`'s host and session. */
@@ -699,6 +724,30 @@ describe("rex_remote forward start", () => {
 		];
 		for (const [params, fragment] of cases) await expectRejected(h, params, fragment);
 	});
+
+	test("a multi-spec tunnel reports every server forward it created and the session they live in", async () => {
+		const h = harness({
+			exec: newForwardsAppearOn(
+				"gpu-box",
+				{ blockId: "block:t1", sessionId: "session:r1" },
+				{ blockId: "block:t2", sessionId: "session:r1" },
+			),
+		});
+		const { res } = await startWith(
+			h,
+			{ action: "forward", op: "start", host: "gpu-box", local: ["8080:localhost:80", "9090:localhost:90"] },
+			settleTunnel,
+		);
+
+		expect(res.isError).toBeFalsy();
+		expect(res.details).toMatchObject({
+			forwardId: "fwd-1",
+			sessionId: "session:r1",
+			serverForwardId: "block:t1",
+			serverForwardIds: ["block:t1", "block:t2"],
+		});
+		expect(text(res)).toContain("server ids: block:t1, block:t2");
+	});
 });
 
 describe("rex_remote forward list", () => {
@@ -787,6 +836,25 @@ describe("rex_remote forward list", () => {
 
 		const remote = await run(h, { action: "forward", op: "list", host: "host-a" });
 		expect(text(remote)).toContain("managed as fwd-1");
+	});
+
+	test("every server forward of a multi-spec tunnel is labelled as managed", async () => {
+		const h = harness({
+			exec: newForwardsAppearOn(
+				"gpu-box",
+				{ blockId: "block:t1", sessionId: "session:r1" },
+				{ blockId: "block:t2", sessionId: "session:r1" },
+			),
+		});
+		await seedTunnel(h, { host: "gpu-box" }, ["8080:localhost:80", "9090:localhost:90"]);
+
+		const res = await run(h, { action: "forward", op: "list", host: "gpu-box" });
+
+		const serverLines = text(res)
+			.split("\n")
+			.filter((line) => line.startsWith("- block:t"));
+		expect(serverLines).toHaveLength(2);
+		for (const line of serverLines) expect(line).toContain("managed as fwd-1");
 	});
 
 	test("an unreachable server still lists the managed forwards, with a warning", async () => {
@@ -955,6 +1023,117 @@ describe("rex_remote forward close", () => {
 		expect(own.details).toMatchObject({ managed: true, forwardId: "fwd-1" });
 		expect(h.forwards.list()).toEqual([]);
 		expect(h.proc.eventStreams[0]?.killed).toBe(true);
+	});
+
+	test("a forward started without a session is found by the session the server reports for it", async () => {
+		const starts: ReadonlyArray<{
+			readonly host: string | undefined;
+			readonly params: Record<string, unknown>;
+			readonly settle: (h: Harness, stream: FakeEventStream) => void;
+		}> = [
+			{
+				host: "gpu-box",
+				params: { action: "open", host: "gpu-box", port: 8888 },
+				settle: printUrl("http://127.0.0.1:41000"),
+			},
+			{
+				host: "gpu-box",
+				params: { action: "forward", op: "start", host: "gpu-box", url: "http://localhost:3000" },
+				settle: printUrl("http://127.0.0.1:41001"),
+			},
+			{
+				host: "gpu-box",
+				params: { action: "forward", op: "start", host: "gpu-box", local: "8080:localhost:80" },
+				settle: settleTunnel,
+			},
+			{
+				host: undefined,
+				params: { action: "forward", op: "start", port: 8888 },
+				settle: printUrl("http://127.0.0.1:41002"),
+			},
+		];
+
+		for (const start of starts) {
+			const scope = start.host !== undefined ? { host: start.host } : {};
+			const begin = async () => {
+				const h = harness({ exec: newForwardsAppearOn(start.host, { blockId: "block:f7", sessionId: "session:r1" }) });
+				const { res } = await startWith(h, start.params, start.settle);
+				expect(res.isError).toBeFalsy();
+				expect(h.forwards.list()).toMatchObject([{ sessionId: "session:r1", serverForwardId: "block:f7" }]);
+				h.proc.calls.length = 0;
+				return h;
+			};
+
+			for (const request of [{ forwardId: "fwd-1" }, { forwardId: "block:f7" }, { all: true }]) {
+				const h = await begin();
+				const res = await run(h, { action: "forward", op: "close", session: "session:r1", ...scope, ...request });
+				expect({
+					start: start.params,
+					request,
+					isError: res.isError ?? false,
+					closedManaged: res.details?.managed === true || res.details?.closedManaged === 1,
+					stillManaged: h.forwards.list().map((f) => f.id),
+					killed: h.proc.eventStreams[0]?.killed,
+				}).toEqual({
+					start: start.params,
+					request,
+					isError: false,
+					closedManaged: true,
+					stillManaged: [],
+					killed: true,
+				});
+			}
+
+			// Another session's close leaves the forward running.
+			const other = await begin();
+			const refused = await run(other, {
+				action: "forward",
+				op: "close",
+				forwardId: "fwd-1",
+				session: "session:r2",
+				...scope,
+			});
+			expect(refused.isError).toBe(true);
+			const swept = await run(other, { action: "forward", op: "close", all: true, session: "session:r2", ...scope });
+			expect(swept.details).toMatchObject({ closedManaged: 0 });
+			expect(other.forwards.list().map((f) => f.id)).toEqual(["fwd-1"]);
+			expect(other.proc.eventStreams[0]?.killed).toBe(false);
+		}
+	});
+
+	test("a session label that named the forward's session still scopes closes, next to the server's session ID", async () => {
+		const requests: ReadonlyArray<Record<string, unknown>> = [
+			{ forwardId: "fwd-1", session: "work" },
+			{ forwardId: "block:f7", session: "work" },
+			{ all: true, session: "work" },
+			{ all: true, session: "session:r1" },
+		];
+		for (const request of requests) {
+			const h = harness({ exec: newForwardAppearsOn("gpu-box", "block:f7", "session:r1") });
+			const forward = await seedTunnel(h, { host: "gpu-box", sessionId: "work" });
+			expect(forward).toMatchObject({ sessionId: "session:r1", sessionLabel: "work" });
+
+			const res = await run(h, { action: "forward", op: "close", host: "gpu-box", ...request });
+			expect({
+				request,
+				isError: res.isError ?? false,
+				stillManaged: h.forwards.list().map((f) => f.id),
+				killed: h.proc.eventStreams[0]?.killed,
+			}).toEqual({ request, isError: false, stillManaged: [], killed: true });
+		}
+	});
+
+	test("any server forward ID of a multi-spec tunnel closes the managed forward, process and every server forward included", async () => {
+		const h = harness({ exec: newForwardsAppearOn("gpu-box", { blockId: "block:t1" }, { blockId: "block:t2" }) });
+		await seedTunnel(h, { host: "gpu-box" }, ["8080:localhost:80", "9090:localhost:90"]);
+		h.proc.calls.length = 0;
+
+		const res = await run(h, { action: "forward", op: "close", forwardId: "block:t2", host: "gpu-box" });
+
+		expect(res.details).toMatchObject({ managed: true, forwardId: "fwd-1" });
+		expect(h.proc.eventStreams[0]?.killed).toBe(true);
+		expect(h.forwards.list()).toEqual([]);
+		expect(callArgs(h)).toEqual([["-S", "gpu-box", "forward", "close", "--", "block:t1", "block:t2"]]);
 	});
 
 	test("all without a scope closes every managed forward on every host and leaves the servers' own forwards alone", async () => {

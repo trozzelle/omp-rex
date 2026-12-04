@@ -188,6 +188,7 @@ export interface RexPaneToolDeps {
 	readonly onRegistryChanged: () => void;
 	readonly notify?: (message: string, level: "info" | "warning" | "error") => void;
 	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
+	/** Blocks of the local session that closed; a closed remote pane is never reported, as its ID may be a local sibling's. */
 	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
 	readonly suppressBlockEvents?: (
 		blockId: string,
@@ -1035,7 +1036,7 @@ async function handleClose(
 		if (!closed.ok) {
 			return errorResult(`Failed to close pane ${paneRef}: ${closed.error}`);
 		}
-		removeClosedBlock(deps, entry.blockId);
+		removeClosedBlock(deps, entry);
 		return okResult(`Closed owned Rex pane ${paneRef}.`);
 	} finally {
 		releaseSuppression?.();

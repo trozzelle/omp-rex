@@ -18,8 +18,14 @@ export interface ManagedForward {
 	readonly id: string;
 	readonly kind: "open" | "tunnel";
 	readonly host?: string;
+	/** The session the forward lives in, as the server reports it; the one the caller named when the server did not say. */
 	readonly sessionId?: string;
+	/** The session as the caller named it (a label, say), kept when it differs from the server's `sessionId`. */
+	readonly sessionLabel?: string;
+	/** The first of `serverForwardIds`. */
 	readonly serverForwardId?: string;
+	/** Server-side forwards this process created, one per `-L`/`-R` spec of a tunnel; killing the process leaves them behind. */
+	readonly serverForwardIds: readonly string[];
 	readonly target: string;
 	readonly url?: string;
 	readonly paneBlockId?: string;
@@ -71,7 +77,7 @@ export interface ForwardManager {
 	/** Runs `rex forward new -L/-R ...` in the background and registers it once it survives the settle window. */
 	startTunnel(opts: StartForwardTunnelOptions, signal?: AbortSignal): Promise<ForwardStartResult>;
 	list(): readonly ManagedForward[];
-	/** Closes by managed id or by the server-side forward id. */
+	/** Closes by managed id or by any of the forward's server-side forward ids. */
 	close(id: string, signal?: AbortSignal): Promise<ForwardCloseResult>;
 	/** Closes every managed forward and aborts forwards that are still starting. */
 	closeAll(signal?: AbortSignal): Promise<ForwardCloseAllResult>;
@@ -89,8 +95,6 @@ interface ForwardRun {
 
 interface ForwardRecord {
 	readonly forward: ManagedForward;
-	/** Server-side forward block ids this process created; killing the process leaves them behind. */
-	readonly serverIds: readonly string[];
 	readonly run: ForwardRun;
 }
 
@@ -110,8 +114,22 @@ interface LaunchSpec {
 	readonly listScope: { readonly server?: string };
 }
 
+/** A server forward a start created, with the session the server reports it in. */
+interface ServerForwardRef {
+	readonly id: string;
+	readonly sessionId?: string;
+}
+
+/** The server's forwards by ID, each with the session it reports. */
+type ServerForwardSnapshot = ReadonlyMap<string, string | undefined>;
+
 type LaunchResult =
-	| { readonly ok: true; readonly run: ForwardRun; readonly url?: string; readonly serverIds: readonly string[] }
+	| {
+			readonly ok: true;
+			readonly run: ForwardRun;
+			readonly url?: string;
+			readonly serverForwards: readonly ServerForwardRef[];
+	  }
 	| { readonly ok: false; readonly error: string };
 
 function extractUrl(line: string): string | undefined {
@@ -161,25 +179,31 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 
 	const serverIdsOnHost = (host: string | undefined): Set<string> => {
 		const ids = new Set<string>();
-		for (const rec of records.values()) {
-			if (rec.forward.host === host) for (const id of rec.serverIds) ids.add(id);
+		for (const { forward } of records.values()) {
+			if (forward.host === host) for (const id of forward.serverForwardIds) ids.add(id);
 		}
 		return ids;
 	};
 
-	const snapshotServerIds = async (
+	const snapshotServerForwards = async (
 		scope: { readonly server?: string },
 		signal: AbortSignal | undefined,
-	): Promise<Set<string> | undefined> => {
+	): Promise<ServerForwardSnapshot | undefined> => {
 		const res = await rex.listForwards({ ...scope, all: true }, signal);
-		return res.ok ? new Set(res.forwards.map((f) => f.id)) : undefined;
+		return res.ok ? new Map(res.forwards.map((f) => [f.id, f.sessionId] as const)) : undefined;
 	};
 
 	/** Server forwards a start created: new since `baseline`, not owned by a registered forward, within the spec's bound. */
-	const newServerIds = (spec: LaunchSpec, baseline: ReadonlySet<string>, after: ReadonlySet<string>): string[] => {
+	const newServerForwards = (
+		spec: LaunchSpec,
+		baseline: ServerForwardSnapshot,
+		after: ServerForwardSnapshot,
+	): ServerForwardRef[] => {
 		const claimed = serverIdsOnHost(spec.host);
-		const created = [...after].filter((id) => !baseline.has(id) && !claimed.has(id));
-		return created.length > 0 && created.length <= spec.maxServerForwards ? created : [];
+		const created = [...after].filter(([id]) => !baseline.has(id) && !claimed.has(id));
+		return created.length > 0 && created.length <= spec.maxServerForwards
+			? created.map(([id, sessionId]) => ({ id, ...(sessionId !== undefined ? { sessionId } : {}) }))
+			: [];
 	};
 
 	/** Bounds teardown work while `closeAll` runs; otherwise teardown is not tied to the aborted start's signal. */
@@ -189,15 +213,15 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 	const abandonStart = async (
 		spec: LaunchSpec,
 		run: ForwardRun,
-		baseline: ReadonlySet<string> | undefined,
-		known: ReadonlySet<string> | undefined,
+		baseline: ServerForwardSnapshot | undefined,
+		known: ServerForwardSnapshot | undefined,
 	): Promise<void> => {
 		run.phase = "done";
 		run.handle.kill();
 		if (baseline === undefined) return;
-		const after = known ?? (await snapshotServerIds(spec.listScope, teardownSignal));
+		const after = known ?? (await snapshotServerForwards(spec.listScope, teardownSignal));
 		if (after === undefined) return;
-		const ids = newServerIds(spec, baseline, after);
+		const ids = newServerForwards(spec, baseline, after).map((forward) => forward.id);
 		if (ids.length === 0) return;
 		await rex.closeForwards(
 			{ ...(spec.host !== undefined ? { server: spec.host } : {}), ids },
@@ -207,7 +231,7 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 
 	const launch = async (spec: LaunchSpec, signal: AbortSignal): Promise<LaunchResult> => {
 		if (signal.aborted) return { ok: false, error: "aborted" };
-		const baseline = await snapshotServerIds(spec.listScope, signal);
+		const baseline = await snapshotServerForwards(spec.listScope, signal);
 		if (signal.aborted) return { ok: false, error: "aborted" };
 
 		const spawned = rex.spawnForward(spec.args, spec.host !== undefined ? { server: spec.host } : undefined);
@@ -249,11 +273,11 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 			return { ok: false, error: run.exit };
 		}
 
-		let serverIds: string[] = [];
-		let after: Set<string> | undefined;
+		let serverForwards: readonly ServerForwardRef[] = [];
+		let after: ServerForwardSnapshot | undefined;
 		if (baseline !== undefined) {
-			after = await snapshotServerIds(spec.listScope, signal);
-			if (after !== undefined) serverIds = newServerIds(spec, baseline, after);
+			after = await snapshotServerForwards(spec.listScope, signal);
+			if (after !== undefined) serverForwards = newServerForwards(spec, baseline, after);
 		}
 		if (signal.aborted) {
 			await abandonStart(spec, run, baseline, after);
@@ -263,21 +287,34 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 			run.phase = "done";
 			return { ok: false, error: run.exit };
 		}
-		return { ok: true, run, ...(outcome.url !== undefined ? { url: outcome.url } : {}), serverIds };
+		return { ok: true, run, ...(outcome.url !== undefined ? { url: outcome.url } : {}), serverForwards };
 	};
 
 	const register = (
 		launched: Extract<LaunchResult, { ok: true }>,
-		fields: Omit<ManagedForward, "id" | "createdAt" | "serverForwardId">,
+		fields: Omit<
+			ManagedForward,
+			"id" | "createdAt" | "sessionId" | "sessionLabel" | "serverForwardId" | "serverForwardIds"
+		>,
+		requestedSession: string | undefined,
 	): ManagedForward => {
 		const id = `fwd-${nextId++}`;
+		const serverForwardIds = launched.serverForwards.map((serverForward) => serverForward.id);
+		// The server's session ID is canonical, so a session-scoped close finds the forward whether the caller
+		// named its session by ID or by label, or named none; the caller's own name stays as `sessionLabel`.
+		const sessionId =
+			launched.serverForwards.find((serverForward) => serverForward.sessionId !== undefined)?.sessionId ??
+			requestedSession;
 		const forward: ManagedForward = {
 			id,
 			...fields,
-			...(launched.serverIds[0] !== undefined ? { serverForwardId: launched.serverIds[0] } : {}),
+			...(sessionId !== undefined ? { sessionId } : {}),
+			...(requestedSession !== undefined && requestedSession !== sessionId ? { sessionLabel: requestedSession } : {}),
+			...(serverForwardIds[0] !== undefined ? { serverForwardId: serverForwardIds[0] } : {}),
+			serverForwardIds,
 			createdAt: nowMs(),
 		};
-		records.set(id, { forward, serverIds: launched.serverIds, run: launched.run });
+		records.set(id, { forward, run: launched.run });
 		launched.run.onUnexpectedExit = (exit) => {
 			if (launched.run.phase !== "running" || records.get(id)?.run !== launched.run) return;
 			launched.run.phase = "done";
@@ -306,11 +343,11 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 		records.delete(forward.id);
 		rec.run.handle.kill();
 		deps.onStateChanged?.();
-		if (rec.serverIds.length === 0) return { ok: true, closed: forward };
+		if (forward.serverForwardIds.length === 0) return { ok: true, closed: forward };
 		const res = await rex.closeForwards(
 			{
 				...(forward.host !== undefined ? { server: forward.host } : {}),
-				ids: rec.serverIds,
+				ids: forward.serverForwardIds,
 			},
 			signal,
 		);
@@ -359,14 +396,17 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 					startSignal,
 				);
 				if (!launched.ok) return launched;
-				const forward = register(launched, {
-					kind: "open",
-					...(opts.host !== undefined ? { host: opts.host } : {}),
-					...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
-					target: sanitizeSingleLine(opts.target, MAX_TARGET_DISPLAY_CHARS),
-					...(launched.url !== undefined ? { url: launched.url } : {}),
-					...(opts.paneBlockId !== undefined ? { paneBlockId: opts.paneBlockId } : {}),
-				});
+				const forward = register(
+					launched,
+					{
+						kind: "open",
+						...(opts.host !== undefined ? { host: opts.host } : {}),
+						target: sanitizeSingleLine(opts.target, MAX_TARGET_DISPLAY_CHARS),
+						...(launched.url !== undefined ? { url: launched.url } : {}),
+						...(opts.paneBlockId !== undefined ? { paneBlockId: opts.paneBlockId } : {}),
+					},
+					opts.sessionId,
+				);
 				return { ok: true, forward };
 			});
 		},
@@ -404,12 +444,15 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 					startSignal,
 				);
 				if (!launched.ok) return launched;
-				const forward = register(launched, {
-					kind: "tunnel",
-					...(opts.host !== undefined ? { host: opts.host } : {}),
-					...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
-					target,
-				});
+				const forward = register(
+					launched,
+					{
+						kind: "tunnel",
+						...(opts.host !== undefined ? { host: opts.host } : {}),
+						target,
+					},
+					opts.sessionId,
+				);
 				return { ok: true, forward };
 			});
 		},
@@ -420,7 +463,8 @@ export function createForwardManager(deps: ForwardManagerDeps): ForwardManager {
 
 		async close(id, signal) {
 			const rec =
-				records.get(id) ?? [...records.values()].find((candidate) => candidate.serverIds.includes(id));
+				records.get(id) ??
+				[...records.values()].find((candidate) => candidate.forward.serverForwardIds.includes(id));
 			if (!rec) return { ok: false, error: `unknown managed forward: ${sanitizeSingleLine(id, 80)}` };
 			return closeRecord(rec, signal);
 		},
@@ -453,7 +497,10 @@ export function formatManagedForwardSummary(fwd: ManagedForward, indent = ""): s
 	const details: string[] = [];
 	if (fwd.host !== undefined) details.push(`host: ${sanitizeSingleLine(fwd.host, 128)}`);
 	if (fwd.sessionId !== undefined) details.push(`session: ${sanitizeSingleLine(fwd.sessionId, 128)}`);
-	if (fwd.serverForwardId !== undefined) details.push(`server id: ${sanitizeSingleLine(fwd.serverForwardId, 128)}`);
+	if (fwd.serverForwardIds.length > 0) {
+		const label = fwd.serverForwardIds.length > 1 ? "server ids" : "server id";
+		details.push(`${label}: ${fwd.serverForwardIds.map((id) => sanitizeSingleLine(id, 128)).join(", ")}`);
+	}
 	if (fwd.paneBlockId !== undefined) details.push(`pane: ${sanitizeSingleLine(fwd.paneBlockId, 128)}`);
 	if (details.length > 0) parts.push(`(${details.join(", ")})`);
 	return `${indent}${parts.join(" ")}`;

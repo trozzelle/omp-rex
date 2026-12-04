@@ -31,7 +31,7 @@ A remote Rex server configured on the home server (`rex hosts`) and addressed by
 _Avoid_: Remote machine, server alias
 
 **Remote Pane**:
-A **Companion Pane** or **Watched Pane** that runs on a **Rex Host**. Its **Pane Registry** entry carries `host` and `sessionId` (local panes carry neither, so their persisted shape never changes); every call about it (capture, send, wait, close, ports, program status, focus) is scoped with `-S <host>` and its own session, and it is persisted in `omp-rex:panes` with both.
+A **Companion Pane** or **Watched Pane** that runs on a **Rex Host**. Its **Pane Registry** entry carries `host` and `sessionId` (local panes carry neither, so their persisted shape never changes); every call about it (capture, send, wait, close, ports, program status, focus) is scoped with `-S <host>` and its own session, and it is persisted in `omp-rex:panes` with both. Block IDs are only unique within one Rex server, so a remote pane never counts as the OMP pane itself or as a local block's tracked twin: sibling lists, the focus pickers, `/rex watch`, and sibling-topology pruning all ignore a remote pane that happens to share a local block's ID.
 _Avoid_: Remote session, SSH pane
 
 **Pane Registry**:
@@ -63,7 +63,7 @@ The boundary client (`RexClient` in `src/rex.ts`) wrapping the `rex` CLI behind 
 _Avoid_: Rex CLI wrapper, Rex helper
 
 **Managed Forward**:
-A session-scoped port forward supervised by the `ForwardManager` (`createForwardManager` and `ManagedForward` in `src/rex-forwards.ts`): a `rex forward open` or `rex forward new` child process registered as `fwd-N` once it is listening (a printed URL, or the end of its startup or settle window), with the server-side forward IDs it created tracked best-effort. An unexpected exit removes it and notifies the UI. It is closed by `close(id)`, `closeAll()`, `rex_remote` `forward` `close`, `/rex forward close`, and `/rex clean`, and always on `session_shutdown` whatever `closeOwnedOnExit` says; it is never persisted.
+A session-scoped port forward supervised by the `ForwardManager` (`createForwardManager` and `ManagedForward` in `src/rex-forwards.ts`): a `rex forward open` or `rex forward new` child process registered as `fwd-N` once it is listening (a printed URL, or the end of its startup or settle window), with the server-side forward IDs it created (one per `-L`/`-R` spec of a tunnel) and the session the server reports for them tracked best-effort, so a session-scoped close finds it however its session was named. An unexpected exit removes it and notifies the UI. It is closed by `close(id)` (its `fwd-N` ID or any of its server forward IDs), `closeAll()`, `rex_remote` `forward` `close`, `/rex forward close`, and `/rex clean`, and always on `session_shutdown` whatever `closeOwnedOnExit` says; it is never persisted.
 _Avoid_: Background tunnel, port mapping
 
 **Rex Remote**:

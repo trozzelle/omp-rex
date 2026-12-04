@@ -441,7 +441,9 @@ function forwardDetails(forward: ManagedForward): Record<string, unknown> {
 		target: forward.target,
 		...(forward.host !== undefined ? { host: forward.host } : {}),
 		...(forward.sessionId !== undefined ? { sessionId: forward.sessionId } : {}),
+		...(forward.sessionLabel !== undefined ? { sessionLabel: forward.sessionLabel } : {}),
 		...(forward.serverForwardId !== undefined ? { serverForwardId: forward.serverForwardId } : {}),
+		...(forward.serverForwardIds.length > 0 ? { serverForwardIds: [...forward.serverForwardIds] } : {}),
 		...(forward.url !== undefined ? { url: forward.url } : {}),
 		...(forward.paneBlockId !== undefined ? { paneBlockId: forward.paneBlockId } : {}),
 	};
@@ -628,9 +630,14 @@ function sameHost(a: string | undefined, b: string | undefined): boolean {
 	return (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
 }
 
+/** Whether a managed forward lives in `session`: named by the server's session ID or by the label its start used. */
+function inSession(fwd: ManagedForward, session: string): boolean {
+	return fwd.sessionId === session || fwd.sessionLabel === session;
+}
+
 /** Whether a managed forward runs on `host` (undefined: the local server) and, when given, in `session`. */
 function onServer(fwd: ManagedForward, host: string | undefined, session: string | undefined): boolean {
-	return sameHost(fwd.host, host) && (session === undefined || fwd.sessionId === session);
+	return sameHost(fwd.host, host) && (session === undefined || inSession(fwd, session));
 }
 
 async function forwardStart(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSignal): Promise<RexRemoteToolResult> {
@@ -730,7 +737,7 @@ async function forwardList(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSign
 		// A server forward ID is only unique within its server, so only this host's managed forwards can own the IDs listed.
 		const managedByServerId = new Map(
 			managed.flatMap((fwd) =>
-				fwd.serverForwardId !== undefined && sameHost(fwd.host, host) ? [[fwd.serverForwardId, fwd.id] as const] : [],
+				sameHost(fwd.host, host) ? fwd.serverForwardIds.map((serverId) => [serverId, fwd.id] as const) : [],
 			),
 		);
 		if (server.length > 0) {
@@ -792,7 +799,7 @@ async function forwardClose(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSig
 		// A managed ID (fwd-N) names one forward wherever it runs, so a host or session given with it must agree.
 		const byHandle = managed.find((fwd) => fwd.id === forwardId);
 		if (byHandle) {
-			if ((host !== undefined && !sameHost(byHandle.host, host)) || (session !== undefined && byHandle.sessionId !== session)) {
+			if ((host !== undefined && !sameHost(byHandle.host, host)) || (session !== undefined && !inSession(byHandle, session))) {
 				const requested = [
 					...(host !== undefined ? [`host ${clean(host, 64)}`] : []),
 					...(session !== undefined ? [`session ${clean(session, 80)}`] : []),
@@ -805,7 +812,7 @@ async function forwardClose(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSig
 		}
 		// A server forward ID only means something on its own server (and in its session, when one is given):
 		// a managed forward that shares the ID on another host or session is not the forward named.
-		const byServerId = managed.find((fwd) => fwd.serverForwardId === forwardId && onServer(fwd, host, session));
+		const byServerId = managed.find((fwd) => fwd.serverForwardIds.includes(forwardId) && onServer(fwd, host, session));
 		if (byServerId) return closeManagedForward(deps, byServerId, base, signal);
 
 		const res = await deps.rex.closeForwards({ ...serverScope, ids: [forwardId] }, signal);

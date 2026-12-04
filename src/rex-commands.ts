@@ -87,6 +87,7 @@ export interface RexCommandDeps {
 	readonly resolveSessionId: () => Promise<string | null>;
 	readonly onRegistryChanged: () => void;
 	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
+	/** Blocks of the local session that closed; a closed remote pane is never reported, as its ID may be a local sibling's. */
 	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
 	readonly suppressBlockEvents?: (blockId: string) => ReleaseBlockSuppression;
 	readonly nowMs?: () => number;
@@ -657,10 +658,11 @@ async function focusViaPicker(select: SelectFn, deps: RexCommandDeps): Promise<R
 	if (outcome.failure) return outcome.failure;
 	const picked = outcome.item;
 	if (!picked) return CANCELLED;
-	// An untracked sibling is a block of the local session; only a tracked pane can live on a remote host.
-	const pane = tracked.find((entry) => entry.blockId === picked.id);
+	// An item carries the host of the pane it stands for: a sibling of this session and a tracked remote pane
+	// can share a block ID, so the ID alone cannot say which one was picked.
+	const pane = tracked.find((entry) => entry.blockId === picked.id && entry.host === picked.host);
 	const label = pane?.label ?? siblings.find((b) => b.blockId === picked.id)?.label;
-	return focusBlockById(picked.id, label, deps, pane?.host);
+	return focusBlockById(picked.id, label, deps, picked.host);
 }
 
 async function focusViaServerPicker(select: SelectFn, deps: RexCommandDeps): Promise<RexCommandResult> {
@@ -688,11 +690,11 @@ async function focusViaServerPicker(select: SelectFn, deps: RexCommandDeps): Pro
 	if (outcome.failure) return outcome.failure;
 	const picked = outcome.item;
 	if (!picked) return CANCELLED;
-	// A scanned agent is a block of the local server, even when a tracked pane on another host has the
-	// same ID (the picker then lists the agent only). Only a tracked-only pick can be on a remote host.
-	const agent = agents.find((a) => a.blockId === picked.id);
-	const pane = agent === undefined ? tracked.find((entry) => entry.blockId === picked.id) : undefined;
-	return focusBlockById(picked.id, agent?.label ?? pane?.label, deps, pane?.host);
+	// An item carries the host of the pane it stands for. A scanned agent is a block of the local server, so a
+	// tracked pane on another host that shares its ID is a different pane, listed beside it.
+	const agent = picked.host === undefined ? agents.find((a) => a.blockId === picked.id) : undefined;
+	const pane = tracked.find((entry) => entry.blockId === picked.id && entry.host === picked.host);
+	return focusBlockById(picked.id, agent?.label ?? pane?.label, deps, picked.host);
 }
 
 async function handleFocus(
@@ -825,6 +827,16 @@ async function handleWatch(
 	}
 
 	const existing = deps.registry.get(block.blockId);
+	// The registry holds one pane per block ID, but IDs are only unique within a Rex server: this block of the
+	// local session must not take over a pane tracked on another host under the same ID.
+	if (existing?.host !== undefined) {
+		const blockRef = formatPaneRef(display(block.label, MAX_PANE_LABEL_CHARS) || shortBlockId(block.blockId), block.blockId);
+		const trackedRef = formatPaneRef(display(existing.label, MAX_PANE_LABEL_CHARS), existing.blockId);
+		return {
+			level: "warning",
+			message: `Cannot watch ${blockRef}: its block ID is already tracked as ${trackedRef} on ${display(existing.host, MAX_HOST_CHARS)}. Stop tracking that pane first (/rex unwatch, or /rex clean for an owned pane).`,
+		};
+	}
 	if (existing?.role === "owned" && writable === false) {
 		return {
 			level: "warning",
@@ -938,9 +950,12 @@ async function handleClean(deps: RexCommandDeps): Promise<RexCommandResult> {
 		closeOwnedPanes(deps.rex, deps.registry, { suppress: deps.suppressBlockEvents }),
 		deps.forwards?.closeAll() ?? NO_FORWARDS_CLOSED,
 	]);
-	const closedIds = groups.filter((group) => group.result.ok).flatMap((group) => group.blockIds);
+	const closedGroups = groups.filter((group) => group.result.ok);
+	const closedIds = closedGroups.flatMap((group) => group.blockIds);
 	if (closedIds.length > 0) {
-		deps.onBlocksClosed?.(closedIds);
+		// Only a pane of the local session can have been a sibling of the OMP pane: a remote pane may share its ID.
+		const closedLocally = closedGroups.filter((group) => group.host === undefined).flatMap((group) => group.blockIds);
+		if (closedLocally.length > 0) deps.onBlocksClosed?.(closedLocally);
 		deps.onRegistryChanged();
 	}
 
@@ -1315,9 +1330,7 @@ async function listForwardsCommand(deps: RexCommandDeps): Promise<RexCommandResu
 		// A forward ID is only unique within its server, so only forwards of the local server can own the IDs listed here.
 		const managedByServerId = new Map(
 			managed.flatMap((fwd) =>
-				fwd.host === undefined && fwd.serverForwardId !== undefined
-					? [[fwd.serverForwardId, fwd.id] as const]
-					: [],
+				fwd.host === undefined ? fwd.serverForwardIds.map((serverId) => [serverId, fwd.id] as const) : [],
 			),
 		);
 		if (queried.forwards.length > 0) {
@@ -1340,7 +1353,7 @@ async function closeForwardById(id: string, deps: RexCommandDeps): Promise<RexCo
 	const managed = forwards?.list() ?? [];
 	const match =
 		managed.find((fwd) => fwd.id === id) ??
-		managed.find((fwd) => fwd.host === undefined && fwd.serverForwardId === id);
+		managed.find((fwd) => fwd.host === undefined && fwd.serverForwardIds.includes(id));
 	if (forwards && match) {
 		const closed = await forwards.close(match.id);
 		if (!closed.ok) {

@@ -86,6 +86,11 @@ function forwardsOk(...ids: string[]): RexForwardListResult {
 	return { ok: true, forwards: ids.map((id) => ({ id, state: "active" })) };
 }
 
+/** A listing whose forwards live in `sessionId`, as the server reports them. */
+function forwardsIn(sessionId: string, ...ids: string[]): RexForwardListResult {
+	return { ok: true, forwards: ids.map((id) => ({ id, state: "active", sessionId })) };
+}
+
 interface HarnessOptions {
 	/** Successive `listForwards` replies; the last repeats. */
 	readonly lists?: ReadonlyArray<RexForwardListResult | (() => Promise<RexForwardListResult>)>;
@@ -225,6 +230,7 @@ describe("startOpen", () => {
 				host: "studio",
 				sessionId: "session:s1",
 				serverForwardId: "block:new",
+				serverForwardIds: ["block:new"],
 				target: "http://127.0.0.1:3000",
 				url: "http://127.0.0.1:41000/app",
 				paneBlockId: "block:p1",
@@ -429,18 +435,47 @@ describe("startOpen", () => {
 		expect(h.notifications).toHaveLength(0);
 	});
 
-	test("leaves serverForwardId unset when the diff is ambiguous, empty, or the listing fails", async () => {
-		const ambiguous = harness({ lists: [forwardsOk("a"), forwardsOk("a", "b", "c")] });
-		expect((await openForward(ambiguous)).serverForwardId).toBeUndefined();
+	test("leaves the server forward IDs and session unset when the diff is ambiguous, empty, or the listing fails", async () => {
+		const unresolved = [
+			harness({ lists: [forwardsIn("session:srv1", "a"), forwardsIn("session:srv1", "a", "b", "c")] }),
+			harness({ lists: [forwardsIn("session:srv1", "a"), forwardsIn("session:srv1", "a")] }),
+			harness({ lists: [{ ok: false, error: "boom" }, forwardsIn("session:srv1", "x")] }),
+			harness({ lists: [forwardsIn("session:srv1", "a"), { ok: false, error: "boom" }] }),
+		];
+		for (const h of unresolved) {
+			const fwd = await openForward(h);
+			expect([fwd.serverForwardId, fwd.serverForwardIds, fwd.sessionId]).toEqual([undefined, [], undefined]);
+		}
+	});
 
-		const unchanged = harness({ lists: [forwardsOk("a"), forwardsOk("a")] });
-		expect((await openForward(unchanged)).serverForwardId).toBeUndefined();
+	test("records the session the server reports for the forward it created when the caller named none", async () => {
+		const h = harness({ lists: [forwardsOk("block:old"), forwardsIn("session:srv1", "block:old", "block:new")] });
+		const fwd = await openForward(h, "3000", { host: "studio" });
+		expect(fwd).toMatchObject({ host: "studio", sessionId: "session:srv1", serverForwardId: "block:new" });
+		expect(fwd).not.toHaveProperty("sessionLabel");
+		expect(h.manager.list()).toEqual([fwd]);
+	});
 
-		const baselineFails = harness({ lists: [{ ok: false, error: "boom" }, forwardsOk("x")] });
-		expect((await openForward(baselineFails)).serverForwardId).toBeUndefined();
+	test("keeps the session label a caller used beside the canonical session ID the server reports", async () => {
+		const h = harness({ lists: [forwardsOk(), forwardsIn("session:srv1", "block:new")] });
+		const fwd = await openForward(h, "3000", { sessionId: "work" });
+		expect(fwd).toMatchObject({ sessionId: "session:srv1", sessionLabel: "work" });
+	});
 
-		const afterFails = harness({ lists: [forwardsOk("a"), { ok: false, error: "boom" }] });
-		expect((await openForward(afterFails)).serverForwardId).toBeUndefined();
+	test("falls back to the caller's session when the server reports none, with no label when the two agree", async () => {
+		const unreported = await openForward(harness({ lists: [forwardsOk(), forwardsOk("block:new")] }), "3000", {
+			sessionId: "session:s1",
+		});
+		expect(unreported.sessionId).toBe("session:s1");
+		expect(unreported).not.toHaveProperty("sessionLabel");
+
+		const agreeing = await openForward(
+			harness({ lists: [forwardsOk(), forwardsIn("session:s1", "block:new")] }),
+			"3000",
+			{ sessionId: "session:s1" },
+		);
+		expect(agreeing.sessionId).toBe("session:s1");
+		expect(agreeing).not.toHaveProperty("sessionLabel");
 	});
 
 	test("does not claim a server forward already owned by another managed forward", async () => {
@@ -540,6 +575,7 @@ describe("startTunnel", () => {
 				host: "studio",
 				sessionId: "session:s1",
 				serverForwardId: "block:t1",
+				serverForwardIds: ["block:t1", "block:t2"],
 				target: "-L 8080:127.0.0.1:80 -L 9090:127.0.0.1:90 -R 7070:127.0.0.1:70",
 				createdAt: 5000,
 			},
@@ -562,6 +598,22 @@ describe("startTunnel", () => {
 		expect(h.manager.list()).toHaveLength(0);
 		h.timers.fire(FORWARD_TUNNEL_SETTLE_MS);
 		expect((await result).ok).toBe(true);
+	});
+
+	test("records every server forward a multi-spec tunnel created and the session the server reports", async () => {
+		const h = harness({
+			lists: [forwardsOk("block:old"), forwardsIn("session:srv1", "block:old", "block:t1", "block:t2")],
+		});
+		const result = h.manager.startTunnel({ host: "studio", local: ["8080:127.0.0.1:80", "9090:127.0.0.1:90"] });
+		await flushAsync();
+		h.timers.fire(FORWARD_TUNNEL_SETTLE_MS);
+		const res = await result;
+		if (!res.ok) throw new Error(res.error);
+		expect(res.forward).toMatchObject({
+			sessionId: "session:srv1",
+			serverForwardId: "block:t1",
+			serverForwardIds: ["block:t1", "block:t2"],
+		});
 	});
 
 	test("fails fast with the process error when it exits during the settle window", async () => {
@@ -628,6 +680,20 @@ describe("close", () => {
 		const fwd = await openForward(h);
 		const res = await h.manager.close("block:f1");
 		expect(res).toEqual({ ok: true, closed: fwd });
+		expect(h.manager.list()).toHaveLength(0);
+	});
+
+	test("closes a multi-spec tunnel by any of its server forward IDs and cleans all of them", async () => {
+		const h = harness({ lists: [forwardsOk(), forwardsOk("block:t1", "block:t2")] });
+		const started = h.manager.startTunnel({ host: "studio", local: ["8080:127.0.0.1:80", "9090:127.0.0.1:90"] });
+		await flushAsync();
+		h.timers.fire(FORWARD_TUNNEL_SETTLE_MS);
+		const res = await started;
+		if (!res.ok) throw new Error(res.error);
+
+		expect(await h.manager.close("block:t2")).toEqual({ ok: true, closed: res.forward });
+		expect(h.closeCalls).toEqual([{ server: "studio", ids: ["block:t1", "block:t2"] }]);
+		expect(h.handles[0].killed).toBe(true);
 		expect(h.manager.list()).toHaveLength(0);
 	});
 
@@ -809,6 +875,7 @@ describe("formatManagedForwardSummary", () => {
 			host: "studio",
 			sessionId: "session:s1",
 			serverForwardId: "block:f1",
+			serverForwardIds: ["block:f1"],
 			target: "http://127.0.0.1:3000",
 			url: "http://127.0.0.1:41000",
 			paneBlockId: "block:p1",
@@ -817,8 +884,22 @@ describe("formatManagedForwardSummary", () => {
 		expect(formatManagedForwardSummary(fwd, "  ")).toBe(
 			"  fwd-2 [open] http://127.0.0.1:3000 -> http://127.0.0.1:41000 (host: studio, session: session:s1, server id: block:f1, pane: block:p1)",
 		);
-		expect(formatManagedForwardSummary({ id: "fwd-3", kind: "tunnel", target: "-L 1:h:2\nx", createdAt: 1 })).toBe(
-			"fwd-3 [tunnel] -L 1:h:2 x",
+		expect(
+			formatManagedForwardSummary({ id: "fwd-3", kind: "tunnel", target: "-L 1:h:2\nx", serverForwardIds: [], createdAt: 1 }),
+		).toBe("fwd-3 [tunnel] -L 1:h:2 x");
+	});
+
+	test("lists every server forward ID of a multi-spec tunnel", () => {
+		const fwd: ManagedForward = {
+			id: "fwd-4",
+			kind: "tunnel",
+			target: "-L 1:h:2 -L 3:h:4",
+			serverForwardId: "block:t1",
+			serverForwardIds: ["block:t1", "block:t2"],
+			createdAt: 1,
+		};
+		expect(formatManagedForwardSummary(fwd)).toBe(
+			"fwd-4 [tunnel] -L 1:h:2 -L 3:h:4 (server ids: block:t1, block:t2)",
 		);
 	});
 });

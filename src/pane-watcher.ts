@@ -39,6 +39,7 @@ export interface PaneWatcherDeps {
 	readonly notify: (message: string, level: WatcherNotifyLevel) => void;
 	readonly wake: (payload: PaneWakePayload) => void;
 	readonly persist: () => void;
+	/** Blocks of the local session that closed; a closed remote block is never reported, as its ID may be a local sibling's. */
 	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
 	/** Blocks of the local session, listed when its stream reconnects; remote listings are never reported. */
 	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
@@ -442,7 +443,8 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		deliver(parsed.blockId, parsed);
 
 		if (parsed.kind === "block_closed") {
-			deps.onBlocksClosed?.([parsed.blockId]);
+			// Only a block of the local session can be one of its siblings: a remote block may share its ID.
+			if (slot.host === undefined) deps.onBlocksClosed?.([parsed.blockId]);
 			lastWakeAt.delete(parsed.blockId);
 			handledExitBlocks.delete(parsed.blockId);
 			const suppressed = isSuppressed(parsed.blockId);

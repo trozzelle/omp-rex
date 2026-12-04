@@ -26,6 +26,8 @@ export interface PaneEventCardDetails {
 export interface PickerItem {
 	readonly id: string;
 	readonly label: string;
+	/** The Rex host of a pane tracked on one; absent for blocks of the local server. A block ID names a pane only together with its host. */
+	readonly host?: string;
 }
 
 const MAX_LABEL_CHARS = 64;
@@ -147,8 +149,10 @@ function displayLabel(label: string, blockId: string): string {
 	return sanitizeSingleLine(label, MAX_LABEL_CHARS) || shortBlockId(blockId);
 }
 
+type LabelAllocator = (label: string, blockId: string) => string;
+
 /** Ensures every picker label is unique so a selected label maps back to exactly one block. */
-function createLabelAllocator(): (label: string, blockId: string) => string {
+function createLabelAllocator(): LabelAllocator {
 	const used = new Set<string>();
 	return (label, blockId) => {
 		let candidate = label;
@@ -206,19 +210,25 @@ function dedupeByBlockId<T extends { readonly blockId: string }>(items: readonly
 	return out;
 }
 
+function trackedPaneItem(entry: PaneEntry, unique: LabelAllocator): PickerItem {
+	return {
+		id: entry.blockId,
+		label: unique(trackedPaneLabel(entry), entry.blockId),
+		...(entry.host !== undefined ? { host: entry.host } : {}),
+	};
+}
+
 export function buildFocusPickerItems(
 	tracked: readonly PaneEntry[],
 	siblings: readonly RexBlockInfo[],
 ): PickerItem[] {
 	const unique = createLabelAllocator();
 	const ranked = [...dedupeByBlockId(tracked)].sort((a, b) => paneRank(a) - paneRank(b));
-	const trackedIds = new Set(ranked.map((e) => e.blockId));
-	const items: PickerItem[] = ranked.map((entry) => ({
-		id: entry.blockId,
-		label: unique(trackedPaneLabel(entry), entry.blockId),
-	}));
+	// Siblings are blocks of the local session: only a pane tracked locally is one of them, not a remote pane that shares its ID.
+	const trackedLocally = new Set(ranked.filter((e) => e.host === undefined).map((e) => e.blockId));
+	const items: PickerItem[] = ranked.map((entry) => trackedPaneItem(entry, unique));
 	for (const block of dedupeByBlockId(siblings)) {
-		if (trackedIds.has(block.blockId)) continue;
+		if (trackedLocally.has(block.blockId)) continue;
 		items.push({ id: block.blockId, label: unique(siblingLabel(block), block.blockId) });
 	}
 	return items;
@@ -248,11 +258,13 @@ export function buildServerFocusPickerItems(
 		seen.add(agent.blockId);
 		items.push({ id: agent.blockId, label: unique(agentLabel(agent), agent.blockId) });
 	}
+	// A scanned agent is a block of the local server: it stands for the pane tracked locally under its ID, not for
+	// a remote pane that shares it.
 	const extra = dedupeByBlockId(tracked)
-		.filter((entry) => !seen.has(entry.blockId))
+		.filter((entry) => entry.host !== undefined || !seen.has(entry.blockId))
 		.sort((a, b) => paneRank(a) - paneRank(b));
 	for (const entry of extra) {
-		items.push({ id: entry.blockId, label: unique(trackedPaneLabel(entry), entry.blockId) });
+		items.push(trackedPaneItem(entry, unique));
 	}
 	return items;
 }

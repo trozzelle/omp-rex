@@ -247,12 +247,13 @@ export function getUntrackedSiblingTerminals(
 	selfBlockId: string | null,
 	registry: PaneRegistry,
 ): RexBlockInfo[] {
-	return blocks.filter(
-		(b) =>
-			b.blockId !== selfBlockId &&
-			!registry.has(b.blockId) &&
-			b.creatorName === REX_TERMINAL_CREATOR,
-	);
+	return blocks.filter((b) => {
+		// `blocks` are the local session's. Block IDs are only unique within one Rex server, so a pane tracked
+		// on another host that happens to share an ID does not make the local block tracked.
+		const tracked = registry.get(b.blockId);
+		const trackedLocally = tracked !== undefined && tracked.host === undefined;
+		return b.blockId !== selfBlockId && !trackedLocally && b.creatorName === REX_TERMINAL_CREATOR;
+	});
 }
 
 export function formatSiblingTerminalSummary(block: RexBlockInfo, indent = ""): string {
@@ -378,8 +379,13 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 	const entries = new Map<string, PaneEntry>();
 	let orphanedEvents: DrainedPaneEvent[] = [];
 
-	function assertNotSelf(blockId: string): void {
-		if (selfBlockId && blockId === selfBlockId) {
+	/** Whether a pane is the OMP pane itself: only a pane of the local session can be, as another host's block may share its ID. */
+	function isSelfPane(blockId: string, host: string | undefined): boolean {
+		return host === undefined && Boolean(selfBlockId) && blockId === selfBlockId;
+	}
+
+	function assertNotSelf(blockId: string, host: string | undefined): void {
+		if (isSelfPane(blockId, host)) {
 			throw new Error(`Refusing to track self pane (${selfBlockId})`);
 		}
 	}
@@ -402,7 +408,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		const restored: string[] = [];
 		const pruned: string[] = [];
 		for (const item of items) {
-			if (selfBlockId && item.blockId === selfBlockId) {
+			if (isSelfPane(item.blockId, item.host)) {
 				pruned.push(item.blockId);
 				continue;
 			}
@@ -438,7 +444,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		},
 
 		addOwned(input: AddOwnedPaneInput): PaneEntry {
-			assertNotSelf(input.blockId);
+			assertNotSelf(input.blockId, input.host);
 			const entry: PaneEntry = {
 				blockId: input.blockId,
 				label: input.label,
@@ -460,8 +466,9 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		},
 
 		upsertWatched(input: UpsertWatchedPaneInput): PaneEntry {
-			assertNotSelf(input.blockId);
 			const prev = entries.get(input.blockId);
+			// A re-watch that names no location keeps the pane's own, so that is where this pane lives.
+			assertNotSelf(input.blockId, input.host ?? prev?.host);
 			if (prev && prev.role === "owned") {
 				const updated: PaneEntry = {
 					...prev,
@@ -541,20 +548,18 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		},
 
 		canRead(blockId: string): boolean {
-			if (selfBlockId && blockId === selfBlockId) return false;
-			return entries.has(blockId);
+			const entry = entries.get(blockId);
+			return entry !== undefined && !isSelfPane(blockId, entry.host);
 		},
 
 		canWrite(blockId: string): boolean {
-			if (selfBlockId && blockId === selfBlockId) return false;
 			const entry = entries.get(blockId);
-			return Boolean(entry && entry.writable);
+			return entry !== undefined && !isSelfPane(blockId, entry.host) && entry.writable;
 		},
 
 		canClose(blockId: string): boolean {
-			if (selfBlockId && blockId === selfBlockId) return false;
 			const entry = entries.get(blockId);
-			return Boolean(entry && entry.role === "owned");
+			return entry !== undefined && !isSelfPane(blockId, entry.host) && entry.role === "owned";
 		},
 
 		recordExit(blockId: string, exit: PaneExitInfo): PaneEventRecord | null {

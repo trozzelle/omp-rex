@@ -1667,7 +1667,9 @@ function portsAnswer(
 }
 
 function forwardFixture(id: string, overrides: Partial<ManagedForward> = {}): ManagedForward {
-	return { id, kind: "open", target: "http://127.0.0.1:3000", createdAt: 1, ...overrides };
+	const serverForwardIds =
+		overrides.serverForwardIds ?? (overrides.serverForwardId !== undefined ? [overrides.serverForwardId] : []);
+	return { id, kind: "open", target: "http://127.0.0.1:3000", createdAt: 1, ...overrides, serverForwardIds };
 }
 
 interface FakeForwards {
@@ -2112,6 +2114,44 @@ describe("/rex forward", () => {
 		expect(await runRexCommand("forward ls", deps)).toEqual(res);
 	});
 
+	test("ls links every server forward of a multi-spec tunnel to its managed forward, and only on the local server", async () => {
+		const { deps } = forwardSetup({
+			initial: [
+				forwardFixture("fwd-1", {
+					kind: "tunnel",
+					target: "-L 8080:localhost:80 -L 9090:localhost:90",
+					serverForwardId: "srv-1",
+					serverForwardIds: ["srv-1", "srv-2"],
+				}),
+				forwardFixture("fwd-2", {
+					kind: "tunnel",
+					host: "gpu-box",
+					sessionId: "session:r1",
+					target: "-R 7000:localhost:70 -R 7001:localhost:71",
+					serverForwardId: "srv-3",
+					serverForwardIds: ["srv-3", "srv-4"],
+				}),
+			],
+			answer: onForwardCommand(
+				okJson({
+					forwards: ["srv-1", "srv-2", "srv-3", "srv-4"].map((block_id) => ({ block_id, state: "active" })),
+				}),
+			),
+		});
+		expect((await runRexCommand("forward ls", deps)).message).toBe(
+			[
+				"Managed forwards (2):",
+				"  - fwd-1 [tunnel] -L 8080:localhost:80 -L 9090:localhost:90 (server ids: srv-1, srv-2)",
+				"  - fwd-2 [tunnel] -R 7000:localhost:70 -R 7001:localhost:71 (host: gpu-box, session: session:r1, server ids: srv-3, srv-4)",
+				"Forwards on the local Rex server (4):",
+				"  - srv-1 [active] (managed as fwd-1)",
+				"  - srv-2 [active] (managed as fwd-1)",
+				"  - srv-3 [active]",
+				"  - srv-4 [active]",
+			].join("\n"),
+		);
+	});
+
 	test("ls reports when nothing is forwarded and when the server listing fails", async () => {
 		const empty = forwardSetup({ answer: onForwardCommand(okJson({ forwards: [] })) });
 		expect(await runRexCommand("forward ls", empty.deps)).toEqual({
@@ -2188,6 +2228,33 @@ describe("/rex forward", () => {
 		});
 		const invalid = await runRexCommand("forward close bad/id", forwardSetup().deps);
 		expect(invalid).toEqual({ level: "error", message: "Failed to close forward bad/id: invalid_forward_id" });
+	});
+
+	test("close <id> closes a multi-spec tunnel by any of its local server forward IDs, never by another host's", async () => {
+		const { proc, forwards, deps } = forwardSetup({
+			initial: [
+				forwardFixture("fwd-1", { kind: "tunnel", serverForwardId: "srv-1", serverForwardIds: ["srv-1", "srv-2"] }),
+				forwardFixture("fwd-2", {
+					kind: "tunnel",
+					host: "gpu-box",
+					serverForwardId: "srv-3",
+					serverForwardIds: ["srv-3", "srv-4"],
+				}),
+			],
+		});
+		expect((await runRexCommand("forward close srv-2", deps)).message).toBe(
+			"Closed managed forward fwd-1 [tunnel] http://127.0.0.1:3000 (server ids: srv-1, srv-2).",
+		);
+		expect(forwards.closedIds).toEqual(["fwd-1"]);
+		expect(proc.calls).toHaveLength(0);
+
+		// Another host's server forward ID is only a plain forward of the local server here.
+		expect(await runRexCommand("forward close srv-4", deps)).toEqual({
+			level: "info",
+			message: "Closed forward srv-4 on the local Rex server.",
+		});
+		expect(callsOf(proc)).toEqual([["forward", "close", "--", "srv-4"]]);
+		expect(forwards.closedIds).toEqual(["fwd-1"]);
 	});
 
 	test("close --all closes every managed forward and sweeps the local session's forwards", async () => {
@@ -2322,7 +2389,8 @@ describe("multi-host /rex clean, focus, and status", () => {
 		]);
 		expect(registry.list().map((e) => e.blockId)).toEqual(["block:01a2-wat333", "block:01a2-wat444"]);
 		expect(forwards.closeAllCalls).toBe(1);
-		expect(closedBlocks).toEqual([[LOCAL_PANE, "block:01a2-own112", REMOTE_PANE]]);
+		// Only the local closes are reported for sibling pruning: the remote pane's ID is not a block of this session.
+		expect(closedBlocks).toEqual([[LOCAL_PANE, "block:01a2-own112"]]);
 		expect(state.changed).toBe(1);
 	});
 
@@ -2595,7 +2663,7 @@ describe("/rex focus keeps each block on the server it was found on", () => {
 		]);
 	});
 
-	test("/rex focus --all focuses a scanned agent on the local server though a tracked remote pane shares its ID, and a tracked-only pane on its host", async () => {
+	test("/rex focus --all focuses a scanned agent on the local server and the tracked pane that shares its ID on its own host", async () => {
 		const world = focusWorld(
 			{ "session:s1": [terminalBlock("block:self", "omp"), terminalBlock(SHARED, "agent-a")] },
 			{ [SHARED]: { app: "claude", state: "working", title: "Refactoring" } },
@@ -2606,8 +2674,14 @@ describe("/rex focus keeps each block on the server it was found on", () => {
 			level: "info",
 			message: 'Focused Rex pane "agent-a" [dup777].',
 		});
-		// The tracked pane that shares the agent's ID is not offered a second time.
-		expect(agent.calls[0].options).toHaveLength(2);
+		// The tracked pane that shares the agent's ID lives on another host, so it is a different pane and is offered too.
+		expect(agent.calls[0].options).toHaveLength(3);
+
+		const shared = recordingSelect((options) => options.find((o) => o.startsWith("build")));
+		expect(await runRexCommand("focus --all", { ...world.deps, select: shared.select })).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "build" [dup777] on gpu-box.',
+		});
 
 		const remote = recordingSelect((options) => options.find((o) => o.startsWith("gpu-only")));
 		expect(await runRexCommand("focus --all", { ...world.deps, select: remote.select })).toEqual({
@@ -2620,6 +2694,7 @@ describe("/rex focus keeps each block on the server it was found on", () => {
 		});
 		expect(world.focused).toEqual([
 			{ server: undefined, blockId: SHARED },
+			{ server: "gpu-box", blockId: SHARED },
 			{ server: "gpu-box", blockId: GPU_ONLY },
 			{ server: "gpu-box", blockId: SHARED },
 		]);
@@ -2700,5 +2775,123 @@ describe("completions for hosts, open, and forward", () => {
 		expect(getRexArgumentCompletions("forward close fwd-1 ", registry, forwards)).toBeNull();
 		expect(getRexArgumentCompletions("forward close --all ", registry, forwards)).toBeNull();
 		expect(getRexArgumentCompletions("forward close zzz", registry, forwards)).toBeNull();
+	});
+});
+
+describe("/rex commands when a block ID is shared across Rex hosts", () => {
+	// Block IDs are only unique within one Rex server: a pane tracked on gpu-box can share its ID with a block of this session.
+	const SHARED = "block:01a2-dup777";
+	const LOCAL_OWNED = "block:01a2-own111";
+	const HOST = "gpu-box";
+
+	function setup(options: { readonly localOwned?: boolean } = {}) {
+		const focused: Array<{ readonly block: string; readonly server: string | undefined }> = [];
+		const proc = hostProc((args, server) => {
+			if (args[0] === "block" && args[1] === "focus") {
+				focused.push({ block: args[2], server });
+				return undefined;
+			}
+			if (server !== undefined) return undefined;
+			if (args[0] === "block" && args[1] === "ls") {
+				return okJson({
+					blocks: [terminalBlock("block:self", "omp"), terminalBlock(SHARED, "local-logs"), terminalBlock(LOCAL_OWNED, "dev")],
+				});
+			}
+			return undefined;
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: SHARED,
+			label: "train",
+			placement: "window",
+			host: HOST,
+			sessionId: "session:r1",
+			createdAt: 1,
+		});
+		if (options.localOwned !== false) {
+			registry.addOwned({ blockId: LOCAL_OWNED, label: "dev", placement: "split-right", createdAt: 2 });
+		}
+		return { proc, registry, focused, deps: baseDeps(createRexClient({ processPort: proc }), registry) };
+	}
+
+	test("/rex watch refuses the local block, offers it in the picker, and leaves the remote pane untouched", async () => {
+		const h = setup();
+		let changed = 0;
+		const deps = { ...h.deps, onRegistryChanged: () => void changed++ };
+
+		for (const target of [SHARED, "local-logs"]) {
+			const res = await runRexCommand(`watch ${target} --writable --wake`, deps);
+			expect({ target, level: res.level }).toEqual({ target, level: "warning" });
+			expect(res.message).toContain('"train" [dup777]');
+			expect(res.message).toContain(HOST);
+		}
+		const picker = recordingSelect((options) => options.find((o) => o.includes("local-logs")));
+		const viaPicker = await runRexCommand("watch", { ...deps, select: picker.select });
+		expect(picker.calls[0].options).toHaveLength(1);
+		expect(viaPicker.level).toBe("warning");
+		expect(viaPicker.message).toContain(HOST);
+
+		expect(h.registry.get(SHARED)).toMatchObject({
+			role: "owned",
+			label: "train",
+			host: HOST,
+			sessionId: "session:r1",
+			wakeOnFail: false,
+		});
+		expect(changed).toBe(0);
+		expect(h.proc.calls.filter((call) => call.args.includes("call"))).toEqual([]);
+	});
+
+	test("/rex panes lists the local sibling that shares its ID with a tracked remote pane", async () => {
+		const res = await runRexCommand("panes", setup().deps);
+		expect(res.message).toContain("Untracked sibling terminal blocks (1):");
+		expect(res.message).toContain(`  - local-logs [dup777] (${SHARED})`);
+	});
+
+	test("/rex focus picks the pane an entry stands for, not the one that shares its block ID", async () => {
+		const h = setup();
+		const local = recordingSelect((options) => options.find((o) => o.includes("local-logs")));
+		expect(await runRexCommand("focus", { ...h.deps, select: local.select })).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "local-logs" [dup777].',
+		});
+		expect(local.calls[0].options).toHaveLength(3);
+
+		const remote = recordingSelect((options) => options.find((o) => o.includes("train")));
+		expect(await runRexCommand("focus", { ...h.deps, select: remote.select })).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "train" [dup777] on gpu-box.',
+		});
+		expect(h.focused).toEqual([
+			{ block: SHARED, server: undefined },
+			{ block: SHARED, server: HOST },
+		]);
+	});
+
+	test("/rex clean reports only the local panes it closed, so a remote close never prunes a local sibling", async () => {
+		const mixed = setup();
+		const closed: string[][] = [];
+		let changed = 0;
+		const res = await runRexCommand("clean", {
+			...mixed.deps,
+			onBlocksClosed: (ids) => closed.push([...ids]),
+			onRegistryChanged: () => void changed++,
+		});
+		expect(res.message).toContain("Closed 2 owned companion panes");
+		expect(closed).toEqual([[LOCAL_OWNED]]);
+		expect(changed).toBe(1);
+		expect(mixed.registry.list()).toEqual([]);
+
+		const remoteOnly = setup({ localOwned: false });
+		const none: string[][] = [];
+		changed = 0;
+		const remoteRes = await runRexCommand("clean", {
+			...remoteOnly.deps,
+			onBlocksClosed: (ids) => none.push([...ids]),
+			onRegistryChanged: () => void changed++,
+		});
+		expect(remoteRes.message).toContain("Closed 1 owned companion pane");
+		expect(none).toEqual([]);
+		expect(changed).toBe(1);
 	});
 });

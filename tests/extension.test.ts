@@ -2908,3 +2908,29 @@ describe("omp-rex /rex forward commands share the tools' forward manager", () =>
 		]);
 	});
 });
+
+describe("omp-rex when a pane on another Rex host shares a local sibling's block ID", () => {
+	// Block IDs are only unique within one Rex server, so `train` on gpu-box can carry the ID of `local-logs` here.
+	const SHARED = "block:01a2-dup777";
+
+	test("neither hides the sibling from the context nor prunes it when the remote pane is closed at shutdown", async () => {
+		const { fake, proc } = multiHostSetup({
+			config: { closeOwnedOnExit: true },
+			blocks: { "": [terminal(SELF, "omp"), terminal(SHARED, "local-logs")], [GPU]: [terminal(SHARED, "train")] },
+		});
+		const ui = createUiCtx();
+		ui.ctx.sessionManager = sessionWithPanes([remotePane(SHARED, GPU, GPU_SESSION, { label: "train" })]);
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+
+		const siblingLine = "Other panes in session (attach via /rex watch <id>): local-logs [dup777]";
+		const prompt = () =>
+			(fake.handlers.get("before_agent_start")?.({ systemPrompt: "Base" }, ui.ctx) as { systemPrompt?: string })
+				.systemPrompt;
+		expect(prompt()).toContain("- train [dup777] (owned, rw, running, host=gpu-box)");
+		expect(prompt()?.split("\n")).toContain(siblingLine);
+
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+		expect(argsOf(proc)).toContainEqual(["-S", GPU, "block", "close", SHARED]);
+		expect(prompt()?.split("\n")).toContain(siblingLine);
+	});
+});
