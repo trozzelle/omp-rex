@@ -49,6 +49,13 @@ function luaTableSource(lua: string, name: string): string {
 	return match![0];
 }
 
+/** Top-level `local NAME = <single-line value>` from the generated file. */
+function luaLocalSource(lua: string, name: string): string {
+	const match = new RegExp(`^local ${name} = [^\\n]+$`, "m").exec(lua);
+	expect(match).not.toBeNull();
+	return match![0];
+}
+
 describe("resolveOmpLuaFilePath", () => {
 	test("uses XDG_CONFIG_HOME when absolute", () => {
 		expect(resolveOmpLuaFilePath({ XDG_CONFIG_HOME: "/xdg" }, "/home/u")).toBe("/xdg/rex/omp.lua");
@@ -104,7 +111,8 @@ describe("renderOmpLua", () => {
 		expect(section).toContain("data = PASTE_START .. sanitize_paste(payload) .. PASTE_END }");
 		expect(section).toContain('"write"');
 		expect(section).not.toMatch(/\\r|\\13/);
-		expect(section).toContain("max_bytes = 32768");
+		expect(lua).toContain("local MAX_FORMAT_BYTES = 32768");
+		expect(section).toContain("max_bytes = MAX_FORMAT_BYTES");
 		expect(section).toContain("target_block_id");
 	});
 
@@ -311,5 +319,133 @@ describe("live Rex Lua 5.1", () => {
 			"old-done",
 			"unknown",
 		]);
+	});
+
+	test.skipIf(!rexAvailable)("sanitize_line keeps a complete trailing multi-byte character", () => {
+		const { lua } = renderOmpLua({ ompBinPath: OMP_BIN });
+		const script = [
+			luaFunctionSource(lua, "sanitize_line"),
+			"return {",
+			'  whole = sanitize_line("abc\\195\\169def", 5),',
+			'  split = sanitize_line("abc\\195\\169def", 4),',
+			'  wide = sanitize_line("ab\\226\\128\\166cd", 4),',
+			"}",
+		].join("\n");
+		const res = rexDo(["-e", script, "--json"]);
+		expect(res.status).toBe(0);
+		expect(JSON.parse(res.stdout)).toEqual({
+			whole: "abc\u00e9\u2026",
+			split: "abc\u2026",
+			wide: "ab\u2026",
+		});
+	});
+
+	test.skipIf(!rexAvailable)("describe_entry shows the wire-schema msg without a title", () => {
+		const { lua } = renderOmpLua({ ompBinPath: OMP_BIN });
+		const script = [
+			...["short_id", "sanitize_line", "describe_entry"].map((name) => luaFunctionSource(lua, name)),
+			"return {",
+			'  msg = describe_entry({ state = "blocked", block_id = "block:abc123", session_label = "s", root = { msg = "Approve edit\\nnow", kind = "permission" } }),',
+			'  legacy = describe_entry({ state = "done", block_id = "block:abc123", root = { title = "T" } }),',
+			"}",
+		].join("\n");
+		const res = rexDo(["-e", script, "--json"]);
+		expect(res.status).toBe(0);
+		expect(JSON.parse(res.stdout)).toEqual({
+			msg: "blocked(permission) \u00b7 s \u00b7 abc123 \u00b7 Approve edit now",
+			legacy: "done \u00b7 abc123 \u00b7 T",
+		});
+	});
+
+	test.skipIf(!rexAvailable)("resolve_cwd accepts plain paths and file URLs from pwd", () => {
+		const { lua } = renderOmpLua({ ompBinPath: OMP_BIN });
+		const script = [
+			luaFunctionSource(lua, "decode_file_url"),
+			"local pwd_value",
+			"local function terminal_call(method)",
+			'  if method == "process" then return { foreground = {} } end',
+			"  return { pwd = pwd_value }",
+			"end",
+			luaFunctionSource(lua, "resolve_cwd"),
+			'local ctx = { session_id = "s", block_id = "b" }',
+			"local out = {}",
+			'pwd_value = "/Users/me/My Dir"; out.plain = resolve_cwd(ctx)',
+			'pwd_value = "file://host/Users/me/My%20Dir"; out.url = resolve_cwd(ctx)',
+			'pwd_value = "/bad\\npath"; out.control = resolve_cwd(ctx) or "none"',
+			'pwd_value = "relative"; out.relative = resolve_cwd(ctx) or "none"',
+			"return out",
+		].join("\n");
+		const res = rexDo(["-e", script, "--json"]);
+		expect(res.status).toBe(0);
+		expect(JSON.parse(res.stdout)).toEqual({
+			plain: "/Users/me/My Dir",
+			url: "/Users/me/My Dir",
+			control: "none",
+			relative: "none",
+		});
+	});
+
+	test.skipIf(!rexAvailable)("an omp that exited back to a shell is not a live omp target", () => {
+		const { lua } = renderOmpLua({ ompBinPath: OMP_BIN });
+		const script = [
+			luaFunctionSource(lua, "is_live_omp"),
+			"return {",
+			'  exited = is_live_omp({ app = "omp", state = "done", fg_name = "zsh", fg_pid = 200, root = { owner = { pid = 100 } } }),',
+			'  stale_working = is_live_omp({ app = "omp", state = "working", fg_name = "zsh", fg_pid = 200, root = { owner = { pid = 100 } } }),',
+			'  working = is_live_omp({ app = "omp", state = "working", fg_name = "omp", fg_pid = 100, root = { owner = { pid = 100 } } }),',
+			'  status_only = is_live_omp({ app = "omp", state = "blocked", fg_name = "bun", fg_pid = 100, root = { owner = { pid = 100 } } }),',
+			'  no_owner = is_live_omp({ app = "omp", state = "idle", root = {} }),',
+			'  shell_omp = is_live_omp({ state = "idle", fg_name = "omp", fg_pid = 5 }),',
+			'  other = is_live_omp({ app = "claude", state = "working", fg_name = "claude", fg_pid = 5 }),',
+			"}",
+		].join("\n");
+		const res = rexDo(["-e", script, "--json"]);
+		expect(res.status).toBe(0);
+		expect(JSON.parse(res.stdout)).toEqual({
+			exited: false,
+			stale_working: false,
+			working: true,
+			status_only: true,
+			no_owner: true,
+			shell_omp: true,
+			other: false,
+		});
+	});
+
+	test.skipIf(!rexAvailable)("a truncated format reply is completed from the end of the blob", () => {
+		const { lua } = renderOmpLua({ ompBinPath: OMP_BIN });
+		const script = [
+			...["MAX_FORMAT_BYTES", "MAX_BLOB_READS"].map((name) => luaLocalSource(lua, name)),
+			"local blob = string.rep(\"H\", 40000) .. string.rep(\"T\", 32768)",
+			"local calls = {}",
+			"local function terminal_call(method, _, _, args)",
+			'  calls[#calls + 1] = { method = method, offset = args.offset, max_bytes = args.max_bytes }',
+			"  -- Serve at most 10000 bytes a call, like a server that returns short reads.",
+			"  local data = blob:sub(args.offset + 1, args.offset + math.min(args.max_bytes, 10000))",
+			"  return { data = data, total = #blob, eof = args.offset + #data >= #blob }",
+			"end",
+			luaFunctionSource(lua, "read_format_tail"),
+			'local tail = read_format_tail("s", "b", { content = string.rep("H", 32768), id = 7, total = #blob })',
+			'local whole = read_format_tail("s", "b", { content = "small", total = 5 })',
+			'local no_id = read_format_tail("s", "b", { content = "x", total = 99999 })',
+			"return {",
+			"  tail_len = #tail,",
+			'  only_t = tail:find("H") == nil,',
+			"  reads = #calls,",
+			"  first_offset = calls[1].offset,",
+			"  whole = whole,",
+			"  no_id = no_id,",
+			"}",
+		].join("\n");
+		const res = rexDo(["-e", script, "--json"]);
+		expect(res.status).toBe(0);
+		expect(JSON.parse(res.stdout)).toEqual({
+			tail_len: 32768,
+			only_t: true,
+			reads: 4,
+			first_offset: 40000,
+			whole: "small",
+			no_id: "x",
+		});
 	});
 });

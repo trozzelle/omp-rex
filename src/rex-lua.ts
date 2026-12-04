@@ -40,6 +40,8 @@ const INIT_LUA_HINT =
 const OMP_ACTIONS_LUA_TEMPLATE = String.raw`
 local TERMINAL_CREATOR = "com.superlogical.terminal"
 local MAX_TERMINAL_BLOCKS = 64
+local MAX_FORMAT_BYTES = 32768
+local MAX_BLOB_READS = 8
 local PASTE_START = "\27[200~"
 local PASTE_END = "\27[201~"
 
@@ -76,7 +78,13 @@ local function sanitize_line(value, max_bytes)
   s = s:gsub(" $", "")
   if max_bytes and #s > max_bytes then
     s = s:sub(1, max_bytes)
-    s = s:gsub("[\192-\255][\128-\191]*$", "")
+    -- Drop a trailing UTF-8 sequence only when the cut left it incomplete.
+    local lead = s:find("[\192-\255][\128-\191]*$")
+    if lead then
+      local b = s:byte(lead)
+      local expected = b < 224 and 2 or (b < 240 and 3 or 4)
+      if #s - lead + 1 < expected then s = s:sub(1, lead - 1) end
+    end
     s = s .. "@ELLIPSIS@"
   end
   return s
@@ -132,9 +140,9 @@ local function focus_cross_session(ctx, target)
   return err
 end
 
--- Terminal blocks across sessions, the action's own session first, capped at
--- MAX_TERMINAL_BLOCKS. With probe_process, blocks that report no omp status are asked for
--- their foreground process so a plain "omp" in a shell still counts.
+-- Terminal blocks that are placed in a window, across sessions, the action's own session
+-- first, capped at MAX_TERMINAL_BLOCKS. With probe_process, every block is asked for its
+-- foreground process so exited agents and plain "omp" in a shell can be told apart.
 local function scan_terminal_blocks(ctx, probe_process)
   pcall(rex.call, "session.attach_all", { event_scope = "session" })
   local listed = rex.call("session.list", {})
@@ -158,16 +166,18 @@ local function scan_terminal_blocks(ctx, probe_process)
     local blocks = rex.call("session.list_blocks", { session_id = s.session_id })
     if type(blocks) == "table" and type(blocks.blocks) == "table" then
       for _, b in ipairs(blocks.blocks) do
-        if type(b) == "table" and b.creator_name == TERMINAL_CREATOR and type(b.block_id) == "string" then
+        if type(b) == "table" and b.creator_name == TERMINAL_CREATOR and type(b.block_id) == "string"
+          and b.placement == "placed" then
           if #entries >= MAX_TERMINAL_BLOCKS then truncated = true; break end
           local status = terminal_call("program_status", s.session_id, b.block_id)
           local root = type(status) == "table" and extract_root_status(status.records) or nil
           local app = root and (root.effective_app or root.app) or nil
-          local fg_name = nil
-          if probe_process and not (type(app) == "string" and app:lower() == "omp") then
+          local fg_name, fg_pid = nil, nil
+          if probe_process then
             local proc = terminal_call("process", s.session_id, b.block_id)
             if type(proc) == "table" and type(proc.foreground) == "table" then
               fg_name = proc.foreground.name
+              fg_pid = proc.foreground.pid
             end
           end
           entries[#entries + 1] = {
@@ -179,6 +189,7 @@ local function scan_terminal_blocks(ctx, probe_process)
             root = root,
             app = app,
             fg_name = fg_name,
+            fg_pid = fg_pid,
             state = root and normalize_state(root.state) or "idle",
             updated_at = root and type(root.updated_at) == "string" and root.updated_at or "",
           }
@@ -206,7 +217,7 @@ local function describe_entry(entry)
   local parts = { state }
   if entry.session_label ~= nil then parts[#parts + 1] = sanitize_line(entry.session_label, 40) end
   parts[#parts + 1] = short_id(entry.block_id)
-  local detail = entry.root and (entry.root.message or entry.root.title) or nil
+  local detail = entry.root and (entry.root.msg or entry.root.message or entry.root.title) or nil
   if detail ~= nil then
     detail = sanitize_line(detail, 80)
     if detail ~= "" then parts[#parts + 1] = detail end
@@ -218,6 +229,43 @@ local function entry_title(entry)
   local title = sanitize_line(entry.label, 80)
   if title == "" then title = "terminal " .. short_id(entry.block_id) end
   return title
+end
+
+-- An agent pane is live while omp is its foreground process. A surviving omp status record
+-- only counts while it is not done/error and its owner is still the foreground process, so an
+-- omp that exited back to a shell is not a target.
+local function is_live_omp(entry)
+  if type(entry.fg_name) == "string" and entry.fg_name:lower() == "omp" then return true end
+  if type(entry.app) ~= "string" or entry.app:lower() ~= "omp" then return false end
+  if entry.state ~= "working" and entry.state ~= "blocked" and entry.state ~= "idle" then return false end
+  local owner = entry.root and entry.root.owner
+  if type(owner) ~= "table" or entry.fg_pid == nil then return true end
+  return owner.pid == entry.fg_pid
+end
+
+-- The newest max_bytes of a format reply. A reply with an id holds only the first part, so
+-- the end of the output is read from the blob.
+local function read_format_tail(session_id, block_id, formatted)
+  local total = formatted.total
+  if formatted.id == nil or type(total) ~= "number" or total <= MAX_FORMAT_BYTES then
+    return formatted.content
+  end
+  local offset = math.max(0, total - MAX_FORMAT_BYTES)
+  local chunks = {}
+  for _ = 1, MAX_BLOB_READS do
+    local chunk, err = terminal_call("blob_read", session_id, block_id,
+      { id = formatted.id, offset = offset, max_bytes = MAX_FORMAT_BYTES })
+    if chunk == nil then error(err or "could not read the pane output", 0) end
+    local data = type(chunk.data) == "string" and chunk.data or ""
+    if #data == 0 then break end
+    chunks[#chunks + 1] = data
+    offset = offset + #data
+    if chunk.eof then break end
+  end
+  local text = table.concat(chunks)
+  -- The cut may land inside a character: drop its orphaned continuation bytes.
+  text = text:gsub("^[\128-\191]+", "")
+  return text
 end
 
 local function last_lines(text, count)
@@ -250,7 +298,11 @@ local function resolve_cwd(ctx)
     if type(cwd) == "string" and cwd:sub(1, 1) == "/" and not cwd:find("%c") then return cwd end
   end
   local pwd = terminal_call("pwd", ctx.session_id, ctx.block_id)
-  if type(pwd) == "table" then return decode_file_url(pwd.pwd) end
+  if type(pwd) == "table" then
+    local plain = pwd.pwd
+    if type(plain) == "string" and plain:sub(1, 1) == "/" and not plain:find("%c") then return plain end
+    return decode_file_url(plain)
+  end
   return nil
 end
 
@@ -376,17 +428,15 @@ rex.action{
     if count < 1 then count = 1 elseif count > 500 then count = 500 end
 
     local formatted, ferr = terminal_call("format", ctx.session_id, ctx.block_id,
-      { trim = true, unwrap = true, max_bytes = 32768 })
+      { trim = true, unwrap = true, max_bytes = MAX_FORMAT_BYTES })
     if formatted == nil then error(ferr or "omp_send_tail: could not read the pane", 0) end
-    local tail = last_lines(formatted.content, count)
+    local tail = last_lines(read_format_tail(ctx.session_id, ctx.block_id, formatted), count)
     if tail == "" then return { sent = false, reason = "empty" } end
 
     local entries = scan_terminal_blocks(ctx, true)
     local candidates = {}
     for _, entry in ipairs(entries) do
-      local app = type(entry.app) == "string" and entry.app:lower() or nil
-      local fg = type(entry.fg_name) == "string" and entry.fg_name:lower() or nil
-      if entry.block_id ~= ctx.block_id and (app == "omp" or fg == "omp") then
+      if entry.block_id ~= ctx.block_id and is_live_omp(entry) then
         candidates[#candidates + 1] = entry
       end
     end
