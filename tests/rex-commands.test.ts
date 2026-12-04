@@ -2475,6 +2475,157 @@ describe("multi-host /rex clean, focus, and status", () => {
 	});
 });
 
+describe("/rex focus keeps each block on the server it was found on", () => {
+	// Block IDs are only unique within one Rex server, so a block of the local server can carry the ID
+	// of a pane tracked on gpu-box: where a target was found, not its ID, says where to focus it.
+	const SHARED = "block:01a2-dup777";
+	const GPU_ONLY = "block:01a2-gpu888";
+
+	interface FocusCall {
+		readonly server: string | undefined;
+		readonly blockId: string;
+	}
+
+	/** The local Rex server's sessions with their blocks and reported program statuses, plus two panes tracked on gpu-box. */
+	function focusWorld(
+		sessions: Readonly<Record<string, readonly unknown[]>>,
+		statuses: Readonly<Record<string, Record<string, unknown>>> = {},
+	) {
+		const focused: FocusCall[] = [];
+		const proc = hostProc((args, server) => {
+			if (args[0] === "block" && args[1] === "focus") {
+				focused.push({ server, blockId: args[2] });
+				return undefined;
+			}
+			// gpu-box is never asked anything else: its panes are known only through the registry.
+			if (server !== undefined) return undefined;
+			if (args[0] === "ls") {
+				return okJson({ sessions: Object.keys(sessions).map((id) => ({ session_id: id, label: id })) });
+			}
+			if (args[0] === "block" && args[1] === "ls") return okJson({ blocks: sessions[args[3]] ?? [] });
+			if (args[0] === "api" && args[1] === "call") {
+				const { block_id: blockId } = JSON.parse(args[3]) as { block_id: string };
+				const status = statuses[blockId];
+				return okJson({ records: status ? [status] : [] });
+			}
+			return undefined;
+		});
+		const registry = createPaneRegistry("block:self");
+		for (const [blockId, label] of [
+			[SHARED, "build"],
+			[GPU_ONLY, "gpu-only"],
+		] as const) {
+			registry.addOwned({
+				blockId,
+				label,
+				placement: "window",
+				host: "gpu-box",
+				sessionId: "session:r1",
+				createdAt: 1,
+			});
+		}
+		return { focused, registry, deps: baseDeps(createRexClient({ processPort: proc }), registry) };
+	}
+
+	test("a typed target is focused where it was found, though its block ID is a tracked remote pane's", async () => {
+		// The local session's `logs` block has the ID of the pane tracked as `build` on gpu-box.
+		const sibling = focusWorld({
+			"session:s1": [terminalBlock("block:self", "omp"), terminalBlock(SHARED, "logs")],
+		});
+		expect(await runRexCommand("focus logs", sibling.deps)).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "logs" [dup777].',
+		});
+		expect(await runRexCommand("focus build", sibling.deps)).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "build" [dup777] on gpu-box.',
+		});
+		expect(sibling.focused).toEqual([
+			{ server: undefined, blockId: SHARED },
+			{ server: "gpu-box", blockId: SHARED },
+		]);
+
+		// So is a block of another session of the local server...
+		const other = focusWorld({
+			"session:s1": [terminalBlock("block:self", "omp")],
+			"session:s2": [terminalBlock(SHARED, "far-agent")],
+		});
+		expect(await runRexCommand("focus far-agent", other.deps)).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "far-agent" [dup777].',
+		});
+		expect(other.focused).toEqual([{ server: undefined, blockId: SHARED }]);
+
+		// ...and a full block ID that only the local server is assumed to know.
+		expect(await runRexCommand("focus block:01a2-ext999", other.deps)).toEqual({
+			level: "info",
+			message: "Focused Rex pane block:01a2-ext999.",
+		});
+		expect(other.focused.at(-1)).toEqual({ server: undefined, blockId: "block:01a2-ext999" });
+	});
+
+	test("the /rex focus picker focuses each pick on the server it was listed from, even if its pane stops being tracked first", async () => {
+		const world = focusWorld({
+			"session:s1": [terminalBlock("block:self", "omp"), terminalBlock("block:01a2-sib200", "logs")],
+		});
+		const picking = (name: string) => recordingSelect((options) => options.find((o) => o.startsWith(name)));
+
+		expect(await runRexCommand("focus", { ...world.deps, select: picking("logs").select })).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "logs" [sib200].',
+		});
+		expect(await runRexCommand("focus", { ...world.deps, select: picking("build").select })).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "build" [dup777] on gpu-box.',
+		});
+
+		// A pane that drops out of the registry while the picker is open is still on its host.
+		const vanishing = recordingSelect((options) => {
+			world.registry.remove(SHARED);
+			return options.find((o) => o.startsWith("build"));
+		});
+		expect(await runRexCommand("focus", { ...world.deps, select: vanishing.select })).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "build" [dup777] on gpu-box.',
+		});
+		expect(world.focused).toEqual([
+			{ server: undefined, blockId: "block:01a2-sib200" },
+			{ server: "gpu-box", blockId: SHARED },
+			{ server: "gpu-box", blockId: SHARED },
+		]);
+	});
+
+	test("/rex focus --all focuses a scanned agent on the local server though a tracked remote pane shares its ID, and a tracked-only pane on its host", async () => {
+		const world = focusWorld(
+			{ "session:s1": [terminalBlock("block:self", "omp"), terminalBlock(SHARED, "agent-a")] },
+			{ [SHARED]: { app: "claude", state: "working", title: "Refactoring" } },
+		);
+
+		const agent = recordingSelect((options) => options.find((o) => o.startsWith("agent-a")));
+		expect(await runRexCommand("focus --all", { ...world.deps, select: agent.select })).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "agent-a" [dup777].',
+		});
+		// The tracked pane that shares the agent's ID is not offered a second time.
+		expect(agent.calls[0].options).toHaveLength(2);
+
+		const remote = recordingSelect((options) => options.find((o) => o.startsWith("gpu-only")));
+		expect(await runRexCommand("focus --all", { ...world.deps, select: remote.select })).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "gpu-only" [gpu888] on gpu-box.',
+		});
+		expect(await runRexCommand("focus build", world.deps)).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "build" [dup777] on gpu-box.',
+		});
+		expect(world.focused).toEqual([
+			{ server: undefined, blockId: SHARED },
+			{ server: "gpu-box", blockId: GPU_ONLY },
+			{ server: "gpu-box", blockId: SHARED },
+		]);
+	});
+});
+
 describe("completions for hosts, open, and forward", () => {
 	const registry = createPaneRegistry("block:self");
 	registry.addOwned({ blockId: LOCAL_PANE, label: "dev", placement: "split-right", createdAt: 1 });

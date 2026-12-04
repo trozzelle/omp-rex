@@ -538,14 +538,32 @@ async function handleAgents(
 	};
 }
 
+/** A block to focus and the Rex host it runs on: no host for a block of the local server. */
 type FocusTarget =
-	| { readonly ok: true; readonly blockId: string; readonly label: string | null }
+	| {
+			readonly ok: true;
+			readonly blockId: string;
+			readonly label: string | undefined;
+			readonly host: string | undefined;
+	  }
 	| { readonly ok: false; readonly error: string };
 
 async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise<FocusTarget> {
+	// Only a tracked pane can live on a remote host, and it brings its host along.
 	const tracked = deps.registry.resolveTarget(target);
-	if (tracked.ok) return { ok: true, blockId: tracked.entry.blockId, label: tracked.entry.label };
+	if (tracked.ok) {
+		const { blockId, label, host } = tracked.entry;
+		return { ok: true, blockId, label, host };
+	}
 	if (tracked.reason !== "not_found") return { ok: false, error: tracked.error };
+
+	// Every other source belongs to the local Rex server: a block is never matched to a tracked pane by its ID.
+	const local = (block: { readonly blockId: string; readonly label?: string }): FocusTarget => ({
+		ok: true,
+		blockId: block.blockId,
+		label: block.label || undefined,
+		host: undefined,
+	});
 
 	const notFound = (trimmed: string): string => `No Rex pane matching "${trimmed}".`;
 	const listErrors: string[] = [];
@@ -555,7 +573,7 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 		if (listed.ok) {
 			deps.onSessionBlocksListed?.(listed.blocks);
 			const matched = resolveBlockTarget(target, listed.blocks, notFound);
-			if (matched.ok) return { ok: true, blockId: matched.item.blockId, label: matched.item.label || null };
+			if (matched.ok) return local(matched.item);
 			if (matched.reason !== "not_found") return { ok: false, error: matched.error };
 		} else {
 			listErrors.push(listed.error);
@@ -563,7 +581,7 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 	}
 
 	if (target.startsWith("block:") && target.length > "block:".length && isValidRexBlock(target)) {
-		return { ok: true, blockId: target, label: null };
+		return local({ blockId: target });
 	}
 
 	// Short IDs and labels listed by `/rex agents --all` can belong to other sessions.
@@ -577,7 +595,7 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 			else listErrors.push(res.error);
 		}
 		const matched = resolveBlockTarget(target, blocks, notFound);
-		if (matched.ok) return { ok: true, blockId: matched.item.blockId, label: matched.item.label || null };
+		if (matched.ok) return local(matched.item);
 		if (matched.reason !== "not_found") return { ok: false, error: matched.error };
 	} else {
 		listErrors.push(sessions.error);
@@ -592,16 +610,20 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 	};
 }
 
+/**
+ * Focuses a block on `host` (a Rex host label), or on the local server when there is none. The
+ * caller says where the block lives: block IDs are only unique within one Rex server, so neither
+ * the pane registry nor anything else can tell a block's host from its ID.
+ */
 async function focusBlockById(
 	blockId: string,
-	label: string | null,
+	label: string | undefined,
 	deps: RexCommandDeps,
+	host?: string,
 ): Promise<RexCommandResult> {
-	// A tracked remote pane is focused on its own host.
-	const entry = deps.registry.get(blockId);
-	const where = entry?.host !== undefined ? ` on ${display(entry.host, MAX_HOST_CHARS)}` : "";
+	const where = host !== undefined ? ` on ${display(host, MAX_HOST_CHARS)}` : "";
 	const ref = `${label ? formatPaneRef(label, blockId) : blockId}${where}`;
-	const focused = await deps.rex.focusBlock(blockId, undefined, paneServerScope(entry));
+	const focused = await deps.rex.focusBlock(blockId, undefined, paneServerScope({ host }));
 	if (!focused.ok) {
 		return {
 			level: "error",
@@ -625,7 +647,9 @@ async function focusViaPicker(select: SelectFn, deps: RexCommandDeps): Promise<R
 			siblings = getUntrackedSiblingTerminals(listed.blocks, deps.rexBlock, deps.registry);
 		}
 	}
-	const items = buildFocusPickerItems(deps.registry.list(), siblings);
+	// A pick is resolved against the list the picker was built from, not looked up by block ID later.
+	const tracked = deps.registry.list();
+	const items = buildFocusPickerItems(tracked, siblings);
 	if (items.length === 0) {
 		return { level: "info", message: "No Rex panes to focus." };
 	}
@@ -633,9 +657,10 @@ async function focusViaPicker(select: SelectFn, deps: RexCommandDeps): Promise<R
 	if (outcome.failure) return outcome.failure;
 	const picked = outcome.item;
 	if (!picked) return CANCELLED;
-	const label =
-		deps.registry.get(picked.id)?.label ?? siblings.find((b) => b.blockId === picked.id)?.label;
-	return focusBlockById(picked.id, label || null, deps);
+	// An untracked sibling is a block of the local session; only a tracked pane can live on a remote host.
+	const pane = tracked.find((entry) => entry.blockId === picked.id);
+	const label = pane?.label ?? siblings.find((b) => b.blockId === picked.id)?.label;
+	return focusBlockById(picked.id, label, deps, pane?.host);
 }
 
 async function focusViaServerPicker(select: SelectFn, deps: RexCommandDeps): Promise<RexCommandResult> {
@@ -663,10 +688,11 @@ async function focusViaServerPicker(select: SelectFn, deps: RexCommandDeps): Pro
 	if (outcome.failure) return outcome.failure;
 	const picked = outcome.item;
 	if (!picked) return CANCELLED;
-	const label =
-		agents.find((a) => a.blockId === picked.id)?.label ??
-		deps.registry.get(picked.id)?.label;
-	return focusBlockById(picked.id, label || null, deps);
+	// A scanned agent is a block of the local server, even when a tracked pane on another host has the
+	// same ID (the picker then lists the agent only). Only a tracked-only pick can be on a remote host.
+	const agent = agents.find((a) => a.blockId === picked.id);
+	const pane = agent === undefined ? tracked.find((entry) => entry.blockId === picked.id) : undefined;
+	return focusBlockById(picked.id, agent?.label ?? pane?.label, deps, pane?.host);
 }
 
 async function handleFocus(
@@ -711,7 +737,7 @@ async function handleFocus(
 	if (!resolved.ok) {
 		return { level: "error", message: resolved.error };
 	}
-	return focusBlockById(resolved.blockId, resolved.label, deps);
+	return focusBlockById(resolved.blockId, resolved.label, deps, resolved.host);
 }
 
 async function handleWatch(
