@@ -42,41 +42,35 @@ export function tailBoundedOutput(
 	if (normalized.length === 0) {
 		return { text: "", totalLines: 0, shownLines: 0, truncated: false, charTruncated: false };
 	}
-	const allLines = normalized.split("\n");
-	let sliced = allLines.length <= maxLines ? allLines : allLines.slice(-maxLines);
+	return tailBoundedLines(normalized.split("\n"), maxLines, maxChars);
+}
+
+/** `tailBoundedOutput` over lines that are already normalized and split. */
+export function tailBoundedLines(
+	allLines: readonly string[],
+	maxLines: number,
+	maxChars: number,
+): TailBoundedOutput {
+	if (allLines.length === 0) {
+		return { text: "", totalLines: 0, shownLines: 0, truncated: false, charTruncated: false };
+	}
+	let shownLines = Math.min(allLines.length, maxLines);
+	let joined = (allLines.length <= maxLines ? allLines : allLines.slice(-maxLines)).join("\n");
 	let truncated = allLines.length > maxLines;
 	let charTruncated = false;
-	let joined = sliced.join("\n");
 	if (joined.length > maxChars) {
 		joined = joined.slice(joined.length - maxChars);
-		sliced = joined.split("\n");
+		shownLines = joined.split("\n").length;
 		truncated = true;
 		charTruncated = true;
 	}
 	return {
 		text: joined,
 		totalLines: allLines.length,
-		shownLines: sliced.length,
+		shownLines,
 		truncated,
 		charTruncated,
 	};
 }
 
 export const MAX_CAPTURE_OUTPUT_CHARS = 65_536;
-
-/** Tail of captured pane output plus a banner describing any truncation. */
-export function formatBoundedCapture(
-	captured: { readonly text: string; readonly truncated?: boolean },
-	maxLines: number,
-): { readonly banner?: string; readonly text: string } {
-	const bounded = tailBoundedOutput(captured.text, maxLines, MAX_CAPTURE_OUTPUT_CHARS);
-	let banner: string | undefined;
-	if (bounded.charTruncated) {
-		banner = `[output truncated to last ${MAX_CAPTURE_OUTPUT_CHARS} chars; showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`;
-	} else if (captured.truncated) {
-		banner = `[output truncated from large scrollback; showing last ${bounded.shownLines} lines]`;
-	} else if (bounded.truncated) {
-		banner = `[showing last ${bounded.shownLines} of ${bounded.totalLines} lines]`;
-	}
-	return { banner, text: bounded.text };
-}

@@ -35,8 +35,20 @@ The lazy event-stream supervisor (`PaneWatcher` in `src/pane-watcher.ts`) over `
 _Avoid_: Poller, event loop
 
 **Status Wait**:
-A `rex_pane` `wait` or `worker` wait with `waitFor: "status"` (the default for interactive **Pane Workers**) that settles on a root OSC 7501 status of `done` or `error` (or `blocked` with `stopOnBlocked`), an exit, a close, a timeout, or `status_idle` once a working pane stays idle for 15 seconds. It subscribes to the **Pane Watcher** before probing `program_status`, re-probes on `stream_resumed`, and mutes the watcher's status toasts for its pane while it runs (blocked toasts stay on unless `stopOnBlocked`).
+A `rex_pane` `wait` (or `spawn`/`worker` with `wait: true`) with `waitFor: "status"` (the default for interactive **Pane Workers**) that settles on a root OSC 7501 status of `done` or `error` (or `blocked` with `stopOnBlocked`), an exit, a close, a timeout, or `status_idle` once a working pane stays idle for 15 seconds. It subscribes to the **Pane Watcher** before probing `program_status` and the block's process (an exit the watcher reported before the subscription counts), re-probes both on `stream_resumed`, and mutes the watcher's status toasts for its pane while it runs (blocked toasts stay on unless `stopOnBlocked`).
 _Avoid_: Status poll, completion check
+
+**Ready Wait**:
+A `rex_pane` `wait` (or `spawn`/`worker` with `wait: true`) with `waitFor: "port"` or `waitFor: "pattern"`, inferred when `port` or `pattern` is passed. A port wait settles with `port_ready` once the pane listens on the requested TCP port (any port when none is given), using Rex `ports` probes plus `ports_changed` events; a pattern wait settles with `pattern_matched` when a captured output line matches a JavaScript regex (at most 512 characters, case-sensitive unless `ignoreCase: true`), including a line printed just before the pane exits, and backs off its capture polling while output is unchanged. With `sinceLastRead`, only output after the **Read Cursor** can match, and a match moves the cursor past the matched line. Both fail fast on exit or close (probing the block's process at start and on `stream_resumed`, so an earlier exit is not missed) and never auto-close a pane. `port` and `pattern` are mutually exclusive and are validated before anything is spawned or waited on.
+_Avoid_: Readiness probe, health check
+
+**Fan-In Wait**:
+A `rex_pane` `wait` with `targets` (1-16 distinct panes) instead of `target`, run by `runMultiPaneWait` in `src/pane-wait-fanin.ts` with one shared timeout and options. `returnWhen: "all"` (default) waits for every pane to settle or time out and reports each outcome; `returnWhen: "any"` returns once the first pane settles, aborts the other waits, reports every pane that already settled, and lists the rest. Every target is resolved and permission-checked up front, `closeOnExit: true` requires all of them to be owned, output captures run at most six at a time, and eligible panes close in one `rex block close`.
+_Avoid_: Batch wait, parallel wait
+
+**Read Cursor**:
+The in-memory per-pane marker (`PaneReadCursor` in `src/pane-output.ts`, held on the **Pane Registry** entry and never persisted) that lets `rex_pane` `read` with `sinceLastRead: true` return only output added since the last read. It advances on a plain `read`, on any `sinceLastRead: true` read (before pattern filtering, and past new lines cut by `lines`), on the output a `wait` returns, and past the matched line of a `sinceLastRead` pattern wait; a `read` with `pattern` and no `sinceLastRead` filters the full buffer and leaves it untouched. It is located by its trailing anchor lines, tolerating redrawn lines at the end; when it cannot be located unambiguously, reads report a reset and `sinceLastRead` waits treat the current output as read.
+_Avoid_: Scroll offset, bookmark
 
 **Rex Client**:
 The boundary client (`RexClient` in `src/rex.ts`) wrapping the `rex` CLI behind `RexProcessPort` (`exec` + streaming `spawnEvents`) for pane/block operations, waiting, focusing, renaming, session inspection, server status queries, session event streaming, trust-rule queries, drift detection, and atomic `omp-resume.lua` writes.

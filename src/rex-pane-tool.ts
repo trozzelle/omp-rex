@@ -8,6 +8,14 @@ import {
 	type PaneSpawnPlacement,
 } from "./config.ts";
 import {
+	compileOutputPattern,
+	computeIncrementalCapture,
+	cursorFromLines,
+	formatPaneLines,
+	normalizeCaptureLines,
+	type CompiledOutputPattern,
+} from "./pane-output.ts";
+import {
 	WORKER_MODES,
 	formatPaneRef,
 	formatPaneSummary,
@@ -20,14 +28,20 @@ import {
 	type WorkerMode,
 } from "./pane-registry.ts";
 import {
+	MAX_WAIT_TARGETS,
+	RETURN_WHEN_MODES,
+	runMultiPaneWait,
+	type ReturnWhen,
+} from "./pane-wait-fanin.ts";
+import {
 	WAIT_FOR_MODES,
-	removeClosedBlock,
-	resolveWaitFor,
-	runPaneWait,
-	type PaneWaitReport,
+	defaultWaitTimeoutSeconds,
+	resolveWaitCondition,
 	type PaneWaitTimers,
+	type WaitConditionSpec,
 	type WaitForMode,
-} from "./pane-wait.ts";
+} from "./pane-wait-primitives.ts";
+import { removeClosedBlock, runPaneWait, type PaneWaitReport } from "./pane-wait.ts";
 import type {
 	BlockEventListener,
 	ReleaseBlockSuppression,
@@ -60,25 +74,21 @@ import {
 	type RexClient,
 	type RexProgramStatus,
 } from "./rex.ts";
-import { formatBoundedCapture, sanitizeSingleLine } from "./text.ts";
+import { sanitizeSingleLine } from "./text.ts";
 import { clearUnrefTimer, setUnrefTimer } from "./timers.ts";
 
 const SHELL_MODES = ["login", "interactive", "none"] as const;
 type ShellMode = (typeof SHELL_MODES)[number];
 const VALID_SHELL_MODES: ReadonlySet<string> = new Set(SHELL_MODES);
 const VALID_WAIT_FOR_MODES: ReadonlySet<string> = new Set(WAIT_FOR_MODES);
+const VALID_RETURN_WHEN_MODES: ReadonlySet<string> = new Set(RETURN_WHEN_MODES);
+
+const REX_PANE_ACTIONS = ["spawn", "list", "read", "send", "close", "handoff", "wait", "agents", "worker"] as const;
+type RexPaneAction = (typeof REX_PANE_ACTIONS)[number];
+const VALID_ACTIONS: ReadonlySet<string> = new Set(REX_PANE_ACTIONS);
 
 export interface RexPaneToolParams {
-	readonly action:
-		| "spawn"
-		| "list"
-		| "read"
-		| "send"
-		| "close"
-		| "handoff"
-		| "wait"
-		| "agents"
-		| "worker";
+	readonly action: RexPaneAction;
 	readonly command?: readonly string[];
 	readonly prompt?: string;
 	readonly label?: string;
@@ -111,6 +121,12 @@ export interface RexPaneToolParams {
 	readonly wait?: boolean;
 	readonly waitFor?: WaitForMode;
 	readonly stopOnBlocked?: boolean;
+	readonly targets?: readonly string[];
+	readonly returnWhen?: ReturnWhen;
+	readonly port?: number;
+	readonly pattern?: string;
+	readonly ignoreCase?: boolean;
+	readonly sinceLastRead?: boolean;
 }
 
 export interface RexPaneToolResult {
@@ -224,6 +240,10 @@ function isValidWaitForMode(value: unknown): value is WaitForMode {
 	return typeof value === "string" && VALID_WAIT_FOR_MODES.has(value);
 }
 
+function isValidReturnWhen(value: unknown): value is ReturnWhen {
+	return typeof value === "string" && VALID_RETURN_WHEN_MODES.has(value);
+}
+
 function isStringArray(value: unknown): value is readonly string[] {
 	return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
@@ -242,6 +262,29 @@ type Validated<T> =
 
 function invalid<T>(message: string): Validated<T> {
 	return { ok: false, result: errorResult(message) };
+}
+
+/**
+ * Values a parameter takes when omitted. Sending one explicitly is a no-op, so it is accepted even
+ * where the parameter does not apply (LLM callers often spell defaults out).
+ */
+const PARAM_DEFAULTS: Readonly<Record<string, unknown>> = {
+	waitFor: "auto",
+	ignoreCase: false,
+	stopOnBlocked: false,
+	closeOnExit: false,
+	includeOutput: true,
+	sinceLastRead: false,
+	returnWhen: "all",
+};
+
+/** True when `key` is set to something other than its no-op default. */
+function isExplicit(raw: Record<string, unknown>, key: string): boolean {
+	return raw[key] !== undefined && raw[key] !== PARAM_DEFAULTS[key];
+}
+
+function resolveMaxLines(lines: number | undefined, config: OmpRexConfig): number {
+	return clampInt(lines ?? config.captureMaxLines, 1, MAX_CAPTURE_LINES);
 }
 
 async function resolveSessionOrError(
@@ -343,13 +386,24 @@ interface WaitOutputArgs {
 }
 
 interface WaitArgs extends WaitOutputArgs {
-	readonly waitFor: WaitForMode;
-	readonly stopOnBlocked: boolean;
+	readonly spec: WaitConditionSpec;
+}
+
+function validatePatternArgs(
+	raw: Record<string, unknown>,
+	action: "read" | "spawn" | "wait" | "worker",
+): Validated<CompiledOutputPattern | undefined> {
+	if (!isOptionalBoolean(raw.ignoreCase)) return invalid(`${action} ignoreCase must be a boolean.`);
+	if (raw.pattern === undefined) {
+		return raw.ignoreCase === true ? invalid(`${action} ignoreCase requires a pattern.`) : { ok: true, value: undefined };
+	}
+	const compiled = compileOutputPattern(raw.pattern, raw.ignoreCase === true);
+	return compiled.ok ? { ok: true, value: compiled.compiled } : invalid(`Invalid ${action} pattern: ${compiled.error}`);
 }
 
 function validateWaitOutputArgs(
 	raw: Record<string, unknown>,
-	action: "wait" | "worker" | "handoff",
+	action: "spawn" | "wait" | "worker" | "handoff",
 ): Validated<WaitOutputArgs> {
 	if (!isOptionalFiniteNumber(raw.timeoutSeconds)) {
 		return invalid(`${action} timeoutSeconds must be a finite number.`);
@@ -370,7 +424,10 @@ function validateWaitOutputArgs(
 	};
 }
 
-function validateWaitArgs(raw: Record<string, unknown>, action: "wait" | "worker"): Validated<WaitArgs> {
+function validateWaitArgs(
+	raw: Record<string, unknown>,
+	action: "spawn" | "wait" | "worker",
+): Validated<WaitArgs> {
 	const output = validateWaitOutputArgs(raw, action);
 	if (!output.ok) return output;
 	if (raw.waitFor !== undefined && !isValidWaitForMode(raw.waitFor)) {
@@ -381,14 +438,79 @@ function validateWaitArgs(raw: Record<string, unknown>, action: "wait" | "worker
 	if (!isOptionalBoolean(raw.stopOnBlocked)) {
 		return invalid(`${action} stopOnBlocked must be a boolean.`);
 	}
-	return {
-		ok: true,
-		value: {
-			...output.value,
-			waitFor: raw.waitFor ?? "auto",
-			stopOnBlocked: raw.stopOnBlocked === true,
-		},
-	};
+	if (!isOptionalBoolean(raw.sinceLastRead)) return invalid(`${action} sinceLastRead must be a boolean.`);
+
+	let port: number | undefined;
+	if (raw.port !== undefined) {
+		if (typeof raw.port !== "number" || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) {
+			return invalid(`${action} port must be an integer between 1 and 65535.`);
+		}
+		port = raw.port;
+	}
+	const patternArgs = validatePatternArgs(raw, action);
+	if (!patternArgs.ok) return patternArgs;
+	const pattern = patternArgs.value;
+
+	if (port !== undefined && pattern !== undefined) {
+		return invalid(`${action} accepts either port or pattern, not both.`);
+	}
+	const waitFor: WaitForMode = raw.waitFor ?? "auto";
+	if (port !== undefined && waitFor !== "auto" && waitFor !== "port") {
+		return invalid(`${action} port conflicts with waitFor "${waitFor}"; use waitFor "port" or "auto".`);
+	}
+	if (pattern !== undefined && waitFor !== "auto" && waitFor !== "pattern") {
+		return invalid(`${action} pattern conflicts with waitFor "${waitFor}"; use waitFor "pattern" or "auto".`);
+	}
+	if (waitFor === "pattern" && pattern === undefined) {
+		return invalid(`${action} waitFor "pattern" requires a pattern.`);
+	}
+
+	const sinceLastRead = raw.sinceLastRead === true;
+	if (sinceLastRead && !(action === "wait" && pattern !== undefined)) {
+		return invalid(
+			action === "wait"
+				? "wait sinceLastRead applies only to pattern waits; pass pattern."
+				: `${action} does not support sinceLastRead.`,
+		);
+	}
+
+	const stopOnBlocked = raw.stopOnBlocked === true;
+	let spec: WaitConditionSpec;
+	if (pattern !== undefined) spec = { kind: "pattern", pattern, sinceLastRead };
+	else if (port !== undefined) spec = { kind: "port", port };
+	else if (waitFor === "port") spec = { kind: "port" };
+	else if (waitFor === "exit") spec = { kind: "exit" };
+	else if (waitFor === "status") spec = { kind: "status", stopOnBlocked };
+	else spec = { kind: "auto", stopOnBlocked };
+	return { ok: true, value: { ...output.value, spec } };
+}
+
+/** Parameters `spawn` and `worker` accept only with `wait: true`. */
+const WAIT_ONLY_PARAMS = [
+	"waitFor",
+	"port",
+	"pattern",
+	"ignoreCase",
+	"timeoutSeconds",
+	"stopOnBlocked",
+	"closeOnExit",
+	"includeOutput",
+	"lines",
+] as const;
+
+function validateNoWaitOnlyParams(raw: Record<string, unknown>, action: "spawn" | "worker"): Validated<undefined> {
+	const present = WAIT_ONLY_PARAMS.filter((key) => isExplicit(raw, key));
+	if (present.length === 0) return { ok: true, value: undefined };
+	return invalid(`${action} ${present.join(", ")} ${present.length === 1 ? "only applies" : "only apply"} when wait is true.`);
+}
+
+/** Validated wait arguments for `spawn`/`worker`, or undefined when they do not wait. */
+function validateSpawnWaitArgs(raw: Record<string, unknown>, action: "spawn" | "worker"): Validated<WaitArgs | undefined> {
+	if (!isOptionalBoolean(raw.wait)) return invalid(`${action} wait must be a boolean.`);
+	if (isExplicit(raw, "sinceLastRead")) return invalid(`${action} does not support sinceLastRead.`);
+	if (raw.wait === true) return validateWaitArgs(raw, action);
+	const rejected = validateNoWaitOnlyParams(raw, action);
+	return rejected.ok ? { ok: true, value: undefined } : rejected;
 }
 
 function resolveSpawnLabelAndCwd(
@@ -424,10 +546,34 @@ function resolveTrackedTarget(
 	return { ok: true, entry: resolved.entry };
 }
 
+/** A tracked pane the agent may wait on, and close when `closeOnExit` is requested. */
+function resolveWaitTarget(
+	value: unknown,
+	closeOnExit: boolean,
+	registry: PaneRegistry,
+): { readonly ok: true; readonly entry: PaneEntry } | { readonly ok: false; readonly result: RexPaneToolResult } {
+	const target = resolveTrackedTarget(value, "wait", registry);
+	if (!target.ok) return target;
+	const { entry } = target;
+	const paneRef = formatPaneRef(entry.label, entry.blockId);
+	if (!registry.canRead(entry.blockId)) {
+		return { ok: false, result: errorResult(`Pane ${paneRef} cannot be waited on.`) };
+	}
+	if (closeOnExit && !registry.canClose(entry.blockId)) {
+		return {
+			ok: false,
+			result: errorResult(
+				`Refusing closeOnExit on ${paneRef}: only owned companion panes can be closed by the agent.`,
+			),
+		};
+	}
+	return target;
+}
+
 async function handleSpawn(
 	raw: Record<string, unknown>,
 	deps: RexPaneToolDeps,
-	nowMs: () => number,
+	timers: PaneWaitTimers,
 	signal?: AbortSignal,
 	ctx?: RexPaneToolContext,
 ): Promise<RexPaneToolResult> {
@@ -436,6 +582,11 @@ async function handleSpawn(
 	const layout = validatePlacementArgs(raw, "spawn");
 	if (!layout.ok) return layout.result;
 	if (!isOptionalBoolean(raw.keepOpen)) return errorResult("spawn keepOpen must be a boolean.");
+
+	// Wait arguments are validated before anything is spawned.
+	const waitValidated = validateSpawnWaitArgs(raw, "spawn");
+	if (!waitValidated.ok) return waitValidated.result;
+	const waitArgs = waitValidated.value;
 
 	const session = await resolveSessionOrError(deps, "spawn", signal);
 	if (!session.ok) return session.result;
@@ -469,7 +620,7 @@ async function handleSpawn(
 		command: common.value.command,
 		cwd,
 		wakeOnFail: layout.value.wakeOnFail ?? false,
-		createdAt: nowMs(),
+		createdAt: timers.nowMs(),
 	});
 	deps.onRegistryChanged();
 
@@ -477,6 +628,26 @@ async function handleSpawn(
 	if (signal?.aborted) {
 		return errorResult(
 			`rex_pane spawn aborted after creating ${paneRef}; pane remains open and tracked.`,
+		);
+	}
+
+	if (waitArgs) {
+		const condition = resolveWaitCondition(waitArgs.spec, undefined);
+		return reportResult(
+			await runPaneWait(deps, {
+				action: "spawn",
+				entry,
+				sessionId: session.sessionId,
+				condition,
+				timeoutSeconds: clampInt(waitArgs.timeoutSeconds ?? defaultWaitTimeoutSeconds([condition]), 1, 3600),
+				closeOn: waitArgs.closeOnExit === true ? "clean" : "never",
+				includeOutput: waitArgs.includeOutput,
+				maxLines: resolveMaxLines(waitArgs.lines, deps.config),
+				warnings: spawned.warning ? [spawned.warning] : [],
+				extraDetails: { placement: entry.placement, command: [...common.value.command], cwd },
+				timers,
+				signal,
+			}),
 		);
 	}
 
@@ -562,6 +733,13 @@ async function handleRead(
 	if (!isOptionalBoolean(raw.includeMeta)) {
 		return errorResult("read includeMeta must be a boolean.");
 	}
+	if (!isOptionalBoolean(raw.sinceLastRead)) {
+		return errorResult("read sinceLastRead must be a boolean.");
+	}
+	const patternArgs = validatePatternArgs(raw, "read");
+	if (!patternArgs.ok) return patternArgs.result;
+	const pattern = patternArgs.value;
+	const sinceLastRead = raw.sinceLastRead === true;
 
 	const target = resolveTrackedTarget(raw.target, "read", deps.registry);
 	if (!target.ok) return target.result;
@@ -576,8 +754,16 @@ async function handleRead(
 		return errorResult(`Failed to capture pane ${paneRef}: ${captured.error}`);
 	}
 
-	const maxLines = clampInt(raw.lines ?? deps.config.captureMaxLines, 1, MAX_CAPTURE_LINES);
-	const formatted = formatBoundedCapture(captured, maxLines);
+	const incremental = sinceLastRead
+		? computeIncrementalCapture((deps.registry.get(entry.blockId) ?? entry).readCursor, captured)
+		: undefined;
+	const allLines = incremental ? incremental.allLines : normalizeCaptureLines(captured.text);
+	const formatted = formatPaneLines(incremental ? incremental.lines : allLines, {
+		maxLines: resolveMaxLines(raw.lines, deps.config),
+		scrollbackTruncated: captured.truncated,
+		incrementalKind: incremental?.kind,
+		pattern,
+	});
 
 	const parts: string[] = [];
 	if (raw.includeMeta !== false) {
@@ -591,7 +777,28 @@ async function handleRead(
 	}
 	if (formatted.banner) parts.push(formatted.banner);
 	parts.push(formatted.text);
-	return okResult(parts.join("\n"));
+
+	// A filtered full-buffer peek must not move the cursor past output the caller never saw.
+	if (sinceLastRead || !pattern) {
+		deps.registry.recordReadCursor(
+			entry.blockId,
+			incremental ? incremental.nextCursor : cursorFromLines(allLines, captured.truncated === true),
+		);
+	}
+
+	return okResult(parts.join("\n"), {
+		blockId: entry.blockId,
+		label: entry.label,
+		sinceLastRead,
+		...(incremental ? { cursorKind: incremental.kind } : {}),
+		...(pattern
+			? {
+					pattern: pattern.source,
+					ignoreCase: pattern.ignoreCase,
+					matchCount: formatted.matchCount ?? 0,
+				}
+			: {}),
+	});
 }
 
 async function handleSend(
@@ -681,9 +888,10 @@ async function handleHandoff(
 	if (raw.prompt !== undefined && typeof raw.prompt !== "string") {
 		return errorResult("handoff prompt must be a string.");
 	}
-	if (raw.waitFor !== undefined || raw.stopOnBlocked !== undefined) {
+	const rejectedForHandoff = ["waitFor", "stopOnBlocked", "port", "pattern", "ignoreCase", "sinceLastRead"];
+	if (rejectedForHandoff.some((key) => isExplicit(raw, key))) {
 		return errorResult(
-			"handoff always waits for the pane to exit; waitFor and stopOnBlocked apply to wait and worker only.",
+			"handoff always waits for the pane to exit; waitFor, stopOnBlocked, port, pattern, ignoreCase, and sinceLastRead do not apply to handoff.",
 		);
 	}
 	const waitArgs = validateWaitOutputArgs(raw, "handoff");
@@ -739,12 +947,11 @@ async function handleHandoff(
 		action: "handoff",
 		entry,
 		sessionId: session.sessionId,
-		waitFor: "exit",
+		condition: { kind: "exit" },
 		timeoutSeconds: clampInt(waitArgs.value.timeoutSeconds ?? 300, 5, 3600),
-		stopOnBlocked: false,
 		closeOn: waitArgs.value.closeOnExit === undefined ? "clean" : waitArgs.value.closeOnExit ? "any_exit" : "never",
 		includeOutput: waitArgs.value.includeOutput,
-		maxLines: clampInt(waitArgs.value.lines ?? deps.config.captureMaxLines, 1, MAX_CAPTURE_LINES),
+		maxLines: resolveMaxLines(waitArgs.value.lines, deps.config),
 		warnings: spawned.warning ? [spawned.warning] : [],
 		extraDetails: { action: "handoff", placement: entry.placement },
 		timers,
@@ -766,31 +973,86 @@ async function handleWait(
 	const waitArgs = validateWaitArgs(raw, "wait");
 	if (!waitArgs.ok) return waitArgs.result;
 
-	const target = resolveTrackedTarget(raw.target, "wait", deps.registry);
-	if (!target.ok) return target.result;
-	const entry = target.entry;
-	const paneRef = formatPaneRef(entry.label, entry.blockId);
-	if (!deps.registry.canRead(entry.blockId)) {
-		return errorResult(`Pane ${paneRef} cannot be waited on.`);
+	if (raw.target !== undefined && raw.targets !== undefined) {
+		return errorResult("wait accepts either target or targets, not both.");
 	}
-	if (waitArgs.value.closeOnExit === true && !deps.registry.canClose(entry.blockId)) {
-		return errorResult(
-			`Refusing closeOnExit on ${paneRef}: only owned companion panes can be closed by the agent.`,
-		);
+	if (raw.targets !== undefined) {
+		return handleMultiWait(raw, waitArgs.value, deps, timers, signal);
+	}
+	if (raw.target === undefined) {
+		return errorResult("wait requires target (one pane) or targets (several panes).");
+	}
+	if (isExplicit(raw, "returnWhen")) {
+		return errorResult("wait returnWhen applies only with targets.");
 	}
 
-	const waitFor = resolveWaitFor(waitArgs.value.waitFor, entry.workerMode);
-	const defaultTimeout = waitFor === "status" ? 300 : 120;
+	const target = resolveWaitTarget(raw.target, waitArgs.value.closeOnExit === true, deps.registry);
+	if (!target.ok) return target.result;
+	const { entry } = target;
+	const condition = resolveWaitCondition(waitArgs.value.spec, entry.workerMode);
 	return reportResult(
 		await runPaneWait(deps, {
 			action: "wait",
 			entry,
-			waitFor,
-			timeoutSeconds: clampInt(waitArgs.value.timeoutSeconds ?? defaultTimeout, 1, 3600),
-			stopOnBlocked: waitArgs.value.stopOnBlocked,
+			condition,
+			timeoutSeconds: clampInt(waitArgs.value.timeoutSeconds ?? defaultWaitTimeoutSeconds([condition]), 1, 3600),
 			closeOn: waitArgs.value.closeOnExit === true ? "clean" : "never",
 			includeOutput: waitArgs.value.includeOutput,
-			maxLines: clampInt(waitArgs.value.lines ?? deps.config.captureMaxLines, 1, MAX_CAPTURE_LINES),
+			maxLines: resolveMaxLines(waitArgs.value.lines, deps.config),
+			timers,
+			signal,
+		}),
+	);
+}
+
+async function handleMultiWait(
+	raw: Record<string, unknown>,
+	args: WaitArgs,
+	deps: RexPaneToolDeps,
+	timers: PaneWaitTimers,
+	signal?: AbortSignal,
+): Promise<RexPaneToolResult> {
+	const { targets } = raw;
+	if (
+		!isStringArray(targets) ||
+		targets.length < 1 ||
+		targets.length > MAX_WAIT_TARGETS ||
+		targets.some((t) => t.trim().length === 0)
+	) {
+		return errorResult(`wait targets must be an array of 1-${MAX_WAIT_TARGETS} non-empty strings.`);
+	}
+	if (raw.returnWhen !== undefined && !isValidReturnWhen(raw.returnWhen)) {
+		return errorResult(
+			`Invalid wait returnWhen "${String(raw.returnWhen)}". Expected one of: ${RETURN_WHEN_MODES.join(", ")}.`,
+		);
+	}
+
+	// Every target is resolved and checked before any wait starts.
+	const entries: PaneEntry[] = [];
+	const seen = new Set<string>();
+	for (const value of targets) {
+		const target = resolveWaitTarget(value, args.closeOnExit === true, deps.registry);
+		if (!target.ok) return target.result;
+		const { entry } = target;
+		if (seen.has(entry.blockId)) {
+			return errorResult(
+				`wait targets must name distinct panes; ${formatPaneRef(entry.label, entry.blockId)} appears more than once.`,
+			);
+		}
+		seen.add(entry.blockId);
+		entries.push(entry);
+	}
+
+	const conditions = entries.map((entry) => resolveWaitCondition(args.spec, entry.workerMode));
+	return reportResult(
+		await runMultiPaneWait(deps, {
+			entries,
+			spec: args.spec,
+			returnWhen: raw.returnWhen ?? "all",
+			timeoutSeconds: clampInt(args.timeoutSeconds ?? defaultWaitTimeoutSeconds(conditions), 1, 3600),
+			closeOn: args.closeOnExit === true ? "clean" : "never",
+			includeOutput: args.includeOutput,
+			maxLines: resolveMaxLines(args.lines, deps.config),
 			timers,
 			signal,
 		}),
@@ -871,9 +1133,9 @@ async function handleWorker(
 	if (!labelCwd.ok) return labelCwd.result;
 	const layout = validatePlacementArgs(raw, "worker");
 	if (!layout.ok) return layout.result;
-	if (!isOptionalBoolean(raw.wait)) return errorResult("worker wait must be a boolean.");
-	const waitArgs = validateWaitArgs(raw, "worker");
-	if (!waitArgs.ok) return waitArgs.result;
+	const waitValidated = validateSpawnWaitArgs(raw, "worker");
+	if (!waitValidated.ok) return waitValidated.result;
+	const waitArgs = waitValidated.value;
 
 	const { mode } = worker.options;
 	const command = buildOmpWorkerCommand(deps.ompBinPath ?? resolveOmpBinPath(), worker.options);
@@ -934,7 +1196,7 @@ async function handleWorker(
 		);
 	}
 
-	if (raw.wait !== true) {
+	if (!waitArgs) {
 		const lines = [
 			`Spawned visible omp worker ${paneRef} (mode=${mode}, placement=${entry.placement})`,
 			`  blockId: ${entry.blockId}`,
@@ -957,12 +1219,11 @@ async function handleWorker(
 			action: "worker",
 			entry,
 			sessionId: session.sessionId,
-			waitFor: resolveWaitFor(waitArgs.value.waitFor, mode),
-			timeoutSeconds: clampInt(waitArgs.value.timeoutSeconds ?? 300, 1, 3600),
-			stopOnBlocked: waitArgs.value.stopOnBlocked,
-			closeOn: waitArgs.value.closeOnExit === true ? "clean" : "never",
-			includeOutput: waitArgs.value.includeOutput,
-			maxLines: clampInt(waitArgs.value.lines ?? deps.config.captureMaxLines, 1, MAX_CAPTURE_LINES),
+			condition: resolveWaitCondition(waitArgs.spec, mode),
+			timeoutSeconds: clampInt(waitArgs.timeoutSeconds ?? 300, 1, 3600),
+			closeOn: waitArgs.closeOnExit === true ? "clean" : "never",
+			includeOutput: waitArgs.includeOutput,
+			maxLines: resolveMaxLines(waitArgs.lines, deps.config),
 			warnings,
 			extraDetails: {
 				action: "worker",
@@ -1009,13 +1270,13 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 		name: "rex_pane",
 		label: "Rex Pane",
 		description:
-			"Manage visible companion Rex terminal panes owned by this OMP session, scan active Rex agents, spawn visible omp workers, and read user-watched Rex panes. Supports spawn/list/read/send/close, blocking floating handoff, status-aware wait, agents radar, and visible omp worker orchestration.",
+			"Manage visible companion Rex terminal panes owned by this OMP session, scan active Rex agents, spawn visible omp workers, and read user-watched Rex panes. Supports spawn/list/read/send/close, blocking floating handoff, wait (exit, status, listening port, or output pattern; one pane or a fan-in over several), incremental or regex-filtered read, agents radar, and visible omp worker orchestration.",
 		parameters: {
 			type: "object",
 			properties: {
 				action: {
 					type: "string",
-					enum: ["spawn", "list", "read", "send", "close", "handoff", "wait", "agents", "worker"],
+					enum: [...REX_PANE_ACTIONS],
 					description: "Operation to perform on Rex panes and agents.",
 				},
 				command: {
@@ -1067,17 +1328,17 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				timeoutSeconds: {
 					type: "number",
 					description:
-						"For handoff (5-3600, default 300), worker with wait=true (1-3600, default 300), or wait (1-3600, default 120 for exit, 300 for status): max seconds to wait.",
+						"For handoff (5-3600, default 300), spawn/worker with wait=true (1-3600; default 120, or 300 for status waits and workers), or wait (1-3600, default 120 for exit/port/pattern, 300 for status): max seconds to wait. With targets, the timeout is shared by every pane.",
 				},
 				closeOnExit: {
 					type: "boolean",
 					description:
-						"For handoff (default closes on exit 0; true closes after any exit, false keeps it open), wait (owned panes only, default false), or worker with wait=true (default false): auto-close the owned pane on clean completion (exit 0 or status=done).",
+						"For handoff (default closes on exit 0; true closes after any exit, false keeps it open), wait, or spawn/worker with wait=true (owned panes only, default false): auto-close owned panes on clean completion (exit 0 or status=done). Port and pattern matches never close a pane. Rejected for watched panes.",
 				},
 				includeOutput: {
 					type: "boolean",
 					description:
-						"For wait, handoff, or worker with wait=true: include trailing captured output when done (default true).",
+						"For wait, handoff, or spawn/worker with wait=true: include trailing captured output when done (default true); the read cursor moves past the output returned.",
 				},
 				includeSessionBlocks: {
 					type: "boolean",
@@ -1085,12 +1346,20 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				},
 				target: {
 					type: "string",
-					description: "For read/send/close/wait: full block ID, short ID suffix, or unique pane label.",
+					description:
+						"For read/send/close/wait: full block ID, short ID suffix, or unique pane label. For wait, pass either target or targets.",
+				},
+				targets: {
+					type: "array",
+					items: { type: "string" },
+					minItems: 1,
+					maxItems: MAX_WAIT_TARGETS,
+					description: `For wait: wait on 1-${MAX_WAIT_TARGETS} distinct panes at once (block IDs, short IDs, or labels) instead of target. All panes share waitFor, timeout, and options; see returnWhen.`,
 				},
 				lines: {
 					type: "number",
 					description:
-						"For read/handoff/wait/worker: maximum trailing lines to return (default from config, max 2000).",
+						"For read/handoff/wait/spawn/worker: maximum trailing lines to return (default from config, max 2000). A sinceLastRead read still moves the cursor past new lines this cuts off.",
 				},
 				includeMeta: {
 					type: "boolean",
@@ -1155,18 +1424,43 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				wait: {
 					type: "boolean",
 					description:
-						"For worker: wait for worker completion before returning (default false; awaits status for interactive, exit for print).",
+						"For spawn/worker: wait before returning (default false). Worker waits status for interactive, exit for print; spawn waits for exit unless port/pattern/waitFor says otherwise.",
 				},
 				waitFor: {
 					type: "string",
 					enum: [...WAIT_FOR_MODES],
 					description:
-						"For wait/worker: 'auto' (default: status for interactive workers, exit otherwise), 'exit', or 'status'. Status waits end on status=done/error, exit, close, or outcome='status_idle' when a working pane goes idle (e.g. interrupted) for 15s; timeouts report the last status.",
+						"For wait, or spawn/worker with wait=true: 'auto' (default: port if port is set, pattern if pattern is set, else status for interactive workers and exit otherwise), 'exit', 'status', 'port' (a listening port; any port unless port is set), or 'pattern' (output matching pattern). Status waits end on status=done/error, exit, close, or outcome='status_idle' when a working pane goes idle (e.g. interrupted) for 15s; timeouts report the last status. Port and pattern waits end with outcome='port_ready' or 'pattern_matched', or early on exit/close; they never auto-close.",
 				},
 				stopOnBlocked: {
 					type: "boolean",
 					description:
-						"For wait/worker (status waits): return immediately with outcome='status_blocked' when the pane reports blocked status (default false).",
+						"For wait/worker/spawn with wait=true (status waits): return immediately with outcome='status_blocked' when the pane reports blocked status (default false).",
+				},
+				returnWhen: {
+					type: "string",
+					enum: [...RETURN_WHEN_MODES],
+					description:
+						"For wait with targets: 'all' (default) returns once every pane settles or the shared timeout passes; 'any' returns when the first pane settles and reports the rest.",
+				},
+				port: {
+					type: "number",
+					description:
+						"For wait or spawn/worker with wait=true: TCP port (1-65535) the pane must listen on; implies waitFor 'port'. Omit with waitFor 'port' to accept any listening port. Not combinable with pattern.",
+				},
+				pattern: {
+					type: "string",
+					description:
+						"For read: only return lines matching this JavaScript regex (max 512 chars; Unicode mode, so \\p{L} works, when the pattern is valid there). For wait or spawn/worker with wait=true: wait until an output line matches; implies waitFor 'pattern'. Not combinable with port.",
+				},
+				ignoreCase: {
+					type: "boolean",
+					description: "For read/wait/spawn/worker: match pattern case-insensitively (default false). Requires pattern.",
+				},
+				sinceLastRead: {
+					type: "boolean",
+					description:
+						"For read: return only output added since this pane's read cursor (the first read returns everything and sets the cursor). With pattern, only that new output is filtered and the cursor advances; a pattern read without sinceLastRead filters the full buffer and leaves the cursor alone. For wait (pattern waits only): only output after the cursor can match, and a match moves the cursor past the matched line. Without a cursor the whole buffer is searched (details.cursor='none'); if the cursor cannot be found (cleared or redrawn screen), output already on screen is treated as read (details.cursor='reset').",
 				},
 			},
 			required: ["action"],
@@ -1181,9 +1475,17 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				return errorResult("rex_pane requires an object parameter payload.");
 			}
 
+			if (typeof raw.action === "string" && VALID_ACTIONS.has(raw.action) && raw.action !== "wait") {
+				const misplaced = ["targets", "returnWhen"].filter((key) => isExplicit(raw, key));
+				if (misplaced.length > 0) {
+					const verb = misplaced.length === 1 ? "it applies" : "they apply";
+					return errorResult(`${raw.action} does not accept ${misplaced.join(" or ")}; ${verb} only to wait.`);
+				}
+			}
+
 			switch (raw.action) {
 				case "spawn":
-					return handleSpawn(raw, deps, nowMs, signal, ctx);
+					return handleSpawn(raw, deps, timers, signal, ctx);
 				case "list":
 					return handleList(raw, deps, nowMs, signal);
 				case "read":

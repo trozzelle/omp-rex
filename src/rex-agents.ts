@@ -1,3 +1,4 @@
+import { REX_PROBE_CONCURRENCY, mapBounded } from "./concurrency.ts";
 import { formatPaneRef, shortBlockId, type PaneRegistry, type PaneRole, type WorkerMode } from "./pane-registry.ts";
 import {
 	formatProgramState,
@@ -23,7 +24,7 @@ export type AgentRadarStateFilter = (typeof AGENT_RADAR_STATES)[number];
 export const MAX_AGENT_SCAN_BLOCKS = 64;
 
 export const SESSION_LIST_CONCURRENCY = 4;
-export const STATUS_PROBE_CONCURRENCY = 6;
+export const STATUS_PROBE_CONCURRENCY = REX_PROBE_CONCURRENCY;
 
 const VALID_AGENT_RADAR_SCOPES: ReadonlySet<string> = new Set(AGENT_RADAR_SCOPES);
 const VALID_AGENT_RADAR_STATES: ReadonlySet<string> = new Set(AGENT_RADAR_STATES);
@@ -100,30 +101,6 @@ interface CandidateBlock {
 	readonly sessionId: string;
 	readonly sessionLabel: string;
 	readonly block: RexBlockInfo;
-}
-
-async function mapBounded<T, R>(
-	items: readonly T[],
-	limit: number,
-	fn: (item: T, index: number) => Promise<R>,
-	shouldStop: () => boolean,
-): Promise<Array<R | undefined>> {
-	const results = new Array<R | undefined>(items.length);
-	if (items.length === 0) return results;
-	const workerCount = Math.max(1, Math.min(limit, items.length));
-	let nextIndex = 0;
-
-	async function worker(): Promise<void> {
-		while (true) {
-			if (shouldStop()) return;
-			const current = nextIndex++;
-			if (current >= items.length) return;
-			results[current] = await fn(items[current], current);
-		}
-	}
-
-	await Promise.all(Array.from({ length: workerCount }, () => worker()));
-	return results;
 }
 
 export interface SessionBlocksListing<S> {
