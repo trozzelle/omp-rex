@@ -130,6 +130,28 @@ async function seedTunnel(h: Harness, scope: { host?: string; sessionId?: string
 	return started.forward;
 }
 
+/**
+ * Makes `host`'s server report `blockId` as a forward from its second `forward ls` on: a tunnel started
+ * on that host sees it appear and is correlated with it. Anything else is left to the harness default.
+ */
+function newForwardAppearsOn(host: string, blockId: string): (args: readonly string[]) => Reply | undefined {
+	let listings = 0;
+	return (args) => {
+		if (args[0] !== "-S" || args[1] !== host || !args.includes("ls")) return undefined;
+		const forwards = listings++ === 0 ? [] : [{ block_id: blockId, state: "active" }];
+		return { ok: true, stdout: JSON.stringify({ forwards }) };
+	};
+}
+
+/** Starts a tunnel as `started` says, then asks to close it by its managed ID, adding `request`'s host and session. */
+async function closeManagedForwardWith(started: { host?: string; sessionId?: string }, request: Record<string, unknown>) {
+	const h = harness();
+	const forward = await seedTunnel(h, started);
+	h.proc.calls.length = 0;
+	const res = await run(h, { action: "forward", op: "close", forwardId: forward.id, ...request });
+	return { h, forward, res };
+}
+
 const HOSTS_JSON = JSON.stringify({
 	home: { label: "home", endpoint: "tcp://home:1", this_machine: false, reached: true },
 	hosts: [
@@ -413,21 +435,28 @@ describe("rex_remote open", () => {
 		expect(res.details).not.toHaveProperty("host");
 	});
 
-	test("forwards to the address a listener is actually bound to", async () => {
-		const loopback6 = harness({ exec: (args) => (args[0] === "block" ? portsReply({ address: "::1", port: 5173 }) : undefined) });
-		addLocalPane(loopback6);
-		const v6 = await startWith(loopback6, { action: "open", target: "web" }, printUrl("http://127.0.0.1:41000"));
-		expect(v6.stream.args.at(-1)).toBe("http://[::1]:5173");
-
-		const iface = harness({ exec: (args) => (args[0] === "block" ? portsReply({ address: "10.0.0.5", port: 8080 }) : undefined) });
-		addLocalPane(iface);
-		const v4 = await startWith(iface, { action: "open", target: "web" }, printUrl("http://127.0.0.1:41001"));
-		expect(v4.stream.args.at(-1)).toBe("http://10.0.0.5:8080");
-
-		const wildcard = harness({ exec: (args) => (args[0] === "block" ? portsReply({ address: "0.0.0.0", port: 9000 }) : undefined) });
-		addLocalPane(wildcard);
-		const any = await startWith(wildcard, { action: "open", target: "web" }, printUrl("http://127.0.0.1:41002"));
-		expect(any.stream.args.at(-1)).toBe("http://127.0.0.1:9000");
+	test("forwards to the address a listener is bound to: loopback and interface addresses as reported, wildcards through loopback", async () => {
+		const cases: ReadonlyArray<readonly [address: string, targetHost: string]> = [
+			["127.0.0.1", "127.0.0.1"],
+			["10.0.0.5", "10.0.0.5"],
+			["0.0.0.0", "127.0.0.1"],
+			["*", "127.0.0.1"],
+			["", "127.0.0.1"],
+			["::1", "[::1]"],
+			["[::1]", "[::1]"],
+			["fd00::1", "[fd00::1]"],
+			["fe80::1%en0", "[fe80::1]"],
+			["::", "127.0.0.1"],
+			["[::]", "127.0.0.1"],
+			["::0", "127.0.0.1"],
+			["not an address", "127.0.0.1"],
+		];
+		for (const [address, targetHost] of cases) {
+			const h = harness({ exec: (args) => (args[0] === "block" ? portsReply({ address, port: 5173 }) : undefined) });
+			addLocalPane(h);
+			const { stream } = await startWith(h, { action: "open", target: "web" }, printUrl("http://127.0.0.1:41000"));
+			expect({ address, target: stream.args.at(-1) }).toEqual({ address, target: `http://${targetHost}:5173` });
+		}
 	});
 
 	test("refuses to forward when the pane listens on nothing, or not on the requested port", async () => {
@@ -589,6 +618,27 @@ describe("rex_remote forward start", () => {
 		expect(h.forwards.list()).toMatchObject([{ id: "fwd-1", kind: "tunnel", sessionId: "session:r1" }]);
 	});
 
+	test("local and remote each take one spec or a list, as the schema advertises", async () => {
+		const h = harness();
+		const properties = h.tool.parameters.properties as Record<string, { anyOf?: unknown }>;
+		for (const key of ["local", "remote"]) {
+			expect({ key, anyOf: properties[key]?.anyOf }).toEqual({
+				key,
+				anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+			});
+		}
+
+		const { res, stream } = await startWith(
+			h,
+			{ action: "forward", op: "start", local: ["8080:localhost:80", "8081:localhost:81"], remote: "9000:localhost:3000" },
+			settleTunnel,
+		);
+		expect(res.isError).toBeFalsy();
+		expect(stream.args).toEqual([
+			"forward", "new", "-L", "8080:localhost:80", "-L", "8081:localhost:81", "-R", "9000:localhost:3000",
+		]);
+	});
+
 	test("a tunnel that exits during its settle window is an error and registers nothing", async () => {
 		const h = harness();
 		const { res } = await startWith(
@@ -719,6 +769,26 @@ describe("rex_remote forward list", () => {
 		expect(text(res)).toContain("fwd-2");
 	});
 
+	test("a server forward is labelled as managed only by a managed forward of the same host, even if another host's has the same ID", async () => {
+		const onHostA = newForwardAppearsOn("host-a", "block:f7");
+		const h = harness({
+			exec: (args) =>
+				onHostA(args) ??
+				(args.includes("ls")
+					? { ok: true, stdout: JSON.stringify({ forwards: [{ block_id: "block:f7", state: "active" }] }) }
+					: undefined),
+		});
+		const managed = await seedTunnel(h, { host: "host-a" });
+		expect(managed.serverForwardId).toBe("block:f7");
+
+		const local = await run(h, { action: "forward", op: "list" });
+		expect(text(local)).toContain("Server forwards on the local server");
+		expect(text(local)).not.toContain("managed as");
+
+		const remote = await run(h, { action: "forward", op: "list", host: "host-a" });
+		expect(text(remote)).toContain("managed as fwd-1");
+	});
+
 	test("an unreachable server still lists the managed forwards, with a warning", async () => {
 		const h = harness({
 			exec: (args) => (args.includes("ls") ? { ok: false, error: "rex_server_unreachable" } : undefined),
@@ -789,6 +859,102 @@ describe("rex_remote forward close", () => {
 		expect(h.proc.eventStreams[0]?.killed).toBe(true);
 		expect(h.forwards.list()).toEqual([]);
 		expect(callArgs(h)).toEqual([["forward", "close", "--", "block:f7"]]);
+	});
+
+	test("a managed forward ID is refused, and the forward left running, when host or session says it is somewhere else", async () => {
+		const elsewhere: ReadonlyArray<{
+			readonly started: { host?: string; sessionId?: string };
+			readonly request: Record<string, unknown>;
+			readonly mentions: readonly string[];
+		}> = [
+			{ started: { host: "host-a" }, request: { host: "host-b" }, mentions: ["host-a", "host-b"] },
+			{
+				started: { host: "host-a", sessionId: "session:r1" },
+				request: { host: "host-a", session: "session:r2" },
+				mentions: ["session:r1", "session:r2"],
+			},
+			{
+				started: { host: "host-a", sessionId: "session:r1" },
+				request: { session: "session:r2" },
+				mentions: ["host-a", "session:r2"],
+			},
+			{ started: {}, request: { host: "host-a" }, mentions: ["the local server", "host-a"] },
+		];
+		for (const { started, request, mentions } of elsewhere) {
+			const { h, res } = await closeManagedForwardWith(started, request);
+			expect({
+				started,
+				request,
+				isError: res.isError ?? false,
+				missingFromMessage: mentions.filter((part) => !text(res).includes(part)),
+				stillManaged: h.forwards.list().map((f) => f.id),
+				killed: h.proc.eventStreams[0]?.killed,
+				rexCalls: callArgs(h),
+			}).toEqual({
+				started,
+				request,
+				isError: true,
+				missingFromMessage: [],
+				stillManaged: ["fwd-1"],
+				killed: false,
+				rexCalls: [],
+			});
+		}
+	});
+
+	test("a managed forward ID closes the forward when the given host and session match it, host in any case", async () => {
+		const matching: ReadonlyArray<{
+			readonly started: { host?: string; sessionId?: string };
+			readonly request: Record<string, unknown>;
+		}> = [
+			{ started: { host: "host-a", sessionId: "session:r1" }, request: { host: "host-a", session: "session:r1" } },
+			{ started: { host: "host-a" }, request: { host: "HOST-A" } },
+			{ started: { host: "host-a", sessionId: "session:r1" }, request: {} },
+		];
+		for (const { started, request } of matching) {
+			const { h, res } = await closeManagedForwardWith(started, request);
+			expect({
+				started,
+				request,
+				isError: res.isError ?? false,
+				managed: res.details?.managed,
+				forwardId: res.details?.forwardId,
+				stillManaged: h.forwards.list().map((f) => f.id),
+				killed: h.proc.eventStreams[0]?.killed,
+			}).toEqual({ started, request, isError: false, managed: true, forwardId: "fwd-1", stillManaged: [], killed: true });
+		}
+	});
+
+	test("a server forward ID belongs to the requested host and session: a managed forward elsewhere with the same ID stays open", async () => {
+		const h = harness({ exec: newForwardAppearsOn("host-a", "block:f7") });
+		const managed = await seedTunnel(h, { host: "host-a", sessionId: "session:r1" });
+		expect(managed.serverForwardId).toBe("block:f7");
+
+		const elsewhere: ReadonlyArray<{ readonly request: Record<string, unknown>; readonly rexCall: string[] }> = [
+			{ request: { host: "host-b" }, rexCall: ["-S", "host-b", "forward", "close", "--", "block:f7"] },
+			{ request: {}, rexCall: ["forward", "close", "--", "block:f7"] },
+			{
+				request: { host: "host-a", session: "session:r2" },
+				rexCall: ["-S", "host-a", "forward", "close", "-s", "session:r2", "--", "block:f7"],
+			},
+		];
+		for (const { request, rexCall } of elsewhere) {
+			h.proc.calls.length = 0;
+			const res = await run(h, { action: "forward", op: "close", forwardId: "block:f7", ...request });
+			expect({
+				request,
+				isError: res.isError ?? false,
+				managed: res.details?.managed,
+				stillManaged: h.forwards.list().map((f) => f.id),
+				killed: h.proc.eventStreams[0]?.killed,
+				rexCalls: callArgs(h),
+			}).toEqual({ request, isError: false, managed: false, stillManaged: ["fwd-1"], killed: false, rexCalls: [rexCall] });
+		}
+
+		const own = await run(h, { action: "forward", op: "close", forwardId: "block:f7", host: "host-a", session: "session:r1" });
+		expect(own.details).toMatchObject({ managed: true, forwardId: "fwd-1" });
+		expect(h.forwards.list()).toEqual([]);
+		expect(h.proc.eventStreams[0]?.killed).toBe(true);
 	});
 
 	test("all without a scope closes every managed forward on every host and leaves the servers' own forwards alone", async () => {

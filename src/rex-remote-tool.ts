@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { formatPaneRef, paneServerScope, type PaneRegistry } from "./pane-registry.ts";
 import {
 	formatManagedForwardSummary,
@@ -36,7 +37,8 @@ const MAX_ERROR_CHARS = 300;
 
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/;
 const TOKEN_FORBIDDEN_RE = /[\s\x00-\x1f\x7f-\x9f]/;
-const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+/** Listener addresses that mean "every interface": a client on the listener's machine reaches them through loopback. */
+const WILDCARD_ADDRESS_RE = /^(?:|\*|0\.0\.0\.0|[0:]+)$/;
 const VALID_FORWARD_OPS: ReadonlySet<string> = new Set(FORWARD_OPS);
 
 export interface RexRemoteToolParams {
@@ -410,10 +412,17 @@ async function handleCp(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSignal)
 	});
 }
 
-/** The address a listener reported at `address` is reachable at from the machine it runs on. */
+/**
+ * The host for the URL of a forward to a listener bound to `address`, as Rex reports it: the address
+ * itself (an IPv6 one in brackets, without its zone), or loopback for a wildcard or anything that is
+ * not an IP address.
+ */
 function forwardTargetHost(address: string): string {
-	if (address === "::1") return "[::1]";
-	return IPV4_RE.test(address) && address !== "0.0.0.0" ? address : "127.0.0.1";
+	const host = address.trim().replace(/^\[(.*)\]$/, "$1").replace(/%.*$/, "");
+	if (WILDCARD_ADDRESS_RE.test(host)) return "127.0.0.1";
+	const family = isIP(host);
+	if (family === 6) return `[${host}]`;
+	return family === 4 ? host : "127.0.0.1";
 }
 
 interface PaneForwardRequest {
@@ -619,6 +628,11 @@ function sameHost(a: string | undefined, b: string | undefined): boolean {
 	return (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
 }
 
+/** Whether a managed forward runs on `host` (undefined: the local server) and, when given, in `session`. */
+function onServer(fwd: ManagedForward, host: string | undefined, session: string | undefined): boolean {
+	return sameHost(fwd.host, host) && (session === undefined || fwd.sessionId === session);
+}
+
 async function forwardStart(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSignal): Promise<RexRemoteToolResult> {
 	const args = readAll({
 		host: readHost(raw, "forward"),
@@ -713,7 +727,12 @@ async function forwardList(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSign
 	let server: readonly RexServerForwardInfo[] = [];
 	if (queried.ok) {
 		server = queried.forwards;
-		const managedByServerId = new Map(managed.flatMap((fwd) => (fwd.serverForwardId ? [[fwd.serverForwardId, fwd.id] as const] : [])));
+		// A server forward ID is only unique within its server, so only this host's managed forwards can own the IDs listed.
+		const managedByServerId = new Map(
+			managed.flatMap((fwd) =>
+				fwd.serverForwardId !== undefined && sameHost(fwd.host, host) ? [[fwd.serverForwardId, fwd.id] as const] : [],
+			),
+		);
 		if (server.length > 0) {
 			lines.push(`Server forwards on ${scope} (${server.length}):`);
 			for (const fwd of server) lines.push(formatServerForward(fwd, managedByServerId.get(fwd.id)));
@@ -730,6 +749,20 @@ async function forwardList(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSign
 		server: [...server],
 		...(queried.ok ? {} : { serverError: queried.error }),
 	});
+}
+
+/** Closes one managed forward by its own ID: a server forward ID could just as well name another host's forward. */
+async function closeManagedForward(
+	deps: Pick<RexRemoteToolDeps, "forwards">,
+	fwd: ManagedForward,
+	base: Record<string, unknown>,
+	signal: AbortSignal | undefined,
+): Promise<RexRemoteToolResult> {
+	const closed = await deps.forwards.close(fwd.id, signal);
+	if (!closed.ok) return errorResult(`Failed to close managed forward ${fwd.id}: ${clean(closed.error, MAX_ERROR_CHARS)}`);
+	const lines = [`Closed managed forward ${formatManagedForwardSummary(closed.closed)}.`];
+	if (closed.warning) lines.push(`warning: ${clean(closed.warning, MAX_ERROR_CHARS)}`);
+	return okResult(lines.join("\n"), { ...base, forwardId: closed.closed.id, managed: true });
 }
 
 async function forwardClose(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSignal): Promise<RexRemoteToolResult> {
@@ -755,13 +788,26 @@ async function forwardClose(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSig
 	};
 
 	if (forwardId !== undefined) {
-		// `close` reports ok: false only for an id the manager does not hold; that id belongs to the server.
-		const closed = await deps.forwards.close(forwardId, signal);
-		if (closed.ok) {
-			const lines = [`Closed managed forward ${formatManagedForwardSummary(closed.closed)}.`];
-			if (closed.warning) lines.push(`warning: ${clean(closed.warning, MAX_ERROR_CHARS)}`);
-			return okResult(lines.join("\n"), { ...base, forwardId: closed.closed.id, managed: true });
+		const managed = deps.forwards.list();
+		// A managed ID (fwd-N) names one forward wherever it runs, so a host or session given with it must agree.
+		const byHandle = managed.find((fwd) => fwd.id === forwardId);
+		if (byHandle) {
+			if ((host !== undefined && !sameHost(byHandle.host, host)) || (session !== undefined && byHandle.sessionId !== session)) {
+				const requested = [
+					...(host !== undefined ? [`host ${clean(host, 64)}`] : []),
+					...(session !== undefined ? [`session ${clean(session, 80)}`] : []),
+				].join(" and ");
+				return errorResult(
+					`Managed forward ${byHandle.id} is on ${describeScope(byHandle.host, byHandle.sessionId, "the default session")}, not the requested ${requested}; it was not closed. Omit host and session to close it by its ID.`,
+				);
+			}
+			return closeManagedForward(deps, byHandle, base, signal);
 		}
+		// A server forward ID only means something on its own server (and in its session, when one is given):
+		// a managed forward that shares the ID on another host or session is not the forward named.
+		const byServerId = managed.find((fwd) => fwd.serverForwardId === forwardId && onServer(fwd, host, session));
+		if (byServerId) return closeManagedForward(deps, byServerId, base, signal);
+
 		const res = await deps.rex.closeForwards({ ...serverScope, ids: [forwardId] }, signal);
 		if (signal?.aborted) return aborted("forward close");
 		if (!res.ok) return errorResult(`Failed to close forward ${clean(forwardId, 80)}: ${clean(res.error, MAX_ERROR_CHARS)}`);
@@ -794,9 +840,7 @@ async function forwardClose(raw: Raw, deps: RexRemoteToolDeps, signal?: AbortSig
 	}
 
 	// An explicit scope also sweeps the server's own forwards there, so its managed forwards go first.
-	const inScope = deps.forwards
-		.list()
-		.filter((fwd) => sameHost(fwd.host, host) && (session === undefined || fwd.sessionId === session));
+	const inScope = deps.forwards.list().filter((fwd) => onServer(fwd, host, session));
 	const results = await Promise.all(inScope.map((fwd) => deps.forwards.close(fwd.id, signal)));
 	const warnings = results.flatMap((res, index) =>
 		res.ok
@@ -903,14 +947,14 @@ export function createRexRemoteTool(deps: RexRemoteToolDeps): RexRemoteToolDefin
 					description: "For forward: start, list, or close.",
 				},
 				local: {
-					type: "string",
+					anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
 					description:
-						"For forward start: a -L tunnel [bind:]port:host:hostport that listens on this machine and connects from the server. Not with target, url, or port.",
+						"For forward start: a -L tunnel [bind:]port:host:hostport that listens on this machine and connects from the server, or a list of them for several tunnels in one forward. Not with target, url, or port.",
 				},
 				remote: {
-					type: "string",
+					anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
 					description:
-						"For forward start: a -R tunnel [bind:]port:host:hostport that listens on the server and connects from this machine. Not with target, url, or port.",
+						"For forward start: a -R tunnel [bind:]port:host:hostport that listens on the server and connects from this machine, or a list of them for several tunnels in one forward. Not with target, url, or port.",
 				},
 				forwardId: {
 					type: "string",
