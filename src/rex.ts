@@ -87,7 +87,8 @@ export interface RexSpawnOptions {
 	/** Omitted for remote spawns (and anywhere no local anchor exists): `-b` is then not passed. */
 	readonly anchorBlockId?: string;
 	readonly command: readonly string[];
-	readonly cwd: string;
+	/** Omitted when the terminal should start in the host's default directory: `--cwd` is then not passed. */
+	readonly cwd?: string;
 	readonly label: string;
 	readonly placement: PaneSpawnPlacement;
 	readonly ratio?: number;
@@ -1950,7 +1951,7 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			if (opts.command.length === 0 || opts.command.some((t) => t.includes("\0"))) {
 				return { ok: false, error: "invalid_command" };
 			}
-			if (opts.cwd.includes("\0") || opts.label.includes("\0")) {
+			if (opts.cwd?.includes("\0") || opts.label.includes("\0")) {
 				return { ok: false, error: "invalid_input" };
 			}
 			const envEntries = Object.entries(opts.env ?? {});
@@ -1978,7 +1979,8 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				args.push(`--ratio=${clampInt(opts.ratio, 10, 90)}`);
 			}
 
-			args.push(`--cwd=${opts.cwd}`, `--label=${opts.label}`);
+			if (opts.cwd !== undefined) args.push(`--cwd=${opts.cwd}`);
+			args.push(`--label=${opts.label}`);
 
 			const spawnFocus = isFloat ? false : opts.focus === true;
 			args.push(`--focus=${spawnFocus ? "true" : "false"}`);

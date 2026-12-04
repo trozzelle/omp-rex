@@ -730,6 +730,28 @@ describe("spawnBlock host scoping", () => {
 		]);
 	});
 
+	test("omits --cwd when no working directory is given and passes it when set", async () => {
+		const noCwd = okProc(spawnJson);
+		const res = await createRexClient({ processPort: noCwd }).spawnBlock({
+			sessionId: "s1",
+			command: ["omp"],
+			label: "w",
+			placement: "window",
+			server: "gpu-box",
+		});
+		expect(res).toEqual({ ok: true, blockId: "b9", placement: "window" });
+		expect(noCwd.calls[0]!.args.some((arg) => arg === "-c" || arg.startsWith("--cwd"))).toBe(false);
+		expect(noCwd.calls[0]!.args).toContain("--label=w");
+
+		const withCwd = okProc(spawnJson);
+		await createRexClient({ processPort: withCwd }).spawnBlock({
+			...base,
+			placement: "window",
+			server: "gpu-box",
+		});
+		expect(withCwd.calls[0]!.args).toContain("--cwd=/work");
+	});
+
 	test("float follow-up float_block and focus calls stay scoped to the host", async () => {
 		const proc = okProc(spawnJson);
 		const res = await createRexClient({ processPort: proc }).spawnBlock({

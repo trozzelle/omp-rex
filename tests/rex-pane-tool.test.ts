@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import { createPaneRegistry, type PaneRegistry } from "../src/pane-registry.ts";
 import { IDLE_SETTLE_MS } from "../src/pane-wait-primitives.ts";
-import { createPaneWatcher, type BlockEventListener } from "../src/pane-watcher.ts";
-import { createRexPaneTool } from "../src/rex-pane-tool.ts";
+import { createPaneWatcher, type BlockEventListener, type BlockEventScope } from "../src/pane-watcher.ts";
+import { createRexPaneTool, type RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
 import { REX_TERMINAL_CREATOR, createRexClient, type RexClient } from "../src/rex.ts";
-import { createMemoryRexProcessAdapter } from "./adapters.ts";
+import { createMemoryRexProcessAdapter, type MemoryRexProcessAdapter } from "./adapters.ts";
 import { blockClosedLine, blockEventLine, flushAsync } from "./helpers.ts";
 
 /** Event tap for tests that never wait on status. */
@@ -3067,5 +3067,587 @@ describe("rex_pane wait: ready waits and fan-in", () => {
 		h.timers.fire(5000);
 		const res = await second;
 		expect(res.details).toMatchObject({ outcome: "timed_out", waitFor: "pattern" });
+	});
+});
+
+const GPU_JOB = "block:01a2-gpu001";
+const LOCAL_JOB = "block:01a2-loc001";
+
+interface RemoteSessionFixture {
+	readonly session_id: string;
+	readonly label: string;
+}
+
+interface RemoteHarnessOptions {
+	/** Sessions each host lists; a host missing here fails every call that reaches it. */
+	readonly sessions?: Readonly<Record<string, readonly RemoteSessionFixture[]>>;
+	/** `server status` per host; a host missing here does not answer. */
+	readonly serverStatus?: Readonly<Record<string, { readonly rex_version: string; readonly api_revision: number }>>;
+	/** Blocks per session ID, for agent scans. */
+	readonly blocks?: Readonly<Record<string, readonly { readonly block_id: string; readonly label: string }[]>>;
+	readonly env?: Readonly<Record<string, string | undefined>>;
+	readonly spawnError?: string;
+}
+
+/** A `rex` call as the tool issued it: the host `-S` routed it to (none: the local server) and the command that ran there. */
+interface RoutedCall {
+	readonly host: string | undefined;
+	readonly args: readonly string[];
+}
+
+interface RemoteHarness {
+	readonly tool: RexPaneToolDefinition;
+	readonly registry: PaneRegistry;
+	readonly proc: MemoryRexProcessAdapter;
+	readonly captures: Map<string, string>;
+	/** Exit codes `rex wait` reports per block. */
+	readonly exits: Map<string, number>;
+	/** Block event subscriptions the tool's waits made, with the scope they declared. */
+	readonly subscriptions: Array<{ readonly blockId: string; readonly scope: BlockEventScope | undefined }>;
+	localSessionLookups(): number;
+	fireTimer(delayMs: number): void;
+	routed(): RoutedCall[];
+}
+
+/** The tool over an in-memory Rex that answers per host, with a local pane and a pane on `gpu-box` tracked. */
+function createRemoteHarness(options: RemoteHarnessOptions = {}): RemoteHarness {
+	const captures = new Map<string, string>();
+	const exits = new Map<string, number>();
+	const subscriptions: Array<{ blockId: string; scope: BlockEventScope | undefined }> = [];
+	const timers = createFakeTimers();
+	let localLookups = 0;
+	let spawned = 0;
+	const proc = createMemoryRexProcessAdapter({
+		exec: (_bin, args) => {
+			const host = args[0] === "-S" ? args[1] : undefined;
+			const rest = host !== undefined ? args.slice(2) : args;
+			const [command, sub] = rest;
+			const sessions = host !== undefined ? options.sessions?.[host] : [{ session_id: "session:s1", label: "local" }];
+			if (command === "ls" && sub === "--json") {
+				return sessions ? { ok: true, stdout: JSON.stringify({ sessions }) } : { ok: false, error: "unknown host" };
+			}
+			if (command === "session" && sub === "new") {
+				return { ok: true, stdout: JSON.stringify({ session_id: "session:new1", label: rest[3] ?? "" }) };
+			}
+			if (command === "session" && sub === "inspect") {
+				const found = sessions?.find((s) => s.session_id === rest[2]);
+				return { ok: true, stdout: JSON.stringify({ session_id: rest[2], label: found?.label ?? "", windows: [] }) };
+			}
+			if (command === "split" || command === "run") {
+				if (options.spawnError) return { ok: false, error: options.spawnError };
+				return { ok: true, stdout: JSON.stringify({ block_ids: [`block:01a2-gpu00${++spawned}`] }) };
+			}
+			if (command === "capture") return { ok: true, stdout: captures.get(rest[2] ?? "") ?? "" };
+			if (command === "block" && sub === "call" && rest[4] === "ports") {
+				return { ok: true, stdout: JSON.stringify({ status: "ok", ports: [] }) };
+			}
+			if (command === "block" && sub === "call" && rest[4] === "process") {
+				return { ok: true, stdout: JSON.stringify({ foreground: { pid: 7, name: "python" }, last_exit: null }) };
+			}
+			if (command === "block" && sub === "ls") {
+				const blocks = options.blocks?.[rest[3] ?? ""] ?? [];
+				return {
+					ok: true,
+					stdout: JSON.stringify({
+						blocks: blocks.map((b) => ({
+							...b,
+							creator_name: REX_TERMINAL_CREATOR,
+							flavor: "com.superlogical.terminal.shell",
+							placement: "placed",
+						})),
+					}),
+				};
+			}
+			if (command === "api" && sub === "call") {
+				return {
+					ok: true,
+					stdout: JSON.stringify({ records: [{ id: "", state: "working", app: "claude", title: "Refactoring" }] }),
+				};
+			}
+			if (command === "server" && sub === "status") {
+				const status = host !== undefined ? options.serverStatus?.[host] : undefined;
+				return status ? { ok: true, stdout: JSON.stringify(status) } : { ok: false, error: "rex_server_unreachable" };
+			}
+			if (command === "wait") {
+				const code = exits.get(rest[3] ?? "");
+				return code !== undefined ? { ok: true, stdout: JSON.stringify({ exit_code: code }) } : { ok: false, error: "no exit" };
+			}
+			return { ok: true, stdout: "" };
+		},
+	});
+	const registry = createPaneRegistry("block:self");
+	registry.addOwned({ blockId: LOCAL_JOB, label: "local-job", placement: "split-right", createdAt: 1 });
+	registry.addOwned({
+		blockId: GPU_JOB,
+		label: "gpu-job",
+		placement: "window",
+		host: "gpu-box",
+		sessionId: "session:r1",
+		createdAt: 2,
+	});
+	const tool = createRexPaneTool({
+		rex: createRexClient({ processPort: proc }),
+		registry,
+		config: DEFAULT_CONFIG,
+		rexBlock: "block:self",
+		subscribeBlockEvents: (blockId, listener, scope) => {
+			subscriptions.push({ blockId, scope });
+			return () => {};
+		},
+		recordProbedStatus: noProbeSink,
+		resolveSessionId: async () => {
+			localLookups++;
+			return "session:s1";
+		},
+		onRegistryChanged: () => {},
+		setTimer: timers.setTimer,
+		clearTimer: timers.clearTimer,
+		ompBinPath: "/Users/me/.local/bin/omp",
+		env: options.env ?? {},
+	});
+	return {
+		tool,
+		registry,
+		proc,
+		captures,
+		exits,
+		subscriptions,
+		localSessionLookups: () => localLookups,
+		fireTimer: (delayMs) => timers.fire(delayMs),
+		routed: () =>
+			proc.calls.map((call): RoutedCall =>
+				call.args[0] === "-S"
+					? { host: call.args[1], args: call.args.slice(2) }
+					: { host: undefined, args: call.args },
+			),
+	};
+}
+
+/** The calls `rex` received for `host` (undefined: the local server) that run `command`. */
+function callsFor(h: RemoteHarness, host: string | undefined, command: string): readonly (readonly string[])[] {
+	return h.routed().filter((call) => call.host === host && call.args[0] === command).map((call) => call.args);
+}
+
+const GPU_SESSIONS = {
+	"gpu-box": [
+		{ session_id: "session:r1", label: "main" },
+		{ session_id: "session:r2", label: "other" },
+	],
+};
+
+describe("rex_pane spawn on a remote host", () => {
+	test("uses the host's first session in a window, with no local anchor, cwd, or session, and tracks where the pane lives", async () => {
+		const h = createRemoteHarness({ sessions: GPU_SESSIONS });
+		const res = await h.tool.execute(
+			"c1",
+			{ action: "spawn", host: "gpu-box", command: ["htop"], label: "top" },
+			undefined,
+			undefined,
+			{ cwd: "/Users/me/proj" },
+		);
+
+		expect(res.isError).toBeFalsy();
+		expect(h.routed()).toEqual([
+			{ host: "gpu-box", args: ["ls", "--json"] },
+			{
+				host: "gpu-box",
+				args: ["run", "-s", "session:r1", "--label=top", "--focus=false", "--keep-open", "--json", "--", "htop"],
+			},
+		]);
+		expect(h.registry.get("block:01a2-gpu001")).toMatchObject({
+			role: "owned",
+			label: "top",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			placement: "window",
+		});
+		expect(res.details).toMatchObject({
+			blockId: "block:01a2-gpu001",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			placement: "window",
+		});
+		expect(res.details).not.toHaveProperty("cwd");
+		expect(res.content[0].text).toContain("gpu-box");
+		expect(h.localSessionLookups()).toBe(0);
+	});
+
+	test("keeps an explicit placement, cwd, and ratio, still without a local anchor", async () => {
+		const h = createRemoteHarness({ sessions: GPU_SESSIONS });
+		const res = await h.tool.execute("c1", {
+			action: "spawn",
+			host: "gpu-box",
+			command: ["htop"],
+			label: "top",
+			placement: "split-below",
+			ratio: 30,
+			cwd: "/home/me/proj",
+		});
+
+		expect(res.isError).toBeFalsy();
+		expect(callsFor(h, "gpu-box", "split")).toEqual([
+			[
+				"split",
+				"-s",
+				"session:r1",
+				"--split=below",
+				"--ratio=30",
+				"--cwd=/home/me/proj",
+				"--label=top",
+				"--focus=false",
+				"--keep-open",
+				"--json",
+				"--",
+				"htop",
+			],
+		]);
+		expect(res.details).toMatchObject({ placement: "split-below", cwd: "/home/me/proj" });
+	});
+
+	test("creates an omp-remote session when the host has none and spawns into it", async () => {
+		const h = createRemoteHarness({ sessions: { "gpu-box": [] } });
+		const res = await h.tool.execute("c1", { action: "spawn", host: "gpu-box", command: ["htop"], label: "top" });
+
+		expect(res.isError).toBeFalsy();
+		expect(h.routed().map((call) => call.args.slice(0, 3))).toEqual([
+			["ls", "--json"],
+			["session", "new", "--json"],
+			["run", "-s", "session:new1"],
+		]);
+		expect(callsFor(h, "gpu-box", "session")).toEqual([["session", "new", "--json", "omp-remote"]]);
+		expect(h.registry.get("block:01a2-gpu001")).toMatchObject({ host: "gpu-box", sessionId: "session:new1" });
+	});
+
+	test("an explicit session ID is used as given, and a label is resolved through the host's sessions", async () => {
+		const byId = createRemoteHarness({ sessions: GPU_SESSIONS });
+		await byId.tool.execute("c1", { action: "spawn", host: "gpu-box", command: ["htop"], session: "session:r2" });
+		expect(callsFor(byId, "gpu-box", "ls")).toEqual([]);
+		expect(callsFor(byId, "gpu-box", "run")[0]?.slice(0, 3)).toEqual(["run", "-s", "session:r2"]);
+		expect(byId.registry.get("block:01a2-gpu001")).toMatchObject({ sessionId: "session:r2" });
+
+		const byLabel = createRemoteHarness({ sessions: GPU_SESSIONS });
+		await byLabel.tool.execute("c2", { action: "spawn", host: "gpu-box", command: ["htop"], session: "Other" });
+		expect(callsFor(byLabel, "gpu-box", "ls")).toHaveLength(1);
+		expect(callsFor(byLabel, "gpu-box", "run")[0]?.slice(0, 3)).toEqual(["run", "-s", "session:r2"]);
+		expect(byLabel.registry.get("block:01a2-gpu001")).toMatchObject({ sessionId: "session:r2" });
+	});
+
+	test("a session label the host does not have is an error naming its sessions, and nothing spawns", async () => {
+		const h = createRemoteHarness({ sessions: GPU_SESSIONS });
+		const res = await h.tool.execute("c1", { action: "spawn", host: "gpu-box", command: ["htop"], session: "nope" });
+
+		expect(res.isError).toBe(true);
+		expect(res.content[0].text).toContain("nope");
+		expect(res.content[0].text).toContain("main");
+		expect(callsFor(h, "gpu-box", "run")).toEqual([]);
+		expect(h.registry.list()).toHaveLength(2);
+	});
+
+	test("reports an unreachable host and a failed spawn without tracking a pane", async () => {
+		const unreachable = createRemoteHarness({ sessions: {} });
+		const down = await unreachable.tool.execute("c1", { action: "spawn", host: "gpu-box", command: ["htop"] });
+		expect(down.isError).toBe(true);
+		expect(down.content[0].text).toContain("gpu-box");
+		expect(down.content[0].text).toContain("unknown host");
+		expect(unreachable.registry.list()).toHaveLength(2);
+
+		const failing = createRemoteHarness({ sessions: GPU_SESSIONS, spawnError: "no such directory" });
+		const failed = await failing.tool.execute("c2", { action: "spawn", host: "gpu-box", command: ["htop"] });
+		expect(failed.isError).toBe(true);
+		expect(failed.content[0].text).toContain("no such directory");
+		expect(failing.registry.list()).toHaveLength(2);
+	});
+
+	test("rejects session without host and malformed host or session values before running rex", async () => {
+		const h = createRemoteHarness({ sessions: GPU_SESSIONS });
+		const cases: Array<[Record<string, unknown>, RegExp]> = [
+			[{ action: "spawn", command: ["htop"], session: "session:r1" }, /session requires host/],
+			[{ action: "worker", prompt: "x", session: "session:r1" }, /session requires host/],
+			[{ action: "spawn", command: ["htop"], host: "-x" }, /host must be/],
+			[{ action: "spawn", command: ["htop"], host: "two words" }, /host must be/],
+			[{ action: "worker", prompt: "x", host: "" }, /host must be/],
+			[{ action: "spawn", command: ["htop"], host: "gpu-box", session: "-bad" }, /session must be/],
+			[{ action: "spawn", command: ["htop"], host: "gpu-box", session: 5 }, /session must be/],
+			[{ action: "worker", prompt: "x", host: "gpu-box", session: "a\nb" }, /session must be/],
+		];
+		for (const [params, message] of cases) {
+			const res = await h.tool.execute("c", params as unknown as Parameters<typeof h.tool.execute>[1]);
+			expect({ params, isError: res.isError }).toEqual({ params, isError: true });
+			expect(res.content[0].text).toMatch(message);
+		}
+		expect(h.proc.calls).toHaveLength(0);
+	});
+});
+
+describe("rex_pane worker on a remote host", () => {
+	const profileEnv = {
+		OMP_PROFILE: "work",
+		PI_CODING_AGENT_DIR: "/Users/me/.omp/agent-work",
+		ANTHROPIC_API_KEY: "sk-secret",
+	};
+
+	test("runs omp from the host's PATH, forwards the profile (not this machine's data dir) when the host's Rex supports --env, and tracks host and session", async () => {
+		const h = createRemoteHarness({
+			sessions: GPU_SESSIONS,
+			serverStatus: { "gpu-box": { rex_version: "0.1.0-preview.27", api_revision: 30 } },
+			env: profileEnv,
+		});
+		const res = await h.tool.execute(
+			"c1",
+			{ action: "worker", host: "gpu-box", prompt: "Fix the tests" },
+			undefined,
+			undefined,
+			{ cwd: "/Users/me/proj" },
+		);
+
+		expect(res.isError).toBeFalsy();
+		expect(h.routed()).toEqual([
+			{ host: "gpu-box", args: ["ls", "--json"] },
+			{ host: "gpu-box", args: ["server", "status", "--json"] },
+			{
+				host: "gpu-box",
+				args: [
+					"run",
+					"-s",
+					"session:r1",
+					"--label=omp-worker",
+					"--focus=false",
+					"--env=OMP_PROFILE=work",
+					"--json",
+					"--",
+					"omp",
+					"--",
+					"Fix the tests",
+				],
+			},
+		]);
+		expect(h.registry.get("block:01a2-gpu001")).toMatchObject({
+			role: "owned",
+			workerMode: "interactive",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			command: ["omp", "--", "Fix the tests"],
+		});
+		expect(res.details).toMatchObject({ action: "worker", host: "gpu-box", sessionId: "session:r1", placement: "window" });
+		expect(h.localSessionLookups()).toBe(0);
+	});
+
+	test("starts without the profile, and says so, when the host's Rex predates --env", async () => {
+		const h = createRemoteHarness({
+			sessions: GPU_SESSIONS,
+			serverStatus: { "gpu-box": { rex_version: "0.1.0-preview.25", api_revision: 24 } },
+			env: profileEnv,
+		});
+		const res = await h.tool.execute("c1", { action: "worker", host: "gpu-box", prompt: "Audit docs" });
+
+		expect(res.isError).toBeFalsy();
+		expect(callsFor(h, "gpu-box", "run")[0]?.some((arg) => arg.startsWith("--env"))).toBe(false);
+		expect(res.content[0].text).toContain("OMP_PROFILE not forwarded");
+		expect(res.content[0].text).toContain("0.1.0-preview.25");
+	});
+
+	test("asks the host's Rex about --env only when there is a profile to forward", async () => {
+		const h = createRemoteHarness({ sessions: GPU_SESSIONS, env: { PI_CODING_AGENT_DIR: "/Users/me/.omp/agent-work" } });
+		const res = await h.tool.execute("c1", { action: "worker", host: "gpu-box", prompt: "Audit docs" });
+
+		expect(res.isError).toBeFalsy();
+		expect(callsFor(h, "gpu-box", "server")).toEqual([]);
+		expect(callsFor(h, "gpu-box", "run")[0]?.some((arg) => arg.startsWith("--env"))).toBe(false);
+		expect(res.content[0].text).not.toContain("not forwarded");
+	});
+
+	test("a local worker still runs the local omp path and checks the local server", async () => {
+		const h = createRemoteHarness({ env: { OMP_PROFILE: "work" } });
+		await h.tool.execute("c1", { action: "worker", prompt: "Fix the tests" });
+
+		expect(callsFor(h, undefined, "server")).toHaveLength(1);
+		expect(h.registry.get("block:01a2-gpu001")).toMatchObject({
+			command: ["/Users/me/.local/bin/omp", "--", "Fix the tests"],
+		});
+		expect(h.registry.get("block:01a2-gpu001")?.host).toBeUndefined();
+	});
+});
+
+describe("rex_pane on tracked remote panes", () => {
+	test("read, send, close, and list route a remote pane through its host and leave local panes alone", async () => {
+		const h = createRemoteHarness();
+		h.captures.set(GPU_JOB, "step 1\nstep 2\n");
+		h.captures.set(LOCAL_JOB, "local out\n");
+
+		const read = await h.tool.execute("c1", { action: "read", target: "gpu-job" });
+		expect(read.isError).toBeFalsy();
+		expect(read.content[0].text).toContain("step 2");
+		expect(read.content[0].text).toContain("host=gpu-box");
+		const localRead = await h.tool.execute("c2", { action: "read", target: "local-job", includeMeta: false });
+		expect(localRead.content[0].text).toContain("local out");
+
+		await h.tool.execute("c3", { action: "send", target: "gpu-job", text: "ls\n", keys: ["enter"] });
+		const listed = await h.tool.execute("c4", { action: "list" });
+		expect(listed.content[0].text).toContain("host=gpu-box");
+		const closed = await h.tool.execute("c5", { action: "close", target: "gpu-job" });
+		expect(closed.isError).toBeFalsy();
+
+		const toHost = (blockId: string) =>
+			h.routed().filter((call) => call.args.includes(blockId));
+		expect(toHost(GPU_JOB).every((call) => call.host === "gpu-box")).toBe(true);
+		expect(toHost(GPU_JOB).map((call) => call.args.slice(0, 3))).toEqual(
+			expect.arrayContaining([
+				["capture", "-b", GPU_JOB],
+				["block", "call", "-b"],
+				["send", "-b", GPU_JOB],
+				["send-key", "-b", GPU_JOB],
+				["block", "close", GPU_JOB],
+			]),
+		);
+		expect(toHost(LOCAL_JOB).every((call) => call.host === undefined)).toBe(true);
+		expect(h.registry.has(GPU_JOB)).toBe(false);
+		expect(h.localSessionLookups()).toBe(0);
+	});
+
+	test("an exit wait runs in the pane's own session on its host, and closeOnExit closes it there", async () => {
+		const h = createRemoteHarness();
+		h.exits.set(GPU_JOB, 0);
+		h.captures.set(GPU_JOB, "all done\n");
+
+		const res = await h.tool.execute("c1", {
+			action: "wait",
+			target: "gpu-job",
+			waitFor: "exit",
+			timeoutSeconds: 5,
+			closeOnExit: true,
+		});
+
+		expect(res.isError).toBeFalsy();
+		expect(res.details).toMatchObject({ outcome: "exited", exitCode: 0, closed: true });
+		expect(res.content[0].text).toContain("all done");
+		expect(callsFor(h, "gpu-box", "wait")).toEqual([["wait", "-s", "session:r1", GPU_JOB, "--for", "5s", "--json"]]);
+		expect(callsFor(h, "gpu-box", "block").some((args) => args[1] === "close" && args[2] === GPU_JOB)).toBe(true);
+		expect(h.proc.calls.every((call) => call.args[0] === "-S")).toBe(true);
+		expect(h.registry.has(GPU_JOB)).toBe(false);
+		expect(h.localSessionLookups()).toBe(0);
+	});
+
+	test("a pattern wait declares the pane's host and session to the block event tap", async () => {
+		const h = createRemoteHarness();
+		h.captures.set(GPU_JOB, "server ready\n");
+
+		const res = await h.tool.execute("c1", { action: "wait", target: "gpu-job", pattern: "ready", timeoutSeconds: 5 });
+
+		expect(res.details).toMatchObject({ outcome: "pattern_matched" });
+		expect(h.subscriptions).toEqual([{ blockId: GPU_JOB, scope: { host: "gpu-box", sessionId: "session:r1" } }]);
+	});
+
+	test("spawn with wait on a host waits in the host's session", async () => {
+		const h = createRemoteHarness({ sessions: GPU_SESSIONS });
+		h.exits.set("block:01a2-gpu001", 0);
+
+		const res = await h.tool.execute("c1", {
+			action: "spawn",
+			host: "gpu-box",
+			command: ["make"],
+			label: "build",
+			wait: true,
+			waitFor: "exit",
+			timeoutSeconds: 5,
+		});
+
+		expect(res.isError).toBeFalsy();
+		expect(res.details).toMatchObject({ outcome: "exited", host: "gpu-box" });
+		expect(callsFor(h, "gpu-box", "wait")).toEqual([
+			["wait", "-s", "session:r1", "block:01a2-gpu001", "--for", "5s", "--json"],
+		]);
+		expect(h.localSessionLookups()).toBe(0);
+	});
+
+	test("a pane the registry tracks without a session cannot be waited on for exit", async () => {
+		const h = createRemoteHarness();
+		h.registry.addOwned({ blockId: "block:01a2-nos001", label: "nosession", placement: "window", host: "gpu-box", createdAt: 3 });
+
+		const res = await h.tool.execute("c1", { action: "wait", target: "nosession", waitFor: "exit", timeoutSeconds: 5 });
+
+		expect(res.isError).toBe(true);
+		expect(res.content[0].text).toContain("gpu-box");
+		expect(h.proc.calls).toHaveLength(0);
+	});
+
+	test("host and session are rejected on actions that route through a tracked pane or run locally", async () => {
+		const h = createRemoteHarness();
+		const cases: Array<[Record<string, unknown>, RegExp]> = [
+			[{ action: "list", host: "gpu-box" }, /list does not accept host/],
+			[{ action: "read", target: "gpu-job", host: "gpu-box" }, /read does not accept host/],
+			[{ action: "send", target: "gpu-job", text: "x", session: "session:r1" }, /send does not accept session/],
+			[{ action: "close", target: "gpu-job", host: "gpu-box", session: "session:r1" }, /close does not accept host, session/],
+			[{ action: "wait", target: "gpu-job", host: "gpu-box" }, /wait does not accept host/],
+			[{ action: "handoff", command: ["vim"], host: "gpu-box" }, /handoff runs in the local Rex session/],
+			[{ action: "handoff", command: ["vim"], session: "session:r1" }, /handoff runs in the local Rex session/],
+		];
+		for (const [params, message] of cases) {
+			const res = await h.tool.execute("c", params as unknown as Parameters<typeof h.tool.execute>[1]);
+			expect({ params, isError: res.isError }).toEqual({ params, isError: true });
+			expect(res.content[0].text).toMatch(message);
+		}
+		expect(h.proc.calls).toHaveLength(0);
+		expect(h.localSessionLookups()).toBe(0);
+	});
+});
+
+describe("rex_pane agents on a remote host", () => {
+	const blocks = { "session:r1": [{ block_id: "block:01a2-ag1001", label: "claude" }] };
+
+	test("scans the host's whole server by default without using the local session or pane", async () => {
+		const h = createRemoteHarness({ sessions: GPU_SESSIONS, blocks });
+		const res = await h.tool.execute("c1", { action: "agents", host: "gpu-box" });
+
+		expect(res.isError).toBeFalsy();
+		expect(res.details).toMatchObject({ action: "agents", scope: "server", host: "gpu-box", scannedBlocks: 1 });
+		expect((res.details?.agents as unknown[]).length).toBe(1);
+		expect(res.content[0].text).toContain("WORKING");
+		expect(h.proc.calls.every((call) => call.args[0] === "-S" && call.args[1] === "gpu-box")).toBe(true);
+		expect(callsFor(h, "gpu-box", "ls")).toHaveLength(1);
+		expect(callsFor(h, "gpu-box", "api").length).toBeGreaterThan(0);
+		expect(h.localSessionLookups()).toBe(0);
+	});
+
+	test("a session scan on a host needs a session, which may be an ID or a label", async () => {
+		const noSession = createRemoteHarness({ sessions: GPU_SESSIONS, blocks });
+		const missing = await noSession.tool.execute("c1", { action: "agents", host: "gpu-box", scope: "session" });
+		expect(missing.isError).toBe(true);
+		expect(missing.content[0].text).toContain("session");
+		expect(noSession.proc.calls).toHaveLength(0);
+
+		const byLabel = createRemoteHarness({ sessions: GPU_SESSIONS, blocks });
+		const scanned = await byLabel.tool.execute("c2", { action: "agents", host: "gpu-box", scope: "session", session: "main" });
+		expect(scanned.isError).toBeFalsy();
+		expect(scanned.details).toMatchObject({ scope: "session", host: "gpu-box", scannedBlocks: 1 });
+		expect(callsFor(byLabel, "gpu-box", "block")[0]).toEqual(["block", "ls", "-s", "session:r1", "--json", "--short=false"]);
+
+		const byId = createRemoteHarness({ sessions: GPU_SESSIONS, blocks });
+		await byId.tool.execute("c3", { action: "agents", host: "gpu-box", scope: "session", session: "session:r1" });
+		expect(callsFor(byId, "gpu-box", "ls")).toEqual([]);
+		expect(callsFor(byId, "gpu-box", "block")[0]).toEqual(["block", "ls", "-s", "session:r1", "--json", "--short=false"]);
+	});
+
+	test("rejects an invalid host, and a session without a host, before running rex", async () => {
+		const h = createRemoteHarness({ sessions: GPU_SESSIONS, blocks });
+		for (const params of [
+			{ action: "agents", host: "-x" },
+			{ action: "agents", host: "two words" },
+			{ action: "agents", session: "session:r1" },
+			{ action: "agents", host: "gpu-box", session: "-bad" },
+		]) {
+			const res = await h.tool.execute("c", params as unknown as Parameters<typeof h.tool.execute>[1]);
+			expect({ params, isError: res.isError }).toEqual({ params, isError: true });
+		}
+		expect(h.proc.calls).toHaveLength(0);
+	});
+
+	test("local agent scans are unchanged by the host option", async () => {
+		const h = createRemoteHarness({ blocks: { "session:s1": [{ block_id: "block:01a2-ag2002", label: "local-agent" }] } });
+		const res = await h.tool.execute("c1", { action: "agents" });
+
+		expect(res.isError).toBeFalsy();
+		expect(res.details).toMatchObject({ scope: "session", scannedBlocks: 1 });
+		expect(res.details).not.toHaveProperty("host");
+		expect(h.proc.calls.every((call) => call.args[0] !== "-S")).toBe(true);
 	});
 });
