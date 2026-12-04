@@ -54,6 +54,7 @@ describe("config v2", () => {
 			captureMaxLines: 2000,
 			wakeCooldownMs: 0,
 			autoRename: "block",
+			statusBar: true,
 		});
 		expect(res.warning).toBeUndefined();
 	});
@@ -88,6 +89,22 @@ describe("config v2", () => {
 		expect(res.warning).toContain("captureMaxLines");
 		expect(res.warning).toContain("closeOwnedOnExit");
 		expect(res.warning).toContain("wakeCooldownMs");
+	});
+
+	test("defaults statusBar to true, accepts false, and warns on non-boolean", () => {
+		expect(DEFAULT_CONFIG.statusBar).toBe(true);
+
+		const off = path.join(mkTmpDir(), "off.json");
+		fs.writeFileSync(off, JSON.stringify({ statusBar: false }));
+		const offRes = loadConfig(off);
+		expect(offRes.config.statusBar).toBe(false);
+		expect(offRes.warning).toBeUndefined();
+
+		const bad = path.join(mkTmpDir(), "bad-status-bar.json");
+		fs.writeFileSync(bad, JSON.stringify({ statusBar: "yes" }));
+		const badRes = loadConfig(bad);
+		expect(badRes.config.statusBar).toBe(true);
+		expect(badRes.warning).toBe("statusBar must be a boolean");
 	});
 
 	test("warns and falls back to defaults on malformed JSON or non-object config", () => {

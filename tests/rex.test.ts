@@ -15,6 +15,7 @@ import {
 	resolveOmpSessionsDir,
 	supportsResumeEnvRules,
 	supportsSpawnEnv,
+	writeRexLuaFileAtomic,
 	writeRexRuleFile,
 } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
@@ -386,5 +387,87 @@ describe("rex trust rules for omp >= 19.3.0", () => {
 		expect(parsedEnvObj.ok).toBe(true);
 		if (!parsedEnvObj.ok || !parsedEnvObj.rule) throw new Error("expected rule");
 		expect(parsedEnvObj.rule.keptEnv).toEqual(["PI_CODING_AGENT_DIR", "OMP_PROFILE"]);
+	});
+});
+
+describe("queryServerActions", () => {
+	test("parses name, kind and title and skips malformed entries", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({
+				ok: true,
+				stdout: JSON.stringify({
+					actions: [
+						{ name: "omp_agents", kind: "lua", title: "OMP: Jump to Agent…" },
+						{ name: "bare" },
+						{ name: "" },
+						{ kind: "lua" },
+						"nope",
+					],
+				}),
+			}),
+		});
+		const res = await createRexClient({ processPort: proc }).queryServerActions();
+		expect(res).toEqual({
+			ok: true,
+			actions: [
+				{ name: "omp_agents", kind: "lua", title: "OMP: Jump to Agent…" },
+				{ name: "bare" },
+			],
+		});
+		expect(proc.calls[0]?.args).toEqual(["actions", "--json"]);
+	});
+
+	test("returns an empty list when the server has no actions", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: true, stdout: JSON.stringify({ actions: [] }) }),
+		});
+		expect(await createRexClient({ processPort: proc }).queryServerActions()).toEqual({
+			ok: true,
+			actions: [],
+		});
+	});
+
+	test("reports invalid JSON and missing actions array", async () => {
+		for (const stdout of ["not json", JSON.stringify({ other: 1 })]) {
+			const proc = createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout }) });
+			expect(await createRexClient({ processPort: proc }).queryServerActions()).toEqual({
+				ok: false,
+				error: "invalid_rex_actions",
+			});
+		}
+	});
+
+	test("propagates CLI errors", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: false, error: "rex_exit_1" }),
+		});
+		expect(await createRexClient({ processPort: proc }).queryServerActions()).toEqual({
+			ok: false,
+			error: "rex_exit_1",
+		});
+	});
+});
+
+describe("writeRexLuaFileAtomic", () => {
+	test("writes content with 0600 permissions and replaces an existing file", () => {
+		const dest = path.join(mkTmpDir(), "nested", "omp.lua");
+		expect(writeRexLuaFileAtomic(dest, "-- one\n")).toBe(dest);
+		expect(fs.readFileSync(dest, "utf8")).toBe("-- one\n");
+		expect(fs.statSync(dest).mode & 0o777).toBe(0o600);
+
+		writeRexLuaFileAtomic(dest, "-- two\n");
+		expect(fs.readFileSync(dest, "utf8")).toBe("-- two\n");
+		expect(fs.readdirSync(path.dirname(dest))).toEqual(["omp.lua"]);
+	});
+
+	test("refuses to overwrite a symlink and leaves its target untouched", () => {
+		const dir = mkTmpDir();
+		const target = path.join(dir, "target.lua");
+		fs.writeFileSync(target, "-- original\n");
+		const link = path.join(dir, "omp.lua");
+		fs.symlinkSync(target, link);
+		expect(() => writeRexLuaFileAtomic(link, "-- new\n")).toThrow(/symlink/);
+		expect(fs.readFileSync(target, "utf8")).toBe("-- original\n");
+		expect(fs.readdirSync(dir).sort()).toEqual(["omp.lua", "target.lua"]);
 	});
 });

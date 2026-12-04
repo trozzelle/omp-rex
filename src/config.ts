@@ -27,6 +27,7 @@ export interface OmpRexConfig {
 	readonly captureMaxLines: number;
 	readonly wakeCooldownMs: number;
 	readonly autoRename: AutoRenameMode;
+	readonly statusBar: boolean;
 }
 
 export const DEFAULT_CONFIG: OmpRexConfig = {
@@ -36,6 +37,7 @@ export const DEFAULT_CONFIG: OmpRexConfig = {
 	captureMaxLines: 200,
 	wakeCooldownMs: 3000,
 	autoRename: "block",
+	statusBar: true,
 };
 
 export function isValidPaneSpawnPlacement(value: unknown): value is PaneSpawnPlacement {
@@ -155,6 +157,13 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 		);
 	}
 
+	let statusBar = DEFAULT_CONFIG.statusBar;
+	if (typeof obj.statusBar === "boolean") {
+		statusBar = obj.statusBar;
+	} else if (obj.statusBar !== undefined) {
+		warnings.push("statusBar must be a boolean");
+	}
+
 	const config: OmpRexConfig = {
 		sessionContext,
 		closeOwnedOnExit,
@@ -162,6 +171,7 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 		captureMaxLines,
 		wakeCooldownMs,
 		autoRename,
+		statusBar,
 	};
 	return warnings.length > 0 ? { config, warning: warnings.join("; ") } : { config };
 }
