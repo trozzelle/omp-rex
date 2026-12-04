@@ -2208,17 +2208,35 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			const hosts: RexHostInfo[] = [];
 			for (const entry of obj.hosts) {
 				const rec = asRecord(entry);
-				if (!rec || typeof rec.label !== "string" || rec.label.length === 0) continue;
-				const source = optionalString(rec.source);
+				if (!rec) continue;
+				const hostRec = asRecord(rec.host) ?? rec;
+				if (typeof hostRec.label !== "string" || hostRec.label.length === 0) continue;
+				const endpoint =
+					Array.isArray(hostRec.endpoints) && typeof hostRec.endpoints[0] === "string"
+						? hostRec.endpoints[0]
+						: (optionalString(hostRec.endpoint) ?? optionalString(rec.endpoint) ?? "");
+				const source =
+					optionalString(hostRec.source) ?? optionalString(rec.from) ?? optionalString(rec.source);
 				hosts.push({
-					label: rec.label,
-					endpoint: typeof rec.endpoint === "string" ? rec.endpoint : "",
+					label: hostRec.label,
+					endpoint,
 					...(source ? { source } : {}),
 				});
 			}
-			const warnings = Array.isArray(obj.warnings)
-				? obj.warnings.filter((w): w is string => typeof w === "string")
-				: [];
+			const warnings: string[] = [];
+			if (Array.isArray(obj.warnings)) {
+				for (const w of obj.warnings) {
+					if (typeof w === "string") {
+						warnings.push(w);
+						continue;
+					}
+					const wRec = asRecord(w);
+					const message = wRec ? optionalString(wRec.message) : undefined;
+					if (!wRec || !message) continue;
+					const server = optionalString(wRec.server);
+					warnings.push(server ? `${server}: ${message}` : message);
+				}
+			}
 			return { ok: true, home, hosts, warnings };
 		},
 
@@ -2230,7 +2248,7 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				if (!isValidRexHost(label)) return { ok: false, error: "invalid_rex_host" };
 			}
 			const res = await runRex(
-				["hosts", "check", "--json", ...labels],
+				["hosts", "check", "--json", ...(labels.length > 0 ? ["--", ...labels] : [])],
 				HOSTS_REX_TIMEOUT_MS,
 				signal,
 			);
@@ -2281,7 +2299,7 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 		},
 
 		async copyFiles(opts: RexCopyOptions, signal?: AbortSignal): Promise<RexSimpleResult> {
-			if (!isValidRexHost(opts.host) || opts.host.includes(":")) {
+			if (!isValidRexHost(opts.host)) {
 				return { ok: false, error: "invalid_rex_host" };
 			}
 			if (opts.direction !== "to-host" && opts.direction !== "from-host") {
@@ -2294,21 +2312,25 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				return { ok: false, error: "invalid_rex_session" };
 			}
 			const localPath = opts.direction === "to-host" ? opts.source : opts.destination;
-			// A ':' before the first '/' makes rex cp read the path as `host:path`.
-			if (/^[^/]*:/.test(localPath)) {
+			// A ':' before the first '/' or '\' makes rex cp read the path as `host:path`.
+			if (/^[^/\\]*:/.test(localPath)) {
 				return { ok: false, error: "invalid_local_path" };
 			}
-			const src = opts.direction === "from-host" ? `${opts.host}:${opts.source}` : opts.source;
-			const dst = opts.direction === "to-host" ? `${opts.host}:${opts.destination}` : opts.destination;
-			const args = [
-				"cp",
-				...(opts.recursive === true ? ["-r"] : []),
-				...(opts.sessionId !== undefined ? ["-s", opts.sessionId] : []),
-				"--",
-				src,
-				dst,
-			];
-			const res = await runRex(args, COPY_REX_TIMEOUT_MS, signal);
+			const src = opts.direction === "from-host" ? `:${opts.source}` : opts.source;
+			const dst = opts.direction === "to-host" ? `:${opts.destination}` : opts.destination;
+			const scoped = withServerArgs(
+				[
+					"cp",
+					...(opts.recursive === true ? ["-r"] : []),
+					...(opts.sessionId !== undefined ? ["-s", opts.sessionId] : []),
+					"--",
+					src,
+					dst,
+				],
+				opts.host,
+			);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, COPY_REX_TIMEOUT_MS, signal);
 			return res.ok ? { ok: true } : { ok: false, error: res.error };
 		},
 
@@ -2342,6 +2364,7 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 					...(opts.sessionId !== undefined ? ["-s", opts.sessionId] : []),
 					...(opts.all === true ? ["-A"] : []),
 					"--json",
+					"--short=false",
 				],
 				opts.server,
 			);
@@ -2353,13 +2376,14 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			const forwards: RexServerForwardInfo[] = [];
 			for (const entry of obj.forwards) {
 				const rec = asRecord(entry);
-				if (!rec || typeof rec.id !== "string" || rec.id.length === 0) continue;
+				const id = rec ? (optionalString(rec.block_id) ?? optionalString(rec.id)) : undefined;
+				if (!rec || !id) continue;
 				const sessionId = optionalString(rec.session_id);
 				const direction = optionalString(rec.direction);
 				const listen = optionalString(rec.listen);
-				const target = optionalString(rec.target);
+				const target = optionalString(rec.connect) ?? optionalString(rec.target);
 				forwards.push({
-					id: rec.id,
+					id,
 					state: typeof rec.state === "string" ? rec.state : "",
 					...(sessionId ? { sessionId } : {}),
 					...(direction ? { direction } : {}),

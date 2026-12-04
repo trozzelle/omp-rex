@@ -761,17 +761,23 @@ describe("spawnBlock host scoping", () => {
 });
 
 describe("listHosts and checkHosts", () => {
-	test("listHosts parses home, hosts and warnings", async () => {
+	test("listHosts unwraps the nested wire shape and formats warnings", async () => {
 		const proc = okProc(
 			JSON.stringify({
 				home: { label: "home", endpoint: "tcp://h:1", this_machine: false, reached: true },
 				hosts: [
-					{ label: "studio", endpoint: "tcp://s:2", source: "home" },
-					{ label: "", endpoint: "x" },
-					{ label: "bare" },
+					{
+						host: { id: "h1", label: "studio", endpoints: ["tcp://s:2", "tcp://s:3"], source: "cfg" },
+						from: "home",
+						held: false,
+					},
+					{ host: { id: "h2", label: "box", endpoints: ["tcp://b:1"] }, from: "this_machine", held: true },
+					{ host: { id: "h3", label: "noep", endpoints: [] }, from: "home", held: false },
+					{ label: "flat", endpoint: "tcp://f:1", source: "home" },
+					{ host: { id: "h4", label: "" } },
 					"junk",
 				],
-				warnings: ["stale", 3],
+				warnings: [{ server: "studio", message: "stale" }, { message: "bare" }, "plain", { server: "x" }, 3],
 			}),
 		);
 		const res = await createRexClient({ processPort: proc }).listHosts();
@@ -779,10 +785,12 @@ describe("listHosts and checkHosts", () => {
 			ok: true,
 			home: { label: "home", endpoint: "tcp://h:1", thisMachine: false, reached: true },
 			hosts: [
-				{ label: "studio", endpoint: "tcp://s:2", source: "home" },
-				{ label: "bare", endpoint: "" },
+				{ label: "studio", endpoint: "tcp://s:2", source: "cfg" },
+				{ label: "box", endpoint: "tcp://b:1", source: "this_machine" },
+				{ label: "noep", endpoint: "", source: "home" },
+				{ label: "flat", endpoint: "tcp://f:1", source: "home" },
 			],
-			warnings: ["stale"],
+			warnings: ["studio: stale", "bare", "plain"],
 		});
 		expect(proc.calls[0]?.args).toEqual(["hosts", "--json"]);
 	});
@@ -822,7 +830,7 @@ describe("listHosts and checkHosts", () => {
 				{ label: "box", status: "down", detail: "not rex" },
 			],
 		});
-		expect(proc.calls[0]?.args).toEqual(["hosts", "check", "--json", "studio", "box"]);
+		expect(proc.calls[0]?.args).toEqual(["hosts", "check", "--json", "--", "studio", "box"]);
 
 		const all = okProc(JSON.stringify({ hosts: [] }));
 		await createRexClient({ processPort: all }).checkHosts();
@@ -872,7 +880,7 @@ describe("createSession", () => {
 });
 
 describe("copyFiles", () => {
-	test("to-host builds `host:dest` with -r, -s and a -- separator", async () => {
+	test("to-host scopes with -S and sends a `:dest` operand with -r, -s and --", async () => {
 		const proc = okProc("");
 		const res = await createRexClient({ processPort: proc }).copyFiles({
 			host: "web",
@@ -883,10 +891,20 @@ describe("copyFiles", () => {
 			sessionId: "s1",
 		});
 		expect(res).toEqual({ ok: true });
-		expect(proc.calls[0]?.args).toEqual(["cp", "-r", "-s", "s1", "--", "./site", "web:/var/www/"]);
+		expect(proc.calls[0]?.args).toEqual([
+			"-S",
+			"web",
+			"cp",
+			"-r",
+			"-s",
+			"s1",
+			"--",
+			"./site",
+			":/var/www/",
+		]);
 	});
 
-	test("from-host builds `host:source` and keeps option-like paths after --", async () => {
+	test("from-host uses a `:source` operand and keeps option-like paths after --", async () => {
 		const proc = okProc("");
 		await createRexClient({ processPort: proc }).copyFiles({
 			host: "web",
@@ -894,7 +912,21 @@ describe("copyFiles", () => {
 			source: "-weird.txt",
 			destination: "-out",
 		});
-		expect(proc.calls[0]?.args).toEqual(["cp", "--", "web:-weird.txt", "-out"]);
+		expect(proc.calls[0]?.args).toEqual(["-S", "web", "cp", "--", ":-weird.txt", "-out"]);
+	});
+
+	test("accepts host:port server addresses and one-character host labels", async () => {
+		for (const host of ["10.0.0.5:7777", "w"]) {
+			const proc = okProc("");
+			const res = await createRexClient({ processPort: proc }).copyFiles({
+				host,
+				direction: "to-host",
+				source: "a",
+				destination: "b",
+			});
+			expect(res).toEqual({ ok: true });
+			expect(proc.calls[0]?.args).toEqual(["-S", host, "cp", "--", "a", ":b"]);
+		}
 	});
 
 	test("rejects invalid inputs without running rex", async () => {
@@ -908,7 +940,7 @@ describe("copyFiles", () => {
 		};
 		const cases: Array<[Parameters<typeof client.copyFiles>[0], string]> = [
 			[{ ...ok, host: "-x" }, "invalid_rex_host"],
-			[{ ...ok, host: "a:b" }, "invalid_rex_host"],
+			[{ ...ok, source: "C:\\dir\\f" }, "invalid_local_path"],
 			[{ ...ok, direction: "sideways" as never }, "invalid_direction"],
 			[{ ...ok, source: "" }, "invalid_copy_path"],
 			[{ ...ok, destination: "" }, "invalid_copy_path"],
@@ -935,7 +967,7 @@ describe("copyFiles", () => {
 			destination: "x:y",
 		});
 		expect(res).toEqual({ ok: true });
-		expect(proc.calls[0]?.args).toEqual(["cp", "--", "./a:b", "web:x:y"]);
+		expect(proc.calls[0]?.args).toEqual(["-S", "web", "cp", "--", "./a:b", ":x:y"]);
 	});
 
 	test("propagates CLI failures", async () => {
@@ -1002,14 +1034,15 @@ describe("forwards", () => {
 			JSON.stringify({
 				forwards: [
 					{
-						id: "f1",
+						block_id: "f1",
 						session_id: "s1",
 						state: "active",
 						direction: "client -> server",
 						listen: "127.0.0.1:8080",
-						target: "localhost:80",
+						connect: "localhost:80",
 					},
-					{ id: "f2", state: "orphaned" },
+					{ block_id: "f2", state: "orphaned" },
+					{ id: "f3", state: "active", target: "t:1" },
 					{ state: "active" },
 				],
 			}),
@@ -1031,6 +1064,7 @@ describe("forwards", () => {
 					target: "localhost:80",
 				},
 				{ id: "f2", state: "orphaned" },
+				{ id: "f3", state: "active", target: "t:1" },
 			],
 		});
 		expect(proc.calls[0]?.args).toEqual([
@@ -1042,6 +1076,7 @@ describe("forwards", () => {
 			"s1",
 			"-A",
 			"--json",
+			"--short=false",
 		]);
 	});
 
@@ -1049,7 +1084,7 @@ describe("forwards", () => {
 		const proc = okProc(JSON.stringify({ forwards: [] }));
 		const client = createRexClient({ processPort: proc });
 		expect(await client.listForwards()).toEqual({ ok: true, forwards: [] });
-		expect(proc.calls[0]?.args).toEqual(["forward", "ls", "--json"]);
+		expect(proc.calls[0]?.args).toEqual(["forward", "ls", "--json", "--short=false"]);
 		expect(await client.listForwards({ server: "-x" })).toEqual({
 			ok: false,
 			error: "invalid_rex_host",
