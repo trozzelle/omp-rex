@@ -13,7 +13,14 @@ import {
 	type RexSiblingPaneSummary,
 	type RexWorkspaceTopology,
 } from "../src/rex-context.ts";
+import { renderOmpLua, writeOmpLuaFile } from "../src/rex-lua.ts";
 import { createRexPaneTool, type RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
+import {
+	formatRexStatusBar,
+	renderPaneEventCard,
+	type RexUiComponent,
+	type RexUiTheme,
+} from "../src/rex-ui.ts";
 import {
 	REX_TERMINAL_CREATOR,
 	asRecord,
@@ -36,6 +43,9 @@ export interface OmpExtensionContext {
 	};
 	ui?: {
 		notify?: (message: string, level: "info" | "warning" | "error") => void;
+		setStatus?: (key: string, text: string | undefined) => void;
+		select?: (title: string, options: string[]) => Promise<string | undefined>;
+		theme?: RexUiTheme;
 	};
 }
 
@@ -44,6 +54,7 @@ export interface OmpCustomMessage {
 	readonly content: string;
 	readonly display?: boolean;
 	readonly attribution?: "user" | "agent";
+	readonly details?: unknown;
 }
 
 export interface OmpSendMessageOptions {
@@ -64,6 +75,14 @@ export interface OmpExtensionApi {
 	registerTool?: (tool: RexPaneToolDefinition) => void;
 	appendEntry?: (customType: string, data: unknown) => void;
 	sendMessage?: (message: OmpCustomMessage, options?: OmpSendMessageOptions) => void;
+	registerMessageRenderer?: (
+		customType: string,
+		renderer: (
+			message: OmpCustomMessage,
+			options: { readonly expanded?: boolean } | undefined,
+			theme: RexUiTheme,
+		) => RexUiComponent | undefined,
+	) => void;
 	getSessionName?: () => string | undefined;
 }
 
@@ -103,6 +122,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		homeDir: options.homeDir,
 		execPath: options.execPath,
 	});
+	const ompBinPath = resolveOmpBinPath(options.execPath ?? process.execPath);
 
 	return function extension(pi: OmpExtensionApi): void {
 		const registry = createPaneRegistry(rexBlock ?? undefined);
@@ -121,10 +141,28 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		const shutdownAbort = new AbortController();
 		let latestNotify: ((message: string, level: "info" | "warning" | "error") => void) | null =
 			null;
+		let latestUi: OmpExtensionContext["ui"] | null = null;
 
 		function rememberUi(ctx: OmpExtensionContext | undefined): void {
 			if (ctx?.ui?.notify) {
 				latestNotify = ctx.ui.notify;
+			}
+			if (ctx?.hasUI && ctx.ui) {
+				latestUi = ctx.ui;
+			}
+		}
+
+		function refreshStatusBar(): void {
+			const ui = latestUi;
+			if (!ui?.setStatus) return;
+			try {
+				if (shutdownAbort.signal.aborted || !loaded.config.statusBar || !rexBlock) {
+					ui.setStatus("omp-rex", undefined);
+					return;
+				}
+				ui.setStatus("omp-rex", formatRexStatusBar(registry.list(), watcher.status(), ui.theme));
+			} catch {
+				// Status bar rendering is cosmetic; never disrupt registry or watcher flows.
 			}
 		}
 
@@ -182,6 +220,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 						{
 							customType: "omp-rex:pane-event",
 							content: payload.content,
+							details: payload.details,
 							display: true,
 							attribution: "agent",
 						},
@@ -191,6 +230,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					// Best-effort wake delivery.
 				}
 			},
+			onStateChanged: refreshStatusBar,
 			persist: persistPanes,
 			onBlocksClosed: pruneSiblingTopology,
 			onSessionBlocksListed: updateSiblingTopology,
@@ -268,6 +308,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		function onRegistryChanged(): void {
 			persistPanes();
 			watcher.sync();
+			refreshStatusBar();
 		}
 
 		async function reconcileSession(ctx: OmpExtensionContext): Promise<void> {
@@ -278,6 +319,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			rememberUi(ctx);
 			watcher.resetSession();
 			registry.clear();
+			refreshStatusBar();
 			if (!rexBlock) return;
 
 			const sessionId = await resolveSessionId();
@@ -324,6 +366,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			}
 
 			watcher.sync();
+			refreshStatusBar();
 			await syncAutoRename(ctx);
 		}
 
@@ -335,11 +378,13 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 
 		pi.on("agent_end", async (_event, ctx) => {
 			rememberUi(ctx);
+			refreshStatusBar();
 			await syncAutoRename(ctx);
 		});
 
 		pi.on("before_agent_start", (event, ctx) => {
 			rememberUi(ctx);
+			refreshStatusBar();
 			const eventRec = asRecord(event);
 			if (!ctx?.hasUI || eventRec?.reason === "revive") {
 				return;
@@ -376,6 +421,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			reconcileAbort?.abort();
 			reconcileAbort = null;
 			rememberUi(ctx);
+			refreshStatusBar();
 			watcher.stop();
 			if (loaded.config.closeOwnedOnExit) {
 				const ownedIds = registry
@@ -395,28 +441,41 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		});
 
 		if (rexBlock) {
-			pi.registerTool?.(
-				createRexPaneTool({
-					rex,
-					registry,
-					config: loaded.config,
-					rexBlock,
-					resolveSessionId,
-					onRegistryChanged,
-					notify: notifyUi,
-					onSessionBlocksListed: updateSiblingTopology,
-					onBlocksClosed: pruneSiblingTopology,
-					suppressBlockEvents: (blockId, suppressOpts) =>
-						watcher.suppressBlockEvents(blockId, suppressOpts),
-					subscribeBlockEvents: (blockId, listener) =>
-						watcher.subscribeBlockEvents(blockId, listener),
-					recordProbedStatus: (blockId, status) => watcher.recordProbedStatus(blockId, status),
-					ompBinPath: resolveOmpBinPath(options.execPath ?? process.execPath),
-					env,
-					nowMs,
-				}),
-			);
+			const paneTool = createRexPaneTool({
+				rex,
+				registry,
+				config: loaded.config,
+				rexBlock,
+				resolveSessionId,
+				onRegistryChanged,
+				notify: notifyUi,
+				onSessionBlocksListed: updateSiblingTopology,
+				onBlocksClosed: pruneSiblingTopology,
+				suppressBlockEvents: (blockId, suppressOpts) =>
+					watcher.suppressBlockEvents(blockId, suppressOpts),
+				subscribeBlockEvents: (blockId, listener) =>
+					watcher.subscribeBlockEvents(blockId, listener),
+				recordProbedStatus: (blockId, status) => watcher.recordProbedStatus(blockId, status),
+				ompBinPath,
+				env,
+				nowMs,
+			});
+			pi.registerTool?.({
+				...paneTool,
+				async execute(...args: Parameters<RexPaneToolDefinition["execute"]>) {
+					try {
+						return await paneTool.execute(...args);
+					} finally {
+						watcher.sync();
+						refreshStatusBar();
+					}
+				},
+			});
 		}
+
+		pi.registerMessageRenderer?.("omp-rex:pane-event", (message, rendererOptions, theme) =>
+			renderPaneEventCard(message.details, rendererOptions?.expanded === true, theme),
+		);
 
 		pi.registerCommand("rex", {
 			description:
@@ -426,6 +485,8 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			},
 			handler: async (rawArgs: string, ctx: OmpExtensionContext) => {
 				rememberUi(ctx);
+				const ui = ctx.hasUI ? ctx.ui : undefined;
+				const select = ui?.select ? ui.select.bind(ui) : undefined;
 				const note = await runRexCommand(rawArgs, {
 					rex,
 					registry,
@@ -440,6 +501,16 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					onBlocksClosed: pruneSiblingTopology,
 					suppressBlockEvents: watcher.suppressBlockEvents,
 					nowMs,
+					select,
+					renderOmpLua: (luaOptions) =>
+						renderOmpLua({ ompBinPath, env, homeDir: options.homeDir, ...luaOptions }),
+					writeOmpLua: (luaOptions) =>
+						writeOmpLuaFile({
+							ompBinPath,
+							env,
+							homeDir: options.homeDir,
+							...luaOptions,
+						}),
 				});
 				ctx.ui?.notify?.(note.message, note.level);
 			},

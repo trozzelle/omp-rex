@@ -4,8 +4,9 @@ import path from "node:path";
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import { createPaneRegistry } from "../src/pane-registry.ts";
-import { getRexArgumentCompletions, runRexCommand } from "../src/rex-commands.ts";
-import { createRexClient } from "../src/rex.ts";
+import { getRexArgumentCompletions, runRexCommand, type RexCommandResult } from "../src/rex-commands.ts";
+import { writeOmpLuaFile } from "../src/rex-lua.ts";
+import { createRexClient, type ProcessExecResult } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
 
 describe("/rex commands", () => {
@@ -143,8 +144,13 @@ describe("/rex commands", () => {
 		const subs = getRexArgumentCompletions("wa");
 		expect(subs?.map((s) => s.value)).toContain("watch");
 
-		// Must NOT suggest flags in the <target> slot
-		expect(getRexArgumentCompletions("watch -")).toBeNull();
+		// The <target> slot is not completed, but a leading flag is (targetless watch)
+		expect(getRexArgumentCompletions("watch -")?.map((f) => f.label)).toEqual([
+			"--writable",
+			"--readonly",
+			"--wake",
+			"--no-wake",
+		]);
 		expect(getRexArgumentCompletions("watch ")).toBeNull();
 
 		const flags = getRexArgumentCompletions("watch abc --w");
@@ -156,6 +162,14 @@ describe("/rex commands", () => {
 		expect(afterWritable?.map((f) => f.label)).toEqual(["--wake", "--no-wake"]);
 		const afterWake = getRexArgumentCompletions("watch abc --wake ");
 		expect(afterWake?.map((f) => f.label)).toEqual(["--writable", "--readonly"]);
+		// Targetless: already-typed flags and their conflicts are not re-offered
+		expect(getRexArgumentCompletions("watch --writable ")?.map((f) => f.label)).toEqual([
+			"--wake",
+			"--no-wake",
+		]);
+		expect(getRexArgumentCompletions("watch --wake --w")?.map((f) => f.label)).toEqual([
+			"--writable",
+		]);
 
 		const unwatch = getRexArgumentCompletions("unwatch te", reg);
 		expect(unwatch?.map((u) => u.value)).toEqual(["unwatch sib111"]);
@@ -521,6 +535,7 @@ describe("/rex commands", () => {
 			"unwatch",
 			"clean",
 			"rule",
+			"lua",
 		]);
 
 		const agentsFlags = getRexArgumentCompletions("agents ");
@@ -543,6 +558,7 @@ describe("/rex commands", () => {
 
 		const focusAll = getRexArgumentCompletions("focus ", reg);
 		expect(focusAll).toEqual([
+			{ value: "focus --all", label: "--all" },
 			{ value: "focus own111", label: "dev [own111]" },
 			{ value: "focus sib111", label: "tests [sib111]" },
 		]);
@@ -554,7 +570,12 @@ describe("/rex commands", () => {
 		expect(focusByShortId).toEqual([{ value: "focus sib111", label: "tests [sib111]" }]);
 
 		expect(getRexArgumentCompletions("focus own111 ", reg)).toBeNull();
-		expect(getRexArgumentCompletions("focus ")).toBeNull();
+		expect(getRexArgumentCompletions("focus --all ", reg)).toBeNull();
+		expect(getRexArgumentCompletions("focus --a", reg)).toEqual([
+			{ value: "focus --all", label: "--all" },
+		]);
+		expect(getRexArgumentCompletions("focus ")).toEqual([{ value: "focus --all", label: "--all" }]);
+		expect(getRexArgumentCompletions("focus x")).toBeNull();
 	});
 
 	test("/rex agents supports session/server scopes, --blocked, --self, alert levels, and option validation", async () => {
@@ -1040,5 +1061,570 @@ describe("/rex commands", () => {
 			level: "error",
 			message: 'No Rex pane matching "nowhere".',
 		});
+	});
+});
+
+const TERMINAL_FIELDS = {
+	creator_name: "com.superlogical.terminal",
+	flavor: "com.superlogical.terminal.shell",
+	placement: "placed",
+};
+
+function terminalBlock(id: string, label: string) {
+	return { block_id: id, label, ...TERMINAL_FIELDS };
+}
+
+function baseDeps(rex: ReturnType<typeof createRexClient>, registry = createPaneRegistry("block:self")) {
+	return {
+		rex,
+		registry,
+		config: DEFAULT_CONFIG,
+		rexBlock: "block:self",
+		ownerPid: 42,
+		watcherStatus: () => "idle" as const,
+		resolveSessionId: async () => "session:s1",
+		onRegistryChanged: () => {},
+	};
+}
+
+function recordingSelect(choose: (options: string[]) => string | undefined) {
+	const calls: Array<{ title: string; options: string[] }> = [];
+	const select = async (title: string, options: string[]) => {
+		calls.push({ title, options });
+		return choose(options);
+	};
+	return { calls, select };
+}
+
+describe("/rex lua", () => {
+	const serverStatus = (version: string, api: number) =>
+		createMemoryRexProcessAdapter({
+			exec: (_bin, args) =>
+				args[0] === "server" && args[1] === "status"
+					? { ok: true, stdout: JSON.stringify({ rex_version: version, api_revision: api }) }
+					: { ok: true, stdout: "" },
+		});
+
+	test("renders the combined omp.lua with actions, honors --no-actions/--env/--no-env, and auto-detects env support", async () => {
+		const old = baseDeps(
+			createRexClient({ processPort: serverStatus("0.1.0-preview.25", 24), execPath: "/Users/u/.local/bin/omp" }),
+		);
+		const full = await runRexCommand("lua", old);
+		expect(full.level).toBe("info");
+		expect(full.message).toContain('rex.set("resume.trust.omp"');
+		expect(full.message).toContain("omp_agents");
+		expect(full.message).toContain('require("omp")');
+		expect(full.message).not.toContain('\nrex.set("resume.trust.omp.env.');
+
+		const noActions = await runRexCommand("lua minimal --no-actions", old);
+		expect(noActions.level).toBe("info");
+		expect(noActions.message).toContain('rex.set("resume.trust.omp"');
+		expect(noActions.message).not.toContain("omp_agents");
+
+		const forced = await runRexCommand("lua minimal --env", old);
+		expect(forced.message).toContain('rex.set("resume.trust.omp.env.PI_CODING_AGENT_DIR", "keep")');
+
+		const modern = baseDeps(
+			createRexClient({ processPort: serverStatus("0.1.0-preview.27", 30), execPath: "/Users/u/.local/bin/omp" }),
+		);
+		const auto = await runRexCommand("lua minimal", modern);
+		expect(auto.message).toContain('rex.set("resume.trust.omp.env.PI_CODING_AGENT_DIR", "keep")');
+		const noEnv = await runRexCommand("lua minimal --no-env", modern);
+		expect(noEnv.message).not.toContain('\nrex.set("resume.trust.omp.env.');
+	});
+
+	test("passes parsed options to the injected renderer", async () => {
+		const seen: unknown[] = [];
+		const deps = {
+			...baseDeps(createRexClient({ processPort: serverStatus("0.1.0-preview.27", 30) })),
+			renderOmpLua: (opts: unknown) => {
+				seen.push(opts);
+				return { lua: "-- stub\n", initLuaHint: "hint" };
+			},
+		};
+		const res = await runRexCommand("lua minimal --no-env --no-actions", deps);
+		expect(res).toEqual({ level: "info", message: "-- stub\n\nhint" });
+		expect(seen).toEqual([{ variant: "minimal", includeEnvRules: false, includeActions: false }]);
+		await runRexCommand("lua --env", deps);
+		expect(seen[1]).toEqual({ variant: "full", includeEnvRules: true, includeActions: true });
+	});
+
+	test("rejects unknown arguments and conflicts without rendering or writing", async () => {
+		let touched = 0;
+		const deps = {
+			...baseDeps(createRexClient({ processPort: serverStatus("0.1.0-preview.27", 30) })),
+			renderOmpLua: () => {
+				touched++;
+				return { lua: "", initLuaHint: "" };
+			},
+			writeOmpLua: () => {
+				touched++;
+				return { path: "", initLuaPath: "" };
+			},
+		};
+		const unknown = await runRexCommand("lua --bogus extra --write", deps);
+		expect(unknown.level).toBe("warning");
+		expect(unknown.message).toBe(
+			"Unknown /rex lua argument(s): --bogus, extra. Usage: /rex lua [full|minimal] [--write] [--env|--no-env] [--no-actions]",
+		);
+		expect((await runRexCommand("lua full minimal", deps)).message).toContain("not both");
+		expect((await runRexCommand("lua --env --no-env --write", deps)).message).toContain(
+			"cannot pass both --env and --no-env",
+		);
+		expect(touched).toBe(0);
+	});
+
+	test("--write persists omp.lua with mode 0600 and prints require(\"omp\") instructions; write failures are errors", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-lua-cmd-"));
+		try {
+			const deps = {
+				...baseDeps(
+					createRexClient({ processPort: serverStatus("0.1.0-preview.27", 30), execPath: "/Users/u/.local/bin/omp" }),
+				),
+				writeOmpLua: (opts: Parameters<typeof writeOmpLuaFile>[0]) =>
+					writeOmpLuaFile({ ...opts, env: { XDG_CONFIG_HOME: tmpDir } }),
+			};
+			const res = await runRexCommand("lua --write", deps);
+			expect(res.level).toBe("info");
+			const luaPath = path.join(tmpDir, "rex", "omp.lua");
+			expect(res.message).toContain(luaPath);
+			expect(res.message).toContain("Command Palette actions");
+			expect(res.message).toContain("with env keep rules");
+			expect(res.message).toContain('require("omp")');
+			expect(res.message).toContain(path.join(tmpDir, "rex", "init.lua"));
+			expect(res.message).toContain("rex config check && rex config reload");
+			const content = fs.readFileSync(luaPath, "utf8");
+			expect(content).toContain("omp_agents");
+			expect(content).toContain('rex.set("resume.trust.omp.env.PI_CODING_AGENT_DIR", "keep")');
+			expect(fs.statSync(luaPath).mode & 0o777).toBe(0o600);
+
+			const rule = await runRexCommand("lua minimal --write --no-actions --no-env", deps);
+			expect(rule.message).not.toContain("Command Palette actions");
+			expect(rule.message).not.toContain("with env keep rules");
+			const ruleOnly = fs.readFileSync(luaPath, "utf8");
+			expect(ruleOnly).not.toContain("omp_agents");
+
+			const failing = await runRexCommand("lua --write", {
+				...deps,
+				writeOmpLua: () => {
+					throw new Error("disk full");
+				},
+			});
+			expect(failing).toEqual({ level: "error", message: "Failed to write Rex omp.lua: disk full" });
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test("completes lua flags while suppressing used and conflicting options", () => {
+		expect(getRexArgumentCompletions("lu")?.map((c) => c.value)).toEqual(["lua"]);
+		expect(getRexArgumentCompletions("lua ")?.map((c) => c.label)).toEqual([
+			"full",
+			"minimal",
+			"--write",
+			"--env",
+			"--no-env",
+			"--no-actions",
+		]);
+		expect(getRexArgumentCompletions("lua full --env ")?.map((c) => c.label)).toEqual([
+			"--write",
+			"--no-actions",
+		]);
+		expect(getRexArgumentCompletions("lua --no-")?.map((c) => c.value)).toEqual([
+			"lua --no-env",
+			"lua --no-actions",
+		]);
+		expect(getRexArgumentCompletions("lua minimal --write --no-env --no-actions ")).toBeNull();
+	});
+});
+
+describe("/rex status actions and statusBar", () => {
+	function statusDeps(actionsExec: () => ProcessExecResult, config = DEFAULT_CONFIG) {
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => (args[0] === "actions" ? actionsExec() : { ok: true, stdout: "" }),
+		});
+		return { ...baseDeps(createRexClient({ processPort: proc })), config };
+	}
+
+	test("reports loaded OMP actions, ignores unrelated actions, and shows statusBar", async () => {
+		const res = await runRexCommand(
+			"status",
+			statusDeps(() => ({
+				ok: true,
+				stdout: JSON.stringify({
+					actions: [{ name: "omp_send_tail" }, { name: "other_action" }, { name: "omp_agents" }],
+				}),
+			})),
+		);
+		expect(res.message).toContain("Rex actions: loaded (omp_agents, omp_send_tail)");
+		expect(res.message).not.toContain("other_action");
+		expect(res.message).toContain("statusBar=true");
+		const off = await runRexCommand(
+			"status",
+			statusDeps(() => ({ ok: true, stdout: JSON.stringify({ actions: [] }) }), {
+				...DEFAULT_CONFIG,
+				statusBar: false,
+			}),
+		);
+		expect(off.message).toContain("statusBar=false");
+	});
+
+	test("suggests /rex lua --write when no OMP actions are loaded and reports query failures", async () => {
+		const none = await runRexCommand(
+			"status",
+			statusDeps(() => ({ ok: true, stdout: JSON.stringify({ actions: [{ name: "other_action" }] }) })),
+		);
+		expect(none.message).toContain("Rex actions: none loaded (run /rex lua --write)");
+
+		const failed = await runRexCommand(
+			"status",
+			statusDeps(() => ({ ok: false, error: "rex_server_unavailable" })),
+		);
+		expect(failed.level).toBe("info");
+		expect(failed.message).toContain("Rex actions: unavailable (rex_server_unavailable)");
+	});
+
+	test("omits the actions line when the client cannot query actions", async () => {
+		const proc = createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout: "" }) });
+		const { queryServerActions: _omit, ...rex } = createRexClient({ processPort: proc });
+		const res = await runRexCommand("status", baseDeps(rex as ReturnType<typeof createRexClient>));
+		expect(res.message).not.toContain("Rex actions:");
+	});
+});
+
+describe("interactive /rex pickers", () => {
+	function sessionRex(blocks: unknown[], opts: { focused?: string[]; extra?: (args: readonly string[]) => unknown } = {}) {
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				const extra = opts.extra?.(args);
+				if (extra) return extra as { ok: true; stdout: string };
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks }) };
+				}
+				if (args[0] === "block" && args[1] === "focus") {
+					opts.focused?.push(args[2]);
+				}
+				if (args[0] === "block" && args[1] === "call" && args[4] === "process") {
+					return { ok: true, stdout: JSON.stringify({ foreground: { pid: 9, name: "bun" } }) };
+				}
+				if (args[0] === "block" && args[1] === "call" && args[4] === "ports") {
+					return { ok: true, stdout: JSON.stringify({ status: "ok", ports: [] }) };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		return { proc, rex: createRexClient({ processPort: proc }) };
+	}
+
+	const sessionBlocks = [
+		terminalBlock("block:self", "omp"),
+		terminalBlock("block:01a2-trk111", "tests"),
+		terminalBlock("block:01a2-sib222", "logs"),
+	];
+
+	test("/rex focus without a target picks among tracked and sibling panes, and handles cancel and missing UI", async () => {
+		const focused: string[] = [];
+		const { rex } = sessionRex(sessionBlocks, { focused });
+		const registry = createPaneRegistry("block:self");
+		registry.upsertWatched({ blockId: "block:01a2-trk111", label: "tests", createdAt: 1 });
+		const deps = baseDeps(rex, registry);
+
+		const picker = recordingSelect((options) => options.find((o) => o.includes("logs")));
+		const res = await runRexCommand("focus", { ...deps, select: picker.select });
+		expect(res).toEqual({ level: "info", message: 'Focused Rex pane "logs" [sib222].' });
+		expect(focused).toEqual(["block:01a2-sib222"]);
+		expect(picker.calls).toHaveLength(1);
+		expect(picker.calls[0].title).toBe("Focus Rex pane");
+		expect(picker.calls[0].options).toHaveLength(2);
+		expect(picker.calls[0].options.some((o) => o.includes("tests"))).toBe(true);
+		expect(picker.calls[0].options.some((o) => o.includes("omp"))).toBe(false);
+
+		const tracked = recordingSelect((options) => options.find((o) => o.includes("tests")));
+		expect(await runRexCommand("focus", { ...deps, select: tracked.select })).toEqual({
+			level: "info",
+			message: 'Focused Rex pane "tests" [trk111].',
+		});
+		expect(focused).toEqual(["block:01a2-sib222", "block:01a2-trk111"]);
+
+		const cancelled = recordingSelect(() => undefined);
+		expect(await runRexCommand("focus", { ...deps, select: cancelled.select })).toEqual({
+			level: "info",
+			message: "Cancelled.",
+		});
+		const unknownLabel = recordingSelect(() => "not an offered label");
+		expect((await runRexCommand("focus", { ...deps, select: unknownLabel.select })).message).toBe(
+			"Cancelled.",
+		);
+		expect(focused).toHaveLength(2);
+
+		expect(await runRexCommand("focus", deps)).toEqual({
+			level: "error",
+			message: "Usage: /rex focus <target>",
+		});
+	});
+
+	test("/rex focus picker still lists tracked panes when sibling listing fails and reports when nothing is available", async () => {
+		const failing = sessionRex([], {
+			extra: (args) => (args[0] === "block" && args[1] === "ls" ? { ok: false, error: "boom" } : undefined),
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.upsertWatched({ blockId: "block:01a2-trk111", label: "tests", createdAt: 1 });
+		const picker = recordingSelect((options) => options[0]);
+		const res = await runRexCommand("focus", { ...baseDeps(failing.rex, registry), select: picker.select });
+		expect(res.message).toBe('Focused Rex pane "tests" [trk111].');
+
+		const empty = sessionRex([terminalBlock("block:self", "omp")]);
+		const none = recordingSelect(() => "never");
+		expect(await runRexCommand("focus", { ...baseDeps(empty.rex), select: none.select })).toEqual({
+			level: "info",
+			message: "No Rex panes to focus.",
+		});
+		expect(none.calls).toHaveLength(0);
+	});
+
+	test("/rex focus --all validates arguments, requires UI, and focuses a pane chosen across sessions", async () => {
+		const focused: string[] = [];
+		const statusByBlock: Record<string, Record<string, unknown>> = {
+			"block:01a2-wrk111": { app: "omp", state: "working", title: "Running tests" },
+			"block:01a2-far777": { app: "claude", state: "blocked", kind: "approval", message: "Approve rm?" },
+		};
+		const { rex } = sessionRex([], {
+			focused,
+			extra: (args) => {
+				if (args[0] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							sessions: [
+								{ session_id: "session:s1", label: "main" },
+								{ session_id: "session:s2", label: "other" },
+							],
+						}),
+					};
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ session_id: args[2], label: args[2], windows: [{}] }),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					const blocks =
+						args[3] === "session:s1"
+							? [terminalBlock("block:self", "omp"), terminalBlock("block:01a2-wrk111", "worker-a")]
+							: [terminalBlock("block:01a2-far777", "far-agent")];
+					return { ok: true, stdout: JSON.stringify({ blocks }) };
+				}
+				if (args[0] === "api" && args[1] === "call") {
+					const payload = JSON.parse(args[3]) as { block_id: string };
+					const status = statusByBlock[payload.block_id];
+					return { ok: true, stdout: JSON.stringify({ records: status ? [status] : [] }) };
+				}
+				return undefined;
+			},
+		});
+		const registry = createPaneRegistry("block:self");
+		const deps = baseDeps(rex, registry);
+
+		const unknown = await runRexCommand("focus --bogus", deps);
+		expect(unknown.level).toBe("error");
+		expect(unknown.message).toBe(
+			'Unknown /rex focus option "--bogus". Usage: /rex focus <target> | /rex focus [--all]',
+		);
+		const withTarget = await runRexCommand("focus --all tests", deps);
+		expect(withTarget).toEqual({
+			level: "error",
+			message: "Usage: /rex focus <target> | /rex focus [--all]",
+		});
+		const targetFirst = await runRexCommand("focus tests --all", deps);
+		expect(targetFirst.message).toBe("Usage: /rex focus <target> | /rex focus [--all]");
+
+		const noUi = await runRexCommand("focus --all", deps);
+		expect(noUi).toEqual({
+			level: "warning",
+			message:
+				"Interactive picker requires OMP UI; use /rex agents --all to list panes or /rex focus <id> directly.",
+		});
+
+		const picker = recordingSelect((options) => options.find((o) => o.includes("far-agent")));
+		const res = await runRexCommand("focus --all", { ...deps, select: picker.select });
+		expect(res).toEqual({ level: "info", message: 'Focused Rex pane "far-agent" [far777].' });
+		expect(focused).toEqual(["block:01a2-far777"]);
+		expect(picker.calls[0].title).toBe("Focus Rex agent / pane (all sessions)");
+		expect(picker.calls[0].options.some((o) => o.includes("worker-a"))).toBe(true);
+		expect(picker.calls[0].options.some((o) => o.includes("session other"))).toBe(true);
+
+		const cancelled = recordingSelect(() => undefined);
+		expect(await runRexCommand("focus --all", { ...deps, select: cancelled.select })).toEqual({
+			level: "info",
+			message: "Cancelled.",
+		});
+		expect(focused).toHaveLength(1);
+
+		// An explicit target never opens the picker, even with UI available.
+		const spy = recordingSelect(() => undefined);
+		await runRexCommand("focus far777", { ...deps, select: spy.select });
+		expect(spy.calls).toHaveLength(0);
+	});
+
+	test("/rex focus --all surfaces scan failures", async () => {
+		const { rex } = sessionRex([], {
+			extra: (args) => (args[0] === "ls" ? { ok: false, error: "rex_server_unavailable" } : undefined),
+		});
+		const picker = recordingSelect(() => "x");
+		const res = await runRexCommand("focus --all", { ...baseDeps(rex), select: picker.select });
+		expect(res.level).toBe("error");
+		expect(res.message).toContain("Failed to scan Rex agents:");
+		expect(picker.calls).toHaveLength(0);
+	});
+
+	test("/rex focus --all falls back to tracked panes when the agent scan fails", async () => {
+		const focused: string[] = [];
+		const { rex } = sessionRex([], {
+			focused,
+			extra: (args) => (args[0] === "ls" ? { ok: false, error: "rex_server_unavailable" } : undefined),
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.upsertWatched({ blockId: "block:01a2-trk111", label: "tests", createdAt: 1 });
+		const picker = recordingSelect((options) => options[0]);
+		const res = await runRexCommand("focus --all", { ...baseDeps(rex, registry), select: picker.select });
+		expect(res).toEqual({ level: "info", message: 'Focused Rex pane "tests" [trk111].' });
+		expect(focused).toEqual(["block:01a2-trk111"]);
+		expect(picker.calls[0].options).toHaveLength(1);
+	});
+
+	test("a rejecting or throwing picker yields a clean error result for every interactive command", async () => {
+		const { rex } = sessionRex(sessionBlocks, {
+			extra: (args) =>
+				args[0] === "ls"
+					? { ok: true, stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "main" }] }) }
+					: undefined,
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.upsertWatched({ blockId: "block:01a2-trk111", label: "tests", createdAt: 1 });
+		const rejecting = async () => {
+			throw new Error("ui closed");
+		};
+		const throwing = (() => {
+			throw "sync boom";
+		}) as unknown as (title: string, options: string[]) => Promise<string | undefined>;
+		for (const select of [rejecting, throwing]) {
+			const deps = { ...baseDeps(rex, registry), select };
+			for (const cmd of ["focus", "focus --all", "watch", "unwatch"]) {
+				const res = await runRexCommand(cmd, deps);
+				expect(res.level, cmd).toBe("error");
+				expect(res.message, cmd).toStartWith("Interactive picker failed: ");
+			}
+		}
+		expect((await runRexCommand("focus", { ...baseDeps(rex, registry), select: rejecting })).message).toBe(
+			"Interactive picker failed: ui closed",
+		);
+		expect(registry.has("block:01a2-trk111")).toBe(true);
+		expect(registry.has("block:01a2-sib222")).toBe(false);
+	});
+
+	test("/rex watch without a target picks an untracked sibling and applies flags, falling back to watched panes", async () => {
+		const { rex } = sessionRex(sessionBlocks);
+		const registry = createPaneRegistry("block:self");
+		let changed = 0;
+		const deps = { ...baseDeps(rex, registry), onRegistryChanged: () => void changed++ };
+
+		const picker = recordingSelect((options) => options.find((o) => o.includes("tests")));
+		const res = await runRexCommand("watch --writable --wake", { ...deps, select: picker.select });
+		expect(res).toEqual({
+			level: "info",
+			message: 'Watching "tests" [trk111] (rw, wake=true).',
+		});
+		expect(picker.calls[0].title).toBe("Watch Rex pane");
+		expect(picker.calls[0].options).toHaveLength(2);
+		expect(registry.get("block:01a2-trk111")?.writable).toBe(true);
+		expect(changed).toBe(1);
+
+		// Remaining untracked sibling is offered next; tracked pane is not.
+		const second = recordingSelect((options) => options[0]);
+		await runRexCommand("watch", { ...deps, select: second.select });
+		expect(second.calls[0].options).toHaveLength(1);
+		expect(second.calls[0].options[0]).toContain("logs");
+		expect(registry.has("block:01a2-sib222")).toBe(true);
+
+		// Nothing untracked left: watched panes are offered so flags can be updated.
+		const third = recordingSelect((options) => options.find((o) => o.includes("tests")));
+		const updated = await runRexCommand("watch --readonly --no-wake", { ...deps, select: third.select });
+		expect(updated.message).toBe('Watching "tests" [trk111] (ro, wake=false).');
+		expect(third.calls[0].options).toHaveLength(2);
+		expect(registry.get("block:01a2-trk111")?.writable).toBe(false);
+
+		const cancelled = recordingSelect(() => undefined);
+		const before = changed;
+		expect(await runRexCommand("watch", { ...deps, select: cancelled.select })).toEqual({
+			level: "info",
+			message: "Cancelled.",
+		});
+		expect(changed).toBe(before);
+	});
+
+	test("/rex watch validates flags before opening the picker and keeps usage hints without UI", async () => {
+		const { rex } = sessionRex(sessionBlocks);
+		const deps = baseDeps(rex);
+		const picker = recordingSelect(() => undefined);
+		const conflict = await runRexCommand("watch --writable --readonly", { ...deps, select: picker.select });
+		expect(conflict.message).toContain("cannot pass both --writable and --readonly");
+		const unknown = await runRexCommand("watch --bogus", { ...deps, select: picker.select });
+		expect(unknown.message).toContain("Unknown /rex watch flag(s): --bogus");
+		expect(picker.calls).toHaveLength(0);
+
+		const usage: RexCommandResult = {
+			level: "warning",
+			message: "Usage: /rex watch <target> [--writable|--readonly] [--wake|--no-wake]",
+		};
+		expect(await runRexCommand("watch", deps)).toEqual(usage);
+		expect(await runRexCommand("watch --writable", deps)).toEqual(usage);
+
+		const onlySelf = sessionRex([terminalBlock("block:self", "omp")]);
+		const none = recordingSelect(() => "never");
+		expect(
+			await runRexCommand("watch", { ...baseDeps(onlySelf.rex), select: none.select }),
+		).toEqual({ level: "info", message: "No Rex panes available to watch." });
+		expect(none.calls).toHaveLength(0);
+	});
+
+	test("/rex unwatch without a target picks a watched pane, excludes owned panes, and handles empty/cancel/no UI", async () => {
+		const { rex } = sessionRex(sessionBlocks);
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({ blockId: "block:01a2-own999", label: "dev", placement: "split-right", createdAt: 1 });
+		const deps = baseDeps(rex, registry);
+
+		expect(await runRexCommand("unwatch", deps)).toEqual({
+			level: "warning",
+			message: "Usage: /rex unwatch <target>",
+		});
+		const none = recordingSelect(() => "never");
+		expect(await runRexCommand("unwatch", { ...deps, select: none.select })).toEqual({
+			level: "info",
+			message: "No watched panes.",
+		});
+		expect(none.calls).toHaveLength(0);
+
+		registry.upsertWatched({ blockId: "block:01a2-trk111", label: "tests", createdAt: 2 });
+		registry.upsertWatched({ blockId: "block:01a2-sib222", label: "logs", createdAt: 3 });
+		const cancelled = recordingSelect(() => undefined);
+		expect(await runRexCommand("unwatch", { ...deps, select: cancelled.select })).toEqual({
+			level: "info",
+			message: "Cancelled.",
+		});
+		expect(registry.has("block:01a2-trk111")).toBe(true);
+
+		const picker = recordingSelect((options) => options.find((o) => o.includes("tests")));
+		const res = await runRexCommand("unwatch", { ...deps, select: picker.select });
+		expect(res).toEqual({
+			level: "info",
+			message: 'Stopped watching "tests" [trk111] (pane left open).',
+		});
+		expect(picker.calls[0].title).toBe("Unwatch Rex pane");
+		expect(picker.calls[0].options).toHaveLength(2);
+		expect(picker.calls[0].options.some((o) => o.includes("dev"))).toBe(false);
+		expect(registry.has("block:01a2-trk111")).toBe(false);
+		expect(registry.has("block:01a2-sib222")).toBe(true);
+		expect(registry.has("block:01a2-own999")).toBe(true);
 	});
 });

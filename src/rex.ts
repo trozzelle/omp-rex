@@ -160,6 +160,16 @@ export type RexServerStatusResult =
 	| { readonly ok: true; readonly status: RexServerStatus }
 	| { readonly ok: false; readonly error: string };
 
+export interface RexServerActionInfo {
+	readonly name: string;
+	readonly kind?: string;
+	readonly title?: string;
+}
+
+export type RexServerActionsResult =
+	| { readonly ok: true; readonly actions: readonly RexServerActionInfo[] }
+	| { readonly ok: false; readonly error: string };
+
 export interface RexForegroundProcess {
 	readonly pid: number;
 	readonly name: string;
@@ -720,7 +730,7 @@ export function resolveOmpSessionsDir(env: Readonly<NodeJS.ProcessEnv> = process
 	return "~/.omp/agent/sessions";
 }
 
-function escapeLuaString(value: string): string {
+export function luaQuote(value: string): string {
 	let out = '"';
 	for (let i = 0; i < value.length; i++) {
 		const ch = value[i];
@@ -759,7 +769,7 @@ export function generateRexRuleLua(
 		'--   rex.set("resume.trust.omp.dir", { "~/code", "~/Development" })',
 		'--   rex.set("resume.trust.omp.env.PI_CODING_AGENT_DIR", "keep") -- Rex server >= 0.1.0-preview.27',
 		'rex.set("resume.trust.omp", {',
-		`  command = { ${escapeLuaString(ompBin)}, "--restore", rex.match.under(${escapeLuaString(sessionsDir)}) },`,
+		`  command = { ${luaQuote(ompBin)}, "--restore", rex.match.under(${luaQuote(sessionsDir)}) },`,
 	];
 
 	if (variant === "full") {
@@ -767,7 +777,7 @@ export function generateRexRuleLua(
 		for (const spec of OMP_FLAG_SPECS) {
 			if (spec.category === "refuse") continue;
 			lines.push(
-				`    [${escapeLuaString(spec.name)}] = ${formatLuaFlagValue(spec.category, spec.values)},`,
+				`    [${luaQuote(spec.name)}] = ${formatLuaFlagValue(spec.category, spec.values)},`,
 			);
 		}
 		lines.push("  },");
@@ -776,7 +786,7 @@ export function generateRexRuleLua(
 	lines.push("})");
 	if (options.includeEnvRules) {
 		for (const envVar of OMP_TRUST_ENV_VARS) {
-			lines.push(`rex.set(${escapeLuaString(`resume.trust.omp.env.${envVar}`)}, "keep")`);
+			lines.push(`rex.set(${luaQuote(`resume.trust.omp.env.${envVar}`)}, "keep")`);
 		}
 	}
 	return `${lines.join("\n")}\n`;
@@ -1040,7 +1050,7 @@ export function detectRuleDrift(
 	return diffs;
 }
 
-function resolveRexConfigDir(
+export function resolveRexConfigDir(
 	env: Readonly<NodeJS.ProcessEnv> = process.env,
 	homeDir: string = os.homedir(),
 ): string {
@@ -1056,22 +1066,17 @@ export function resolveRexRuleFilePath(
 	return path.join(resolveRexConfigDir(env, homeDir), "omp-resume.lua");
 }
 
-export function writeRexRuleFile(
-	variant: RuleVariant,
-	targetPath?: string,
-	options: RuleGenerationOptions = {},
-): string {
-	const dest = targetPath ?? resolveRexRuleFilePath();
-	const dir = path.dirname(dest);
+export function writeRexLuaFileAtomic(destPath: string, luaContent: string): string {
+	const dir = path.dirname(destPath);
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 
 	try {
-		const existing = fs.lstatSync(dest);
+		const existing = fs.lstatSync(destPath);
 		if (existing.isSymbolicLink()) {
-			throw new Error(`Refusing to overwrite symlink: ${dest}`);
+			throw new Error(`Refusing to overwrite symlink: ${destPath}`);
 		}
 		if (!existing.isFile()) {
-			throw new Error(`Refusing to overwrite non-regular file: ${dest}`);
+			throw new Error(`Refusing to overwrite non-regular file: ${destPath}`);
 		}
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
@@ -1079,10 +1084,10 @@ export function writeRexRuleFile(
 		}
 	}
 
-	const content = Buffer.from(generateRexRuleLua(variant, options), "utf8");
+	const content = Buffer.from(luaContent, "utf8");
 	const tmpPath = path.join(
 		dir,
-		`.${path.basename(dest)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+		`.${path.basename(destPath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
 	);
 	const flags =
 		fs.constants.O_WRONLY |
@@ -1099,15 +1104,16 @@ export function writeRexRuleFile(
 		while (offset < content.length) {
 			const written = fs.writeSync(fd, content, offset, content.length - offset);
 			if (written <= 0) {
-				throw new Error(`Short write while writing Rex rule temp file: ${tmpPath}`);
+				throw new Error(`Short write while writing Rex Lua temp file: ${tmpPath}`);
 			}
 			offset += written;
 		}
+		if (typeof fs.fsyncSync === "function") fs.fsyncSync(fd);
 		fs.closeSync(fd);
 		fd = null;
-		fs.renameSync(tmpPath, dest);
+		fs.renameSync(tmpPath, destPath);
 		renamed = true;
-		return dest;
+		return destPath;
 	} finally {
 		if (fd !== null) {
 			try {
@@ -1124,6 +1130,17 @@ export function writeRexRuleFile(
 			}
 		}
 	}
+}
+
+export function writeRexRuleFile(
+	variant: RuleVariant,
+	targetPath?: string,
+	options: RuleGenerationOptions = {},
+): string {
+	return writeRexLuaFileAtomic(
+		targetPath ?? resolveRexRuleFilePath(),
+		generateRexRuleLua(variant, options),
+	);
 }
 
 export function asRecord(raw: unknown): Record<string, unknown> | null {
@@ -1395,6 +1412,7 @@ export interface RexClient {
 	inspectSession(sessionId: string, signal?: AbortSignal): Promise<RexSessionInspectResult>;
 	listSessions(signal?: AbortSignal): Promise<RexSessionListResult>;
 	queryServerStatus(signal?: AbortSignal): Promise<RexServerStatusResult>;
+	queryServerActions(signal?: AbortSignal): Promise<RexServerActionsResult>;
 	listBlocks(sessionId: string, signal?: AbortSignal): Promise<RexBlockListResult>;
 	spawnBlock(options: RexSpawnOptions, signal?: AbortSignal): Promise<RexSpawnResult>;
 	focusBlock(blockId: string, signal?: AbortSignal): Promise<RexSimpleResult>;
@@ -1595,6 +1613,26 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 					...(typeof obj.host_id === "string" ? { hostId: obj.host_id } : {}),
 				},
 			};
+		},
+
+		async queryServerActions(signal?: AbortSignal): Promise<RexServerActionsResult> {
+			const res = await runRex(["actions", "--json"], DEFAULT_REX_TIMEOUT_MS, signal);
+			if (!res.ok) return { ok: false, error: res.error };
+			const obj = parseJsonObject(res.stdout);
+			if (!obj || !Array.isArray(obj.actions)) {
+				return { ok: false, error: "invalid_rex_actions" };
+			}
+			const actions: RexServerActionInfo[] = [];
+			for (const entry of obj.actions) {
+				const rec = asRecord(entry);
+				if (!rec || typeof rec.name !== "string" || rec.name.length === 0) continue;
+				actions.push({
+					name: rec.name,
+					...(typeof rec.kind === "string" ? { kind: rec.kind } : {}),
+					...(typeof rec.title === "string" ? { title: rec.title } : {}),
+				});
+			}
+			return { ok: true, actions };
 		},
 
 		async focusBlock(blockId: string, signal?: AbortSignal): Promise<RexSimpleResult> {

@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { createPaneRegistry } from "../src/pane-registry.ts";
-import { createPaneWatcher, type BlockStreamEvent } from "../src/pane-watcher.ts";
+import {
+	createPaneWatcher,
+	type BlockStreamEvent,
+	type PaneWakePayload,
+	type WatcherStatus,
+} from "../src/pane-watcher.ts";
 import { createRexClient } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
-import { flushAsync, sessionEventLine } from "./helpers.ts";
+import { blockClosedLine, blockEventLine, flushAsync, sessionEventLine } from "./helpers.ts";
 
 describe("PaneWatcher", () => {
 	test("starts lazily on first tracked pane and stops when empty", () => {
@@ -1209,6 +1214,227 @@ describe("PaneWatcher", () => {
 		expect(registry.has("block:01a2-rsm001")).toBe(true);
 
 		unsubscribe();
+		watcher.stop();
+	});
+});
+
+describe("PaneWatcher wake details and state-change notifications", () => {
+	function setup(options: { capture?: string; wakeOnFail?: boolean; truncatedCapture?: boolean } = {}) {
+		const stateChanges: WatcherStatus[] = [];
+		const wakes: PaneWakePayload[] = [];
+		const timers: Array<{ delay: number; fn: () => void }> = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "capture") return { ok: true, stdout: options.capture ?? "" };
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks: [] }) };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:o1",
+			label: "tests",
+			placement: "split-below",
+			wakeOnFail: options.wakeOnFail ?? true,
+			createdAt: 1,
+		});
+		const watcher = createPaneWatcher({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			wakeCooldownMs: 0,
+			nowMs: () => 10_000,
+			setTimer: (fn, delay) => {
+				timers.push({ fn, delay });
+				return timers.length;
+			},
+			clearTimer: () => {},
+			notify: () => {},
+			wake: (p) => wakes.push(p),
+			persist: () => {},
+			onStateChanged: () => stateChanges.push(watcher.status()),
+		});
+		return { proc, registry, watcher, stateChanges, wakes, timers };
+	}
+
+	test("wake payload carries role and structured card details with sanitized text and the raw tail", async () => {
+		const { proc, watcher, wakes } = setup({ capture: "line one\nFAIL src/app.test.ts\n" });
+		watcher.setSessionId("session:s1");
+		watcher.sync();
+		proc.eventStreams[0].emitLine(
+			blockEventLine("block:o1", "child_exited", { exit_code: 2, error: "bad\u001b[31m exit" }),
+		);
+		await flushAsync();
+
+		expect(wakes).toHaveLength(1);
+		const wake = wakes[0];
+		expect(wake.role).toBe("owned");
+		expect(wake.details).toEqual({
+			blockId: "block:o1",
+			label: "tests",
+			role: "owned",
+			reason: "exited with code 2 (bad exit)",
+			tail: "line one\nFAIL src/app.test.ts",
+		});
+		expect(wake.details.reason).toBe(wake.reason);
+		expect(wake.details.label).toBe(wake.label);
+		expect("truncated" in wake.details).toBe(false);
+		watcher.stop();
+	});
+
+	test("wake details omit the tail when capture is empty and flag truncated output", async () => {
+		const empty = setup({ capture: "" });
+		empty.watcher.setSessionId("session:s1");
+		empty.watcher.sync();
+		empty.proc.eventStreams[0].emitLine(blockEventLine("block:o1", "child_exited", { exit_code: 1 }));
+		await flushAsync();
+		expect(empty.wakes).toHaveLength(1);
+		expect("tail" in empty.wakes[0].details).toBe(false);
+		empty.watcher.stop();
+
+		const long = setup({ capture: Array.from({ length: 100 }, (_, i) => `row ${i}`).join("\n") });
+		long.watcher.setSessionId("session:s1");
+		long.watcher.sync();
+		long.proc.eventStreams[0].emitLine(blockEventLine("block:o1", "child_exited", { exit_code: 1 }));
+		await flushAsync();
+		expect(long.wakes[0].details.truncated).toBe(true);
+		expect(long.wakes[0].details.tail?.split("\n")).toHaveLength(40);
+		expect(long.wakes[0].details.tail?.endsWith("row 99")).toBe(true);
+		long.watcher.stop();
+	});
+
+	test("watched panes report role watched in the wake payload", async () => {
+		const { proc, registry, watcher, wakes } = setup({ capture: "boom\n" });
+		registry.upsertWatched({
+			blockId: "block:w1",
+			label: "dev",
+			wakeOnFail: true,
+			createdAt: 2,
+		});
+		watcher.setSessionId("session:s1");
+		watcher.sync();
+		proc.eventStreams[0].emitLine(blockEventLine("block:w1", "child_exited", { exit_code: 1 }));
+		await flushAsync();
+		const wake = wakes.find((w) => w.blockId === "block:w1");
+		expect(wake?.role).toBe("watched");
+		expect(wake?.details.role).toBe("watched");
+		watcher.stop();
+	});
+
+	test("onStateChanged fires on watcher status transitions only when the status changes", () => {
+		const { proc, registry, watcher, stateChanges, timers } = setup();
+		watcher.setSessionId("session:s1");
+		expect(stateChanges).toEqual(["running"]);
+
+		watcher.sync();
+		expect(stateChanges).toEqual(["running"]);
+
+		proc.eventStreams[0].emitClose(1);
+		expect(stateChanges).toEqual(["running", "reconnecting"]);
+
+		timers[0].fn();
+		expect(stateChanges).toEqual(["running", "reconnecting", "running"]);
+
+		registry.remove("block:o1");
+		watcher.sync();
+		expect(stateChanges.at(-1)).toBe("idle");
+		const count = stateChanges.length;
+		watcher.sync();
+		expect(stateChanges).toHaveLength(count);
+		watcher.stop();
+	});
+
+	test("onStateChanged fires for every tracked pane mutation event", () => {
+		const { proc, watcher, stateChanges } = setup({ wakeOnFail: false });
+		watcher.setSessionId("session:s1");
+		const stream = proc.eventStreams[0];
+		const baseline = stateChanges.length;
+		let seen = baseline;
+		const expectFired = (label: string) => {
+			expect(stateChanges.length, label).toBeGreaterThan(seen);
+			seen = stateChanges.length;
+		};
+
+		stream.emitLine(
+			blockEventLine("block:o1", "ports_changed", {
+				ports: [{ address: "127.0.0.1", port: 5173, protocol: "tcp" }],
+			}),
+		);
+		expectFired("ports_changed");
+
+		stream.emitLine(blockEventLine("block:o1", "process_changed", { foreground: { pid: 2, name: "bun" } }));
+		expectFired("process_changed");
+
+		stream.emitLine(
+			blockEventLine("block:o1", "program_status_changed", {
+				id: "",
+				record: { state: "working", msg: "Running" },
+			}),
+		);
+		expectFired("program_status_changed");
+
+		stream.emitLine(blockEventLine("block:o1", "program_status_removed", { ids: [""] }));
+		expectFired("program_status_removed");
+
+		stream.emitLine(blockEventLine("block:o1", "child_exited", { exit_code: 1 }));
+		expectFired("child_exited");
+
+		stream.emitLine(blockClosedLine("block:o1"));
+		expectFired("block_closed");
+		watcher.stop();
+	});
+
+	test("onStateChanged ignores events for untracked panes and fires for probed statuses", () => {
+		const { proc, watcher, stateChanges } = setup();
+		watcher.setSessionId("session:s1");
+		const baseline = stateChanges.length;
+
+		proc.eventStreams[0].emitLine(blockEventLine("block:untracked", "ports_changed", { ports: [] }));
+		proc.eventStreams[0].emitLine(blockClosedLine("block:untracked"));
+		watcher.recordProbedStatus("block:untracked", { state: "working" });
+		expect(stateChanges).toHaveLength(baseline);
+
+		watcher.recordProbedStatus("block:o1", { state: "blocked", kind: "permission" });
+		expect(stateChanges.length).toBeGreaterThan(baseline);
+		watcher.stop();
+	});
+
+	test("onStateChanged fires when reconnect reconciliation prunes closed panes", async () => {
+		const { proc, registry, watcher, stateChanges, timers } = setup();
+		watcher.setSessionId("session:s1");
+		proc.eventStreams[0].emitClose(1);
+		timers[0].fn();
+		await flushAsync();
+		expect(registry.has("block:o1")).toBe(false);
+		// running -> reconnecting -> running, plus the prune itself and the resulting idle.
+		expect(stateChanges.length).toBeGreaterThanOrEqual(4);
+		watcher.stop();
+	});
+
+	test("a throwing onStateChanged never breaks event processing", () => {
+		const proc = createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout: "" }) });
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({ blockId: "block:o1", label: "x", placement: "split-right", createdAt: 1 });
+		const watcher = createPaneWatcher({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			wakeCooldownMs: 0,
+			notify: () => {},
+			wake: () => {},
+			persist: () => {},
+			onStateChanged: () => {
+				throw new Error("ui exploded");
+			},
+		});
+		watcher.setSessionId("session:s1");
+		expect(watcher.status()).toBe("running");
+		proc.eventStreams[0].emitLine(
+			blockEventLine("block:o1", "ports_changed", {
+				ports: [{ address: "127.0.0.1", port: 80, protocol: "tcp" }],
+			}),
+		);
+		expect(registry.get("block:o1")?.ports).toHaveLength(1);
 		watcher.stop();
 	});
 });

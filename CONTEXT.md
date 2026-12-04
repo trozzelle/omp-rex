@@ -51,20 +51,32 @@ The in-memory per-pane marker (`PaneReadCursor` in `src/pane-output.ts`, held on
 _Avoid_: Scroll offset, bookmark
 
 **Rex Client**:
-The boundary client (`RexClient` in `src/rex.ts`) wrapping the `rex` CLI behind `RexProcessPort` (`exec` + streaming `spawnEvents`) for pane/block operations, waiting, focusing, renaming, session inspection, server status queries, session event streaming, trust-rule queries, drift detection, and atomic `omp-resume.lua` writes.
+The boundary client (`RexClient` in `src/rex.ts`) wrapping the `rex` CLI behind `RexProcessPort` (`exec` + streaming `spawnEvents`) for pane/block operations, waiting, focusing, renaming, session inspection, server status and action queries, session event streaming, trust-rule queries, drift detection, and atomic `omp-resume.lua` writes.
 _Avoid_: Rex CLI wrapper, Rex helper
 
 **Rex Trust Rule**:
 A `resume.trust.omp` rule (`RexTrustRule` in `src/rex.ts`) in Rex's Lua configuration matching `omp >= 19.3.0`'s native `<abs-omp-path> --restore <session-jsonl>` OSC 7577 reports, launch flags, and (on Rex Server `>= 0.1.0-preview.27`) kept environment variables (`PI_CODING_AGENT_DIR`, `OMP_PROFILE`).
 _Avoid_: Resume config, Lua snippet
 
+**Command Palette Actions**:
+The `omp_agents`, `omp_launch`, and `omp_send_tail` Rex Lua actions (`OMP_LUA_ACTION_NAMES` in `src/rex-lua.ts`) emitted alongside the **Rex Trust Rule** into `omp.lua` by `/rex lua` (`renderOmpLua`, `writeOmpLuaFile`). Pane-derived text is sanitized before display or paste, and `/rex status` reports whether Rex has them loaded (`queryServerActions`).
+_Avoid_: Palette plugin, Lua helper
+
 **Rex Context**:
 The paired-marker system-prompt block (`src/rex-context.ts`, `<!-- omp-rex:context --> ... <!-- /omp-rex:context -->`) injected on interactive turns with `REX_BLOCK`, session topology (session label, window count, capped untracked sibling summary), tracked pane summaries, and drained unread pane events.
 _Avoid_: Prompt injection, pane metadata
 
 **Rex Commands**:
-The UI-only `/rex` slash-command surface (`src/rex-commands.ts`: `status`, `panes`, `agents`, `focus`, `watch`, `unwatch`, `clean`, `rule`) and argument completions.
+The UI-only `/rex` slash-command surface (`src/rex-commands.ts`: `status`, `panes`, `agents`, `focus`, `watch`, `unwatch`, `clean`, `rule`, `lua`) and argument completions. `focus`, `focus --all`, `watch`, and `unwatch` open an OMP UI picker (`ctx.ui.select`) only when the target is omitted and the UI is available; explicit targets and headless calls behave as before.
 _Avoid_: Debug command
+
+**Status Bar**:
+The live `omp-rex` indicator (`formatRexStatusBar` in `src/rex-ui.ts`) set through `ctx.ui.setStatus("omp-rex", ...)` and refreshed whenever the **Pane Registry** or **Pane Watcher** state changes. It is hidden outside Rex, when `statusBar` is `false`, when no panes are tracked, and on shutdown.
+_Avoid_: Footer, HUD
+
+**Wake Card**:
+The collapsible OMP message (`renderPaneEventCard` in `src/rex-ui.ts`, registered for `omp-rex:pane-event`) that renders a failure wake from its structured `details` (pane label, role, reason, output tail) and expands to show the tail.
+_Avoid_: Wake banner, alert toast
 
 **Flag Catalog**:
 The single-source OMP CLI flag specification (`OMP_FLAG_SPECS` in `src/cli-flags.ts`) used to generate and drift-check `resume.trust.omp` and detect `--no-tools`.

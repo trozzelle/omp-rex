@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
 	createOmpRexExtension,
+	type OmpCustomMessage,
 	type OmpExtensionApi,
 	type OmpExtensionContext,
 } from "../extensions/index.ts";
@@ -11,7 +12,9 @@ import { DEFAULT_CONFIG } from "../src/config.ts";
 import { PANES_ENTRY_TYPE } from "../src/pane-registry.ts";
 import { REX_CONTEXT_MARKER } from "../src/rex-context.ts";
 import type { RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
+import type { RexUiComponent, RexUiTheme } from "../src/rex-ui.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
+import { blockClosedLine, blockEventLine, flushAsync } from "./helpers.ts";
 function createFakePi() {
 	const handlers = new Map<string, (event: unknown, ctx: OmpExtensionContext) => unknown>();
 	const commands = new Map<
@@ -25,6 +28,14 @@ function createFakePi() {
 	const tools = new Map<string, RexPaneToolDefinition>();
 	const appended: Array<{ customType: string; data: unknown }> = [];
 	const sentMessages: Array<{ msg: unknown; opts: unknown }> = [];
+	const renderers = new Map<
+		string,
+		(
+			message: OmpCustomMessage,
+			options: { readonly expanded?: boolean } | undefined,
+			theme: RexUiTheme,
+		) => RexUiComponent | undefined
+	>();
 
 	const pi: OmpExtensionApi = {
 		on(event, handler) {
@@ -42,9 +53,12 @@ function createFakePi() {
 		sendMessage(msg, opts) {
 			sentMessages.push({ msg, opts });
 		},
+		registerMessageRenderer(customType, renderer) {
+			renderers.set(customType, renderer);
+		},
 	};
 
-	return { pi, handlers, commands, tools, appended, sentMessages };
+	return { pi, handlers, commands, tools, appended, sentMessages, renderers };
 }
 
 describe("omp-rex v2 extension integration", () => {
@@ -1973,5 +1987,494 @@ describe("omp-rex v2 extension integration", () => {
 		expect(focusedBlocks).toEqual(["block:01a2-own100", "block:01a2-sib200"]);
 
 		await fake.handlers.get("session_shutdown")?.({}, ctx);
+	});
+});
+
+const SELF = "block:01a2-self00";
+const THEME: RexUiTheme = { fg: (color, text) => `<${color}>${text}</${color}>` };
+
+function terminal(blockId: string, label: string) {
+	return {
+		block_id: blockId,
+		label,
+		creator_name: "com.superlogical.terminal",
+		flavor: "com.superlogical.terminal.shell",
+		placement: "placed",
+	};
+}
+
+/** Rex process stub for a session with a self block, one sibling, and spawnable companion panes. */
+function createSessionProc(opts: { capture?: string; waitExitCode?: number } = {}) {
+	const spawned: string[] = [];
+	const proc = createMemoryRexProcessAdapter({
+		exec: (_bin, args) => {
+			if (args[0] === "block" && args[1] === "inspect") {
+				return {
+					ok: true,
+					stdout: JSON.stringify({ session_id: "session:s1", block: terminal(SELF, "omp") }),
+				};
+			}
+			if (args[0] === "session" && args[1] === "inspect") {
+				return {
+					ok: true,
+					stdout: JSON.stringify({ session_id: "session:s1", label: "work", windows: [{}] }),
+				};
+			}
+			if (args[0] === "block" && args[1] === "ls") {
+				return {
+					ok: true,
+					stdout: JSON.stringify({
+						blocks: [
+							terminal(SELF, "omp"),
+							terminal("block:01a2-sib200", "logs"),
+							...spawned.map((id) => terminal(id, "dev")),
+						],
+					}),
+				};
+			}
+			if (args[0] === "split") {
+				spawned.push("block:01a2-own100");
+				return { ok: true, stdout: JSON.stringify({ block_ids: ["block:01a2-own100"] }) };
+			}
+			if (args[0] === "block" && args[1] === "call" && args[4] === "process") {
+				return { ok: true, stdout: JSON.stringify({ foreground: { pid: 9, name: "bun" } }) };
+			}
+			if (args[0] === "block" && args[1] === "call" && args[4] === "ports") {
+				return { ok: true, stdout: JSON.stringify({ status: "ok", ports: [] }) };
+			}
+			if (args[0] === "capture") {
+				return { ok: true, stdout: opts.capture ?? "" };
+			}
+			if (args[0] === "wait" && opts.waitExitCode !== undefined) {
+				return opts.waitExitCode === 0
+					? { ok: true, stdout: JSON.stringify({ exit_code: 0 }) }
+					: {
+							ok: false,
+							error: "exit status 1",
+							exitCode: opts.waitExitCode,
+							stdout: JSON.stringify({ exit_code: opts.waitExitCode, error: "exit status 1" }),
+						};
+			}
+			if (args[0] === "block" && args[1] === "close") {
+				return { ok: true, stdout: "" };
+			}
+			return { ok: true, stdout: "" };
+		},
+	});
+	return proc;
+}
+
+function createUiCtx(overrides: Partial<NonNullable<OmpExtensionContext["ui"]>> = {}) {
+	const statuses: Array<{ key: string; text: string | undefined }> = [];
+	const notes: Array<{ msg: string; level: string }> = [];
+	const ctx: OmpExtensionContext = {
+		hasUI: true,
+		cwd: "/repo",
+		sessionManager: { getBranch: () => [] },
+		ui: {
+			notify: (msg, level) => notes.push({ msg, level }),
+			setStatus: (key, text) => statuses.push({ key, text }),
+			theme: THEME,
+			...overrides,
+		},
+	};
+	return { ctx, statuses, notes, lastStatus: () => statuses.at(-1)?.text };
+}
+
+describe("omp-rex live status bar", () => {
+	test("tracks pane count, blocked and errored states, and clears when panes close", async () => {
+		const fake = createFakePi();
+		const proc = createSessionProc();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: { REX_BLOCK: SELF },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+		const ui = createUiCtx();
+		const rexCmd = fake.commands.get("rex")!;
+
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		expect(ui.statuses.length).toBeGreaterThan(0);
+		expect(ui.statuses.every((s) => s.key === "omp-rex" && s.text === undefined)).toBe(true);
+
+		await fake.tools.get("rex_pane")!.execute(
+			"spawn",
+			{ action: "spawn", command: ["bun", "run", "dev"], label: "dev" },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(ui.lastStatus()).toBe("<dim>rex: 1 pane</dim>");
+
+		await rexCmd.handler("watch sib200", ui.ctx);
+		expect(ui.lastStatus()).toBe("<dim>rex: 2 panes</dim>");
+
+		const stream = proc.eventStreams.at(-1)!;
+		stream.emitLine(
+			blockEventLine("block:01a2-sib200", "program_status_changed", {
+				id: "",
+				record: { state: "blocked", kind: "approval", msg: "Approve?" },
+			}),
+		);
+		await flushAsync();
+		expect(ui.lastStatus()).toBe("<warning>rex: 2 panes · 1 blocked!</warning>");
+
+		stream.emitLine(
+			blockEventLine("block:01a2-sib200", "program_status_changed", {
+				id: "",
+				record: { state: "working", msg: "Running" },
+			}),
+		);
+		await flushAsync();
+		expect(ui.lastStatus()).toBe("<accent>rex: 2 panes · 1 working</accent>");
+
+		stream.emitLine(
+			blockEventLine("block:01a2-own100", "child_exited", { exit_code: 2, error: "boom" }),
+		);
+		await flushAsync();
+		stream.emitLine(
+			blockEventLine("block:01a2-sib200", "program_status_changed", {
+				id: "",
+				record: { state: "idle" },
+			}),
+		);
+		await flushAsync();
+		expect(ui.lastStatus()).toBe("<error>rex: 2 panes · 1 error</error>");
+
+		stream.emitLine(blockClosedLine("block:01a2-own100"));
+		await flushAsync();
+		expect(ui.lastStatus()).toBe("<dim>rex: 1 pane</dim>");
+
+		await rexCmd.handler("unwatch sib200", ui.ctx);
+		expect(ui.lastStatus()).toBeUndefined();
+		expect(ui.statuses.at(-1)?.key).toBe("omp-rex");
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+	});
+
+	test("rex_pane wait that hydrates a non-zero exit repaints the bar without a watcher stream event", async () => {
+		const fake = createFakePi();
+		const proc = createSessionProc({ waitExitCode: 1 });
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: { REX_BLOCK: SELF },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+		const ui = createUiCtx();
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		const tool = fake.tools.get("rex_pane")!;
+		await tool.execute(
+			"spawn",
+			{ action: "spawn", command: ["bun", "run", "dev"], label: "dev" },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(ui.lastStatus()).toBe("<dim>rex: 1 pane</dim>");
+
+		const waited = await tool.execute("wait", { action: "wait", target: "dev" });
+		expect(waited.details).toMatchObject({ outcome: "exited", exitCode: 1 });
+		expect(ui.lastStatus()).toBe("<error>rex: 1 pane · 1 error</error>");
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+	});
+
+	test("clears the bar on session_shutdown and never repaints afterwards", async () => {
+		const fake = createFakePi();
+		const proc = createSessionProc();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off", closeOwnedOnExit: false },
+			env: { REX_BLOCK: SELF },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+		const ui = createUiCtx();
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		await fake.commands.get("rex")!.handler("watch sib200", ui.ctx);
+		expect(ui.lastStatus()).toBe("<dim>rex: 1 pane</dim>");
+
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+		expect(ui.lastStatus()).toBeUndefined();
+		const callsAtShutdown = ui.statuses.length;
+
+		await fake.commands.get("rex")!.handler("watch sib200 --wake", ui.ctx);
+		expect(ui.statuses.slice(callsAtShutdown).every((s) => s.text === undefined)).toBe(true);
+	});
+
+	test("a throwing setStatus during session_shutdown never blocks watcher stop or owned-pane cleanup", async () => {
+		const fake = createFakePi();
+		const closed: string[] = [];
+		const base = createSessionProc();
+		const proc = createMemoryRexProcessAdapter({
+			exec: async (bin, args, ...rest) => {
+				if (args[0] === "block" && args[1] === "close") {
+					closed.push(...args.slice(2));
+					return { ok: true, stdout: "" };
+				}
+				return (base as unknown as { exec: (...a: unknown[]) => Promise<never> }).exec(bin, args, ...rest);
+			},
+		});
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off", closeOwnedOnExit: true },
+			env: { REX_BLOCK: SELF },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+		let throwOnSetStatus = false;
+		const ui = createUiCtx({
+			setStatus: () => {
+				if (throwOnSetStatus) throw new Error("ui torn down");
+			},
+		});
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		await fake.tools.get("rex_pane")!.execute(
+			"spawn",
+			{ action: "spawn", command: ["bun", "run", "dev"], label: "dev" },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(proc.eventStreams.length).toBeGreaterThan(0);
+
+		throwOnSetStatus = true;
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+		expect(proc.eventStreams.every((s) => s.killed)).toBe(true);
+		expect(closed).toEqual(["block:01a2-own100"]);
+	});
+
+	test("stays hidden when statusBar is disabled, outside Rex, or without UI", async () => {
+		const off = createFakePi();
+		const offProc = createSessionProc();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off", statusBar: false },
+			env: { REX_BLOCK: SELF },
+			argv: ["omp", "cli.ts"],
+			rexProcess: offProc,
+		})(off.pi);
+		const offUi = createUiCtx();
+		await off.handlers.get("session_start")?.({}, offUi.ctx);
+		await off.commands.get("rex")!.handler("watch sib200", offUi.ctx);
+		expect(offUi.statuses.length).toBeGreaterThan(0);
+		expect(offUi.statuses.every((s) => s.text === undefined)).toBe(true);
+		off.handlers.get("before_agent_start")?.({ systemPrompt: "System." }, offUi.ctx);
+		expect(offUi.statuses.every((s) => s.text === undefined)).toBe(true);
+		await off.handlers.get("session_shutdown")?.({}, offUi.ctx);
+
+		const outside = createFakePi();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: {},
+			argv: ["omp", "cli.ts"],
+			rexProcess: createSessionProc(),
+		})(outside.pi);
+		const outUi = createUiCtx();
+		await outside.handlers.get("session_start")?.({}, outUi.ctx);
+		outside.handlers.get("before_agent_start")?.({ systemPrompt: "System." }, outUi.ctx);
+		expect(outUi.statuses.every((s) => s.text === undefined)).toBe(true);
+
+		const headless = createFakePi();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: { REX_BLOCK: SELF },
+			argv: ["omp", "cli.ts"],
+			rexProcess: createSessionProc(),
+		})(headless.pi);
+		const headlessUi = createUiCtx();
+		const headlessCtx: OmpExtensionContext = { ...headlessUi.ctx, hasUI: false };
+		await headless.handlers.get("session_start")?.({}, headlessCtx);
+		await headless.commands.get("rex")!.handler("watch sib200", headlessCtx);
+		expect(headlessUi.statuses).toEqual([]);
+		await headless.handlers.get("session_shutdown")?.({}, headlessCtx);
+	});
+
+	test("refreshes before each agent turn so a session switch never leaves a stale bar", async () => {
+		const fake = createFakePi();
+		const proc = createSessionProc();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: { REX_BLOCK: SELF },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+		const ui = createUiCtx();
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		await fake.commands.get("rex")!.handler("watch sib200", ui.ctx);
+		expect(ui.lastStatus()).toBe("<dim>rex: 1 pane</dim>");
+
+		// A new session with no persisted panes empties the registry and the bar.
+		await fake.handlers.get("session_switch")?.({}, ui.ctx);
+		expect(ui.lastStatus()).toBeUndefined();
+
+		const before = ui.statuses.length;
+		fake.handlers.get("before_agent_start")?.({ systemPrompt: "System." }, ui.ctx);
+		expect(ui.statuses.length).toBe(before + 1);
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+	});
+});
+
+describe("omp-rex wake cards", () => {
+	test("registers a pane-event renderer and sends structured card details with each wake", async () => {
+		const fake = createFakePi();
+		const proc = createSessionProc({ capture: "compiling\nError: port already in use\n" });
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: { REX_BLOCK: SELF },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+		const renderer = fake.renderers.get("omp-rex:pane-event");
+		expect(renderer).toBeDefined();
+
+		const ui = createUiCtx();
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		await fake.commands.get("rex")!.handler("watch sib200 --wake", ui.ctx);
+		proc.eventStreams.at(-1)!.emitLine(
+			blockEventLine("block:01a2-sib200", "child_exited", { exit_code: 1, error: "exit status 1" }),
+		);
+		await flushAsync();
+
+		expect(fake.sentMessages).toHaveLength(1);
+		const msg = fake.sentMessages[0].msg as OmpCustomMessage;
+		expect(msg.customType).toBe("omp-rex:pane-event");
+		expect(msg.content).toContain("port already in use");
+		expect(msg.details).toEqual({
+			blockId: "block:01a2-sib200",
+			label: "logs",
+			role: "watched",
+			reason: "exited with code 1 (exit status 1)",
+			tail: "compiling\nError: port already in use",
+		});
+
+		const collapsed = renderer!(msg, { expanded: false }, THEME)!.render(240).join("\n");
+		expect(collapsed).toContain("logs");
+		expect(collapsed).toContain("exited with code 1");
+		expect(collapsed).toContain("(expand for output tail)");
+		expect(collapsed).not.toContain("compiling");
+
+		const expanded = renderer!(msg, { expanded: true }, THEME)!.render(240).join("\n");
+		expect(expanded).toContain("compiling");
+		expect(expanded).toContain("Error: port already in use");
+		expect(expanded).not.toContain("(expand for output tail)");
+
+		const defaulted = renderer!(msg, undefined, THEME)!.render(240).join("\n");
+		expect(defaulted).toContain("(expand for output tail)");
+
+		// Messages without card details (for example from older sessions) fall back to default rendering.
+		expect(renderer!({ customType: "omp-rex:pane-event", content: "plain" }, undefined, THEME)).toBeUndefined();
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+	});
+});
+
+describe("omp-rex /rex interactive and lua wiring", () => {
+	function setup(extra: { env?: NodeJS.ProcessEnv; homeDir?: string; execPath?: string } = {}) {
+		const fake = createFakePi();
+		const proc = createSessionProc();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: { REX_BLOCK: SELF, ...extra.env },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+			...(extra.homeDir ? { homeDir: extra.homeDir } : {}),
+			...(extra.execPath ? { execPath: extra.execPath } : {}),
+		})(fake.pi);
+		return { fake, proc, rexCmd: fake.commands.get("rex")! };
+	}
+
+	test("forwards ctx.ui.select to /rex focus, watch, and unwatch only when the UI is available", async () => {
+		const { fake, rexCmd } = setup();
+		const selections: Array<{ title: string; options: string[] }> = [];
+		const pick = (matcher: string) => async (title: string, options: string[]) => {
+			selections.push({ title, options });
+			return options.find((o) => o.includes(matcher));
+		};
+
+		const focusUi = createUiCtx({ select: pick("logs") });
+		await fake.handlers.get("session_start")?.({}, focusUi.ctx);
+		await rexCmd.handler("focus", focusUi.ctx);
+		expect(selections.at(-1)?.title).toBe("Focus Rex pane");
+		expect(focusUi.notes.at(-1)).toEqual({ level: "info", msg: 'Focused Rex pane "logs" [sib200].' });
+
+		const watchUi = createUiCtx({ select: pick("logs") });
+		await rexCmd.handler("watch --writable", watchUi.ctx);
+		expect(selections.at(-1)?.title).toBe("Watch Rex pane");
+		expect(watchUi.notes.at(-1)).toEqual({
+			level: "info",
+			msg: 'Watching "logs" [sib200] (rw, wake=false).',
+		});
+
+		const unwatchUi = createUiCtx({ select: pick("logs") });
+		await rexCmd.handler("unwatch", unwatchUi.ctx);
+		expect(selections.at(-1)?.title).toBe("Unwatch Rex pane");
+		expect(unwatchUi.notes.at(-1)).toEqual({
+			level: "info",
+			msg: 'Stopped watching "logs" [sib200] (pane left open).',
+		});
+
+		const cancelUi = createUiCtx({ select: async () => undefined });
+		await rexCmd.handler("focus", cancelUi.ctx);
+		expect(cancelUi.notes.at(-1)).toEqual({ level: "info", msg: "Cancelled." });
+
+		// Without hasUI the picker is never offered, even if a select function is present.
+		const before = selections.length;
+		const headless: OmpExtensionContext = {
+			...createUiCtx({ select: pick("logs") }).ctx,
+			hasUI: false,
+		};
+		await rexCmd.handler("focus", headless);
+		await rexCmd.handler("watch", headless);
+		await rexCmd.handler("unwatch", headless);
+		expect(selections).toHaveLength(before);
+		await fake.handlers.get("session_shutdown")?.({}, focusUi.ctx);
+	});
+
+	test("/rex lua --write honors the configured Rex config dir and the resolved omp binary", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-ext-lua-"));
+		try {
+			const { rexCmd } = setup({
+				env: { XDG_CONFIG_HOME: tmpDir },
+				execPath: "/Users/u/.local/bin/omp",
+			});
+			const ui = createUiCtx();
+			await rexCmd.handler("lua --write --no-env", ui.ctx);
+			const luaPath = path.join(tmpDir, "rex", "omp.lua");
+			expect(ui.notes.at(-1)?.level).toBe("info");
+			expect(ui.notes.at(-1)?.msg).toContain(luaPath);
+			expect(ui.notes.at(-1)?.msg).toContain('require("omp")');
+			const content = fs.readFileSync(luaPath, "utf8");
+			expect(content).toContain("omp_agents");
+			expect(content).toContain("/Users/u/.local/bin/omp");
+			expect(fs.statSync(luaPath).mode & 0o777).toBe(0o600);
+
+			await rexCmd.handler("lua minimal --no-actions", ui.ctx);
+			expect(ui.notes.at(-1)?.msg).toContain("/Users/u/.local/bin/omp");
+			expect(ui.notes.at(-1)?.msg).not.toContain("omp_agents");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test("/rex lua forwards the profile sessions dir and XDG_CONFIG_HOME init.lua hint", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-ext-lua-env-"));
+		try {
+			const { rexCmd } = setup({
+				env: { XDG_CONFIG_HOME: tmpDir, PI_CODING_AGENT_DIR: "/srv/agent" },
+				execPath: "/Users/u/.local/bin/omp",
+			});
+			const ui = createUiCtx();
+			await rexCmd.handler("lua --no-env", ui.ctx);
+			expect(ui.notes.at(-1)?.msg).toContain('rex.match.under("/srv/agent/sessions")');
+			expect(ui.notes.at(-1)?.msg).toContain(path.join(tmpDir, "rex", "init.lua"));
+
+			await rexCmd.handler("lua --write --no-env", ui.ctx);
+			const content = fs.readFileSync(path.join(tmpDir, "rex", "omp.lua"), "utf8");
+			expect(content).toContain('rex.match.under("/srv/agent/sessions")');
+			expect(ui.notes.at(-1)?.msg).toContain(path.join(tmpDir, "rex", "init.lua"));
+
+			const profile = setup({ env: { OMP_PROFILE: "work" } });
+			await profile.rexCmd.handler("lua minimal --no-actions", ui.ctx);
+			expect(ui.notes.at(-1)?.msg).toContain("~/.omp/profiles/work/agent/sessions");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });

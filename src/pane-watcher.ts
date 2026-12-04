@@ -8,17 +8,22 @@ import {
 	type RexProgramStatus,
 	type RexSessionEvent,
 } from "./rex.ts";
+import type { PaneEventCardDetails } from "./rex-ui.ts";
 import { safeMarkdownFence, sanitizeSingleLine, tailBoundedOutput } from "./text.ts";
 import { clearUnrefTimer, setUnrefTimer } from "./timers.ts";
 
 export type WatcherStatus = "idle" | "running" | "reconnecting";
 export type WatcherNotifyLevel = "info" | "warning" | "error";
 
+export type { PaneEventCardDetails };
+
 export interface PaneWakePayload {
 	readonly blockId: string;
 	readonly label: string;
+	readonly role: PaneRole;
 	readonly reason: string;
 	readonly content: string;
+	readonly details: PaneEventCardDetails;
 }
 
 export interface PaneWatcherDeps {
@@ -30,6 +35,8 @@ export interface PaneWatcherDeps {
 	readonly persist: () => void;
 	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
 	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
+	/** Fires when the watcher status transitions or a tracked pane's state mutates. */
+	readonly onStateChanged?: () => void;
 	readonly nowMs?: () => number;
 	readonly setTimer?: (fn: () => void, delayMs: number) => unknown;
 	readonly clearTimer?: (handle: unknown) => void;
@@ -115,6 +122,20 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 	const suppressedBlocks = new Map<string, Set<SuppressionToken>>();
 	const handledExitBlocks = new Set<string>();
 	const blockListeners = new Map<string, Set<BlockEventListener>>();
+
+	function notifyStateChanged(): void {
+		try {
+			deps.onStateChanged?.();
+		} catch {
+			// UI refresh errors must never disrupt watcher event processing.
+		}
+	}
+
+	function setStatus(next: WatcherStatus): void {
+		if (currentStatus === next) return;
+		currentStatus = next;
+		notifyStateChanged();
+	}
 
 	function isSuppressed(blockId: string): boolean {
 		const tokens = suppressedBlocks.get(blockId);
@@ -253,10 +274,13 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		lastWakeAt.set(blockId, now);
 
 		let tail = "";
+		let truncated = false;
 		try {
 			const captured = await deps.rex.captureBlock(blockId, signal);
 			if (captured.ok) {
-				tail = tailBoundedOutput(captured.text, WAKE_TAIL_LINES, MAX_WAKE_TAIL_CHARS).text;
+				const bounded = tailBoundedOutput(captured.text, WAKE_TAIL_LINES, MAX_WAKE_TAIL_CHARS);
+				tail = bounded.text;
+				truncated = bounded.truncated || captured.truncated === true;
 			}
 		} catch {
 			// Still wake with the event reason even if capture fails.
@@ -276,7 +300,21 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			const fence = safeMarkdownFence(tail);
 			content = `${header}\n\nRecent output (last ${WAKE_TAIL_LINES} lines):\n${fence}\n${tail}\n${fence}`;
 		}
-		deps.wake({ blockId, label: safeLabel, reason: safeReason, content });
+		deps.wake({
+			blockId,
+			label: safeLabel,
+			role,
+			reason: safeReason,
+			content,
+			details: {
+				blockId,
+				label: safeLabel,
+				role,
+				reason: safeReason,
+				...(tail ? { tail } : {}),
+				...(truncated ? { truncated: true } : {}),
+			},
+		});
 	}
 
 	function handleLine(line: string): void {
@@ -304,6 +342,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 					const safeLabel = safeDisplayLabel(removed.label, parsed.blockId);
 					deps.notify(`Rex pane ${formatPaneRef(safeLabel, parsed.blockId)} closed.`, "info");
 				}
+				notifyStateChanged();
 				sync();
 			}
 			return;
@@ -330,9 +369,11 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 						}
 					}
 					deps.registry.hydrateExit(parsed.blockId, exitInfo);
+					notifyStateChanged();
 					break;
 				}
 				deps.registry.recordExit(parsed.blockId, exitInfo);
+				notifyStateChanged();
 				const safeErr = parsed.error ? sanitizeSingleLine(parsed.error, MAX_DETAIL_DISPLAY_CHARS) : "";
 				const detail = safeErr ? ` (${safeErr})` : "";
 				deps.notify(
@@ -352,6 +393,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			}
 			case "process_changed": {
 				deps.registry.recordForeground(parsed.blockId, parsed.foreground, nowMs());
+				notifyStateChanged();
 				break;
 			}
 			case "program_status_changed": {
@@ -364,6 +406,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			}
 			case "ports_changed": {
 				deps.registry.recordPorts(parsed.blockId, parsed.ports);
+				notifyStateChanged();
 				break;
 			}
 		}
@@ -376,6 +419,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		const event = deps.registry.recordProgramStatus(blockId, status, nowMs(), {
 			suppressUnread: statusMuted,
 		});
+		notifyStateChanged();
 		if (!event || !status) return;
 		const normalizedState = normalizeProgramState(status.state);
 		const paneRef = formatPaneRef(safeDisplayLabel(entry.label, blockId), blockId);
@@ -437,6 +481,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			}
 			if (changed) {
 				deps.persist();
+				notifyStateChanged();
 				sync();
 			}
 		} catch {
@@ -449,7 +494,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		closeStreamOnly();
 		const active = deps.rex.subscribeSessionEvents(sessionId);
 		stream = active;
-		currentStatus = "running";
+		setStatus("running");
 
 		active.onLine((line) => {
 			if (stopped || stream !== active) return;
@@ -459,18 +504,18 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			if (stream !== active) return;
 			stream = null;
 			if (!shouldRun()) {
-				currentStatus = "idle";
+				setStatus("idle");
 				backoffMs = INITIAL_BACKOFF_MS;
 				return;
 			}
-			currentStatus = "reconnecting";
+			setStatus("reconnecting");
 			const delay = backoffMs;
 			backoffMs = Math.min(MAX_BACKOFF_MS, backoffMs * 2);
 			clearReconnectTimer();
 			reconnectTimer = setTimer(() => {
 				reconnectTimer = null;
 				if (!shouldRun()) {
-					currentStatus = "idle";
+					setStatus("idle");
 					backoffMs = INITIAL_BACKOFF_MS;
 					return;
 				}
@@ -493,7 +538,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		if (stopped) return;
 		if (!shouldRun()) {
 			closeStreamOnly();
-			currentStatus = "idle";
+			setStatus("idle");
 			backoffMs = INITIAL_BACKOFF_MS;
 			return;
 		}
@@ -508,7 +553,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		lastWakeAt.clear();
 		handledExitBlocks.clear();
 		backoffMs = INITIAL_BACKOFF_MS;
-		currentStatus = "idle";
+		setStatus("idle");
 		resumeOnNextOpen = blockListeners.size > 0;
 	}
 

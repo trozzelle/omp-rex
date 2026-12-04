@@ -12,6 +12,19 @@ import {
 import type { ReleaseBlockSuppression, WatcherStatus } from "./pane-watcher.ts";
 import { formatAgentRadar, listBlocksForSessions, scanAgents } from "./rex-agents.ts";
 import {
+	OMP_LUA_ACTION_NAMES,
+	renderOmpLua,
+	writeOmpLuaFile,
+	type OmpLuaGenerationOptions,
+} from "./rex-lua.ts";
+import {
+	buildFocusPickerItems,
+	buildServerFocusPickerItems,
+	buildUnwatchPickerItems,
+	buildWatchPickerItems,
+	type PickerItem,
+} from "./rex-ui.ts";
+import {
 	REX_TERMINAL_CREATOR,
 	isValidRexBlock,
 	supportsResumeEnvRules,
@@ -42,7 +55,8 @@ export interface RexCommandDeps {
 		| "queryBlockProcess"
 		| "queryBlockPorts"
 		| "queryBlockProgramStatus"
-	>;
+	> &
+		Partial<Pick<RexClient, "queryServerActions">>;
 	readonly registry: PaneRegistry;
 	readonly config: OmpRexConfig;
 	readonly configWarning?: string;
@@ -55,9 +69,29 @@ export interface RexCommandDeps {
 	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
 	readonly suppressBlockEvents?: (blockId: string) => ReleaseBlockSuppression;
 	readonly nowMs?: () => number;
+	/** Interactive picker (OMP UI). When absent, commands that need a target keep their usage hints. */
+	readonly select?: (title: string, options: string[]) => Promise<string | undefined>;
+	readonly renderOmpLua?: (options: OmpLuaGenerationOptions) => {
+		readonly lua: string;
+		readonly initLuaHint: string;
+	};
+	readonly writeOmpLua?: (options: OmpLuaGenerationOptions) => {
+		readonly path: string;
+		readonly initLuaPath: string;
+	};
 }
 
-const SUBCOMMANDS = ["status", "panes", "agents", "focus", "watch", "unwatch", "clean", "rule"] as const;
+const SUBCOMMANDS = [
+	"status",
+	"panes",
+	"agents",
+	"focus",
+	"watch",
+	"unwatch",
+	"clean",
+	"rule",
+	"lua",
+] as const;
 const AGENTS_FLAGS = ["--all", "--blocked", "--self"] as const;
 const AGENTS_FLAG_SET: ReadonlySet<string> = new Set(AGENTS_FLAGS);
 const WATCH_FLAGS = ["--writable", "--readonly", "--wake", "--no-wake"] as const;
@@ -76,6 +110,14 @@ const RULE_CONFLICTS: Readonly<Record<string, string>> = {
 	"--env": "--no-env",
 	"--no-env": "--env",
 };
+const LUA_ARGS = ["full", "minimal", "--write", "--env", "--no-env", "--no-actions"] as const;
+const LUA_ARG_SET: ReadonlySet<string> = new Set(LUA_ARGS);
+const RULE_USAGE = "/rex rule [full|minimal] [--write] [--env|--no-env]";
+const LUA_USAGE = "/rex lua [full|minimal] [--write] [--env|--no-env] [--no-actions]";
+const FOCUS_USAGE = "Usage: /rex focus <target> | /rex focus [--all]";
+const WATCH_USAGE = "Usage: /rex watch <target> [--writable|--readonly] [--wake|--no-wake]";
+const CANCELLED: RexCommandResult = { level: "info", message: "Cancelled." };
+type SelectFn = NonNullable<RexCommandDeps["select"]>;
 function completeExclusiveOptions(
 	candidates: readonly string[],
 	conflicts: Readonly<Record<string, string>>,
@@ -125,11 +167,12 @@ export function getRexArgumentCompletions(
 	}
 
 	if (sub === "watch") {
-		if (leadingTokens.length >= 2 && (hasTrailingSpace || current.startsWith("-"))) {
+		if (leadingTokens.length >= 2 || current.startsWith("-")) {
+			const flagStart = leadingTokens[1]?.startsWith("-") ? 1 : 2;
 			return completeExclusiveOptions(
 				WATCH_FLAGS,
 				WATCH_CONFLICTS,
-				leadingTokens.slice(2),
+				leadingTokens.slice(flagStart),
 				current,
 				withPrefix,
 			);
@@ -137,24 +180,27 @@ export function getRexArgumentCompletions(
 		return null;
 	}
 
-	if ((sub === "unwatch" || sub === "focus") && registry) {
+	if (sub === "focus" || (sub === "unwatch" && registry)) {
 		if (leadingTokens.length > 1) return null;
-		const entries =
-			sub === "unwatch"
-				? registry.list().filter((e) => e.role === "watched")
-				: registry.list();
-		const matches = entries
-			.filter(
-				(e) =>
-					e.label.toLowerCase().startsWith(current) ||
-					shortBlockId(e.blockId).toLowerCase().startsWith(current) ||
-					e.blockId.toLowerCase().startsWith(current),
-			)
-			.map((e) => ({
-				value: withPrefix(shortBlockId(e.blockId)),
-				label: `${e.label} [${shortBlockId(e.blockId)}]`,
-			}));
-		return matches.length > 0 ? matches : null;
+		const out: Array<{ value: string; label: string }> = [];
+		if (sub === "focus" && "--all".startsWith(current)) {
+			out.push({ value: withPrefix("--all"), label: "--all" });
+		}
+		const tracked = registry?.list() ?? [];
+		const entries = sub === "unwatch" ? tracked.filter((e) => e.role === "watched") : tracked;
+		for (const e of entries) {
+			if (
+				e.label.toLowerCase().startsWith(current) ||
+				shortBlockId(e.blockId).toLowerCase().startsWith(current) ||
+				e.blockId.toLowerCase().startsWith(current)
+			) {
+				out.push({
+					value: withPrefix(shortBlockId(e.blockId)),
+					label: `${e.label} [${shortBlockId(e.blockId)}]`,
+				});
+			}
+		}
+		return out.length > 0 ? out : null;
 	}
 
 	if (sub === "rule") {
@@ -167,41 +213,59 @@ export function getRexArgumentCompletions(
 		);
 	}
 
+	if (sub === "lua") {
+		return completeExclusiveOptions(
+			LUA_ARGS,
+			RULE_CONFLICTS,
+			leadingTokens.slice(1),
+			current,
+			withPrefix,
+		);
+	}
+
 	return null;
+}
+
+/** Validates `/rex rule` and `/rex lua` arguments; returns a failure result or null when valid. */
+function validateRuleArgs(
+	command: "rule" | "lua",
+	extraArgs: readonly string[],
+	allowed: ReadonlySet<string>,
+	usage: string,
+): RexCommandResult | null {
+	const unknown = extraArgs.filter((a) => !allowed.has(a));
+	if (unknown.length > 0) {
+		return {
+			level: "warning",
+			message: `Unknown /rex ${command} argument(s): ${unknown.join(", ")}. Usage: ${usage}`,
+		};
+	}
+	if (extraArgs.includes("full") && extraArgs.includes("minimal")) {
+		return { level: "warning", message: "Specify either `full` or `minimal`, not both." };
+	}
+	if (extraArgs.includes("--env") && extraArgs.includes("--no-env")) {
+		return { level: "warning", message: "Conflicting flags: cannot pass both --env and --no-env." };
+	}
+	return null;
+}
+
+async function resolveIncludeEnvRules(
+	extraArgs: readonly string[],
+	deps: RexCommandDeps,
+): Promise<boolean> {
+	if (extraArgs.includes("--env")) return true;
+	if (extraArgs.includes("--no-env")) return false;
+	const statusRes = await deps.rex.queryServerStatus();
+	return statusRes.ok && supportsResumeEnvRules(statusRes.status);
 }
 
 async function handleRule(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
 	const extraArgs = tokens.slice(1);
-	const unknown = extraArgs.filter((a) => !RULE_ARG_SET.has(a));
-	if (unknown.length > 0) {
-		return {
-			level: "warning",
-			message: `Unknown /rex rule argument(s): ${unknown.join(", ")}. Usage: /rex rule [full|minimal] [--write] [--env|--no-env]`,
-		};
-	}
-	if (extraArgs.includes("full") && extraArgs.includes("minimal")) {
-		return {
-			level: "warning",
-			message: "Specify either `full` or `minimal`, not both.",
-		};
-	}
-	if (extraArgs.includes("--env") && extraArgs.includes("--no-env")) {
-		return {
-			level: "warning",
-			message: "Conflicting flags: cannot pass both --env and --no-env.",
-		};
-	}
+	const invalid = validateRuleArgs("rule", extraArgs, RULE_ARG_SET, RULE_USAGE);
+	if (invalid) return invalid;
 	const writeFlag = extraArgs.includes("--write");
 	const variant: RuleVariant = extraArgs.includes("minimal") ? "minimal" : "full";
-	let includeEnvRules: boolean;
-	if (extraArgs.includes("--env")) {
-		includeEnvRules = true;
-	} else if (extraArgs.includes("--no-env")) {
-		includeEnvRules = false;
-	} else {
-		const statusRes = await deps.rex.queryServerStatus();
-		includeEnvRules = statusRes.ok && supportsResumeEnvRules(statusRes.status);
-	}
+	const includeEnvRules = await resolveIncludeEnvRules(extraArgs, deps);
 	const ruleOpts = { includeEnvRules };
 	if (writeFlag) {
 		try {
@@ -230,6 +294,67 @@ async function handleRule(tokens: readonly string[], deps: RexCommandDeps): Prom
 			`After adding to ${rendered.initLuaHint}, run: rex config check && rex config reload`,
 		].join("\n"),
 	};
+}
+
+async function handleLua(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
+	const extraArgs = tokens.slice(1);
+	const invalid = validateRuleArgs("lua", extraArgs, LUA_ARG_SET, LUA_USAGE);
+	if (invalid) return invalid;
+	const variant: RuleVariant = extraArgs.includes("minimal") ? "minimal" : "full";
+	const includeActions = !extraArgs.includes("--no-actions");
+	const includeEnvRules = await resolveIncludeEnvRules(extraArgs, deps);
+	const luaOpts: OmpLuaGenerationOptions = { variant, includeEnvRules, includeActions };
+	if (extraArgs.includes("--write")) {
+		try {
+			const written = (deps.writeOmpLua ?? writeOmpLuaFile)(luaOpts);
+			return {
+				level: "info",
+				message: [
+					`Wrote Rex omp.lua (${variant} rule${includeActions ? " + Command Palette actions" : ""}) to ${written.path} (mode 0600)${includeEnvRules ? " (with env keep rules)" : ""}.`,
+					`Add \`require("omp")\` to ${written.initLuaPath} (replace \`require("omp-resume")\` if present), then run:`,
+					"  rex config check && rex config reload",
+				].join("\n"),
+			};
+		} catch (err) {
+			return {
+				level: "error",
+				message: `Failed to write Rex omp.lua: ${err instanceof Error ? err.message : String(err)}`,
+			};
+		}
+	}
+	const rendered = (deps.renderOmpLua ?? renderOmpLua)(luaOpts);
+	return {
+		level: "info",
+		message: [rendered.lua.trimEnd(), "", rendered.initLuaHint].join("\n"),
+	};
+}
+
+/** Outcome of a picker: a chosen item, a cancellation (neither field set), or a failure result. */
+interface PickOutcome {
+	readonly item?: PickerItem;
+	readonly failure?: RexCommandResult;
+}
+
+/** Resolves a picker choice back to its item; no item when cancelled or the label is unknown. */
+async function pickItem(
+	select: SelectFn,
+	title: string,
+	items: readonly PickerItem[],
+): Promise<PickOutcome> {
+	try {
+		const choice = await select(
+			title,
+			items.map((item) => item.label),
+		);
+		return { item: choice === undefined ? undefined : items.find((item) => item.label === choice) };
+	} catch (err) {
+		return {
+			failure: {
+				level: "error",
+				message: `Interactive picker failed: ${err instanceof Error ? err.message : String(err)}`,
+			},
+		};
+	}
 }
 
 async function handlePanes(deps: RexCommandDeps): Promise<RexCommandResult> {
@@ -383,25 +508,13 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 	};
 }
 
-async function handleFocus(
-	tokens: readonly string[],
+async function focusBlockById(
+	blockId: string,
+	label: string | null,
 	deps: RexCommandDeps,
 ): Promise<RexCommandResult> {
-	const args = tokens.slice(1);
-	if (args.length !== 1) {
-		return {
-			level: "error",
-			message: "Usage: /rex focus <target>",
-		};
-	}
-
-	const resolved = await resolveFocusTarget(args[0], deps);
-	if (!resolved.ok) {
-		return { level: "error", message: resolved.error };
-	}
-
-	const ref = resolved.label ? formatPaneRef(resolved.label, resolved.blockId) : resolved.blockId;
-	const focused = await deps.rex.focusBlock(resolved.blockId);
+	const ref = label ? formatPaneRef(label, blockId) : blockId;
+	const focused = await deps.rex.focusBlock(blockId);
 	if (!focused.ok) {
 		return {
 			level: "error",
@@ -415,6 +528,105 @@ async function handleFocus(
 	};
 }
 
+async function focusViaPicker(select: SelectFn, deps: RexCommandDeps): Promise<RexCommandResult> {
+	let siblings: RexBlockInfo[] = [];
+	const sessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
+	if (deps.rexBlock && sessionId) {
+		const listed = await deps.rex.listBlocks(sessionId);
+		if (listed.ok) {
+			deps.onSessionBlocksListed?.(listed.blocks);
+			siblings = getUntrackedSiblingTerminals(listed.blocks, deps.rexBlock, deps.registry);
+		}
+	}
+	const items = buildFocusPickerItems(deps.registry.list(), siblings);
+	if (items.length === 0) {
+		return { level: "info", message: "No Rex panes to focus." };
+	}
+	const outcome = await pickItem(select, "Focus Rex pane", items);
+	if (outcome.failure) return outcome.failure;
+	const picked = outcome.item;
+	if (!picked) return CANCELLED;
+	const label =
+		deps.registry.get(picked.id)?.label ?? siblings.find((b) => b.blockId === picked.id)?.label;
+	return focusBlockById(picked.id, label || null, deps);
+}
+
+async function focusViaServerPicker(select: SelectFn, deps: RexCommandDeps): Promise<RexCommandResult> {
+	const currentSessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
+	const scanned = await scanAgents(
+		{
+			rex: deps.rex,
+			registry: deps.registry,
+			currentSessionId,
+			currentBlockId: deps.rexBlock,
+		},
+		{ scope: "server", state: "all", includeSelf: false },
+	);
+	const tracked = deps.registry.list();
+	if (!scanned.ok && tracked.length === 0) {
+		return { level: "error", message: `Failed to scan Rex agents: ${scanned.error}` };
+	}
+	// A failed scan still leaves tracked panes focusable.
+	const agents = scanned.ok ? scanned.agents : [];
+	const items = buildServerFocusPickerItems(agents, tracked);
+	if (items.length === 0) {
+		return { level: "info", message: "No Rex agents or panes to focus." };
+	}
+	const outcome = await pickItem(select, "Focus Rex agent / pane (all sessions)", items);
+	if (outcome.failure) return outcome.failure;
+	const picked = outcome.item;
+	if (!picked) return CANCELLED;
+	const label =
+		agents.find((a) => a.blockId === picked.id)?.label ??
+		deps.registry.get(picked.id)?.label;
+	return focusBlockById(picked.id, label || null, deps);
+}
+
+async function handleFocus(
+	tokens: readonly string[],
+	deps: RexCommandDeps,
+): Promise<RexCommandResult> {
+	const args = tokens.slice(1);
+	const flags = args.filter((a) => a.startsWith("-"));
+	const positional = args.filter((a) => !a.startsWith("-"));
+	const unknownFlag = flags.find((f) => f !== "--all");
+	if (unknownFlag !== undefined) {
+		return {
+			level: "error",
+			message: `Unknown /rex focus option "${unknownFlag}". ${FOCUS_USAGE}`,
+		};
+	}
+	const all = flags.length > 0;
+	if (all && positional.length > 0) {
+		return { level: "error", message: FOCUS_USAGE };
+	}
+	if (positional.length > 1) {
+		return { level: "error", message: "Usage: /rex focus <target>" };
+	}
+
+	if (positional.length === 0) {
+		const select = deps.select;
+		if (all) {
+			if (!select) {
+				return {
+					level: "warning",
+					message:
+						"Interactive picker requires OMP UI; use /rex agents --all to list panes or /rex focus <id> directly.",
+				};
+			}
+			return focusViaServerPicker(select, deps);
+		}
+		if (!select) return { level: "error", message: "Usage: /rex focus <target>" };
+		return focusViaPicker(select, deps);
+	}
+
+	const resolved = await resolveFocusTarget(positional[0], deps);
+	if (!resolved.ok) {
+		return { level: "error", message: resolved.error };
+	}
+	return focusBlockById(resolved.blockId, resolved.label, deps);
+}
+
 async function handleWatch(
 	tokens: readonly string[],
 	deps: RexCommandDeps,
@@ -423,15 +635,13 @@ async function handleWatch(
 	if (!deps.rexBlock) {
 		return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
 	}
-	const target = tokens[1];
-	if (!target || target.startsWith("-")) {
-		return {
-			level: "warning",
-			message: "Usage: /rex watch <target> [--writable|--readonly] [--wake|--no-wake]",
-		};
+	const explicitTarget = tokens[1] !== undefined && !tokens[1].startsWith("-") ? tokens[1] : undefined;
+	const select = deps.select;
+	if (explicitTarget === undefined && !select) {
+		return { level: "warning", message: WATCH_USAGE };
 	}
 
-	const rawFlags = tokens.slice(2);
+	const rawFlags = tokens.slice(explicitTarget === undefined ? 1 : 2);
 	const unknownFlags = rawFlags.filter((f) => !WATCH_FLAG_SET.has(f));
 	if (unknownFlags.length > 0) {
 		return {
@@ -466,6 +676,21 @@ async function handleWatch(
 		return { level: "error", message: `Failed to list Rex blocks: ${listed.error}` };
 	}
 	deps.onSessionBlocksListed?.(listed.blocks);
+	let target = explicitTarget;
+	if (target === undefined) {
+		const siblings = getUntrackedSiblingTerminals(listed.blocks, deps.rexBlock, deps.registry);
+		const items = buildWatchPickerItems(
+			siblings,
+			deps.registry.list().filter((e) => e.role === "watched"),
+		);
+		if (items.length === 0) {
+			return { level: "info", message: "No Rex panes available to watch." };
+		}
+		const outcome = select ? await pickItem(select, "Watch Rex pane", items) : {};
+		if (outcome.failure) return outcome.failure;
+		if (!outcome.item) return CANCELLED;
+		target = outcome.item.id;
+	}
 	const resolved = resolveBlockTarget(
 		target,
 		listed.blocks,
@@ -511,10 +736,20 @@ async function handleWatch(
 	return { level: "info", message: note };
 }
 
-function handleUnwatch(tokens: readonly string[], deps: RexCommandDeps): RexCommandResult {
-	const target = tokens[1];
+async function handleUnwatch(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
+	let target = tokens[1];
 	if (!target) {
-		return { level: "warning", message: "Usage: /rex unwatch <target>" };
+		if (!deps.select) {
+			return { level: "warning", message: "Usage: /rex unwatch <target>" };
+		}
+		const items = buildUnwatchPickerItems(deps.registry.list());
+		if (items.length === 0) {
+			return { level: "info", message: "No watched panes." };
+		}
+		const outcome = await pickItem(deps.select, "Unwatch Rex pane", items);
+		if (outcome.failure) return outcome.failure;
+		if (!outcome.item) return CANCELLED;
+		target = outcome.item.id;
 	}
 	const resolved = deps.registry.resolveTarget(target);
 	if (!resolved.ok) {
@@ -573,10 +808,11 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 	const watcherLabel =
 		wStatus === "idle" && allPanes.length === 0 ? "idle (no tracked panes)" : wStatus;
 
-	const [serverStatus, trustRule, serverRecords] = await Promise.all([
+	const [serverStatus, trustRule, serverRecords, serverActions] = await Promise.all([
 		deps.rex.queryServerStatus(),
 		deps.rex.queryTrustRule(),
 		deps.rexBlock ? deps.rex.queryResumeRecords(deps.rexBlock, deps.ownerPid) : Promise.resolve(null),
+		deps.rex.queryServerActions?.() ?? Promise.resolve(null),
 	]);
 	const serverSupportsEnv = serverStatus.ok && supportsResumeEnvRules(serverStatus.status);
 
@@ -588,7 +824,7 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 			: []),
 		`  Watcher: ${watcherLabel}`,
 		`  Tracked panes: ${ownedCount} owned, ${watchedCount} watched`,
-		`  Config: sessionContext=${deps.config.sessionContext}, closeOwnedOnExit=${deps.config.closeOwnedOnExit}, defaultPlacement=${deps.config.defaultPlacement}, captureMaxLines=${deps.config.captureMaxLines}, wakeCooldownMs=${deps.config.wakeCooldownMs}, autoRename=${deps.config.autoRename}`,
+		`  Config: sessionContext=${deps.config.sessionContext}, closeOwnedOnExit=${deps.config.closeOwnedOnExit}, defaultPlacement=${deps.config.defaultPlacement}, captureMaxLines=${deps.config.captureMaxLines}, wakeCooldownMs=${deps.config.wakeCooldownMs}, autoRename=${deps.config.autoRename}, statusBar=${deps.config.statusBar}`,
 	];
 
 	if (deps.configWarning) {
@@ -611,6 +847,20 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 		}
 	} else {
 		lines.push("  Rex rule: none detected (run `/rex rule --write`)");
+	}
+
+	if (serverActions) {
+		if (!serverActions.ok) {
+			lines.push(`  Rex actions: unavailable (${serverActions.error})`);
+		} else {
+			const present = new Set(serverActions.actions.map((a) => a.name));
+			const loadedNames = OMP_LUA_ACTION_NAMES.filter((name) => present.has(name));
+			lines.push(
+				loadedNames.length > 0
+					? `  Rex actions: loaded (${loadedNames.join(", ")})`
+					: "  Rex actions: none loaded (run /rex lua --write)",
+			);
+		}
 	}
 
 	if (serverRecords) {
@@ -643,6 +893,8 @@ export async function runRexCommand(
 	const sub = (tokens[0] ?? "status").toLowerCase();
 
 	switch (sub) {
+		case "lua":
+			return handleLua(tokens, deps);
 		case "rule":
 			return handleRule(tokens, deps);
 		case "panes":
@@ -662,7 +914,7 @@ export async function runRexCommand(
 		default:
 			return {
 				level: "warning",
-				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | panes | agents [--all] [--blocked] [--self] | focus <target> | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | rule [full|minimal] [--write] [--env|--no-env]]`,
+				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | panes | agents [--all] [--blocked] [--self] | focus <target> | focus [--all] | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
 			};
 	}
 }
