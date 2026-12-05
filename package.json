@@ -1,6 +1,6 @@
 {
   "name": "omp-rex",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "Rex terminal multiplexer harness integration for OMP: managed companion panes, event-driven /rex watch, Rex context injection, and omp 19.3+ trust rule management.",
   "type": "module",
   "private": true,
