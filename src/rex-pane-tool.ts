@@ -21,9 +21,12 @@ import {
 	formatPaneSummary,
 	formatSiblingTerminalSummary,
 	getUntrackedSiblingTerminals,
+	paneKey,
+	paneServerScope,
 	refreshPaneMetadata,
 	shortBlockId,
 	type PaneEntry,
+	type PaneHostScope,
 	type PaneRegistry,
 	type WorkerMode,
 } from "./pane-registry.ts";
@@ -44,6 +47,7 @@ import {
 import { removeClosedBlock, runPaneWait, type PaneWaitReport } from "./pane-wait.ts";
 import type {
 	BlockEventListener,
+	BlockEventScope,
 	ReleaseBlockSuppression,
 	SuppressBlockEventsOptions,
 } from "./pane-watcher.ts";
@@ -68,11 +72,14 @@ import {
 } from "./rex-agents.ts";
 import {
 	asRecord,
+	isValidRexBlock,
+	isValidRexHost,
 	resolveOmpBinPath,
 	supportsSpawnEnv,
 	type RexBlockInfo,
 	type RexClient,
 	type RexProgramStatus,
+	type RexSessionSummary,
 } from "./rex.ts";
 import { sanitizeSingleLine } from "./text.ts";
 import { clearUnrefTimer, setUnrefTimer } from "./timers.ts";
@@ -86,6 +93,8 @@ const VALID_RETURN_WHEN_MODES: ReadonlySet<string> = new Set(RETURN_WHEN_MODES);
 const REX_PANE_ACTIONS = ["spawn", "list", "read", "send", "close", "handoff", "wait", "agents", "worker"] as const;
 type RexPaneAction = (typeof REX_PANE_ACTIONS)[number];
 const VALID_ACTIONS: ReadonlySet<string> = new Set(REX_PANE_ACTIONS);
+/** Actions that take `host`/`session` themselves (handoff rejects them); every other action follows a tracked pane to its host. */
+const HOST_OPTION_ACTIONS: Readonly<Record<string, true>> = { spawn: true, worker: true, agents: true, handoff: true };
 
 export interface RexPaneToolParams {
 	readonly action: RexPaneAction;
@@ -127,6 +136,8 @@ export interface RexPaneToolParams {
 	readonly pattern?: string;
 	readonly ignoreCase?: boolean;
 	readonly sinceLastRead?: boolean;
+	readonly host?: string;
+	readonly session?: string;
 }
 
 export interface RexPaneToolResult {
@@ -170,6 +181,7 @@ export interface RexPaneToolDeps {
 		| "queryBlockPorts"
 		| "queryBlockProgramStatus"
 		| "queryServerStatus"
+		| "createSession"
 	>;
 	readonly registry: PaneRegistry;
 	readonly config: OmpRexConfig;
@@ -178,15 +190,16 @@ export interface RexPaneToolDeps {
 	readonly onRegistryChanged: () => void;
 	readonly notify?: (message: string, level: "info" | "warning" | "error") => void;
 	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
+	/** Blocks of the local session that closed; a closed remote pane is never reported, as its ID may be a local sibling's. */
 	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
 	readonly suppressBlockEvents?: (
 		blockId: string,
 		options?: SuppressBlockEventsOptions,
 	) => ReleaseBlockSuppression;
-	/** The pane watcher's event tap; status waits depend on it. */
-	readonly subscribeBlockEvents: (blockId: string, listener: BlockEventListener) => () => void;
+	/** The pane watcher's event tap; status waits depend on it. A remote pane's wait passes its host and session as `scope`. */
+	readonly subscribeBlockEvents: (blockId: string, listener: BlockEventListener, scope?: BlockEventScope) => () => void;
 	/** The pane watcher's status sink for statuses a status wait probes. */
-	readonly recordProbedStatus: (blockId: string, status: RexProgramStatus | null) => void;
+	readonly recordProbedStatus: (blockId: string, status: RexProgramStatus | null, scope?: PaneHostScope) => void;
 	readonly ompBinPath?: string;
 	/** Source for the omp profile variables forwarded to workers (defaults to process.env). */
 	readonly env?: Readonly<Record<string, string | undefined>>;
@@ -197,6 +210,10 @@ export interface RexPaneToolDeps {
 
 const MAX_PANE_LABEL_CHARS = 64;
 const MAX_HANDOFF_PROMPT_CHARS = 160;
+/** Bounds on the one display line made of CLI output, and of a directory name. */
+const MAX_ERROR_CHARS = 300;
+const MAX_CWD_DISPLAY_CHARS = 4096;
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/;
 
 function errorResult(message: string): RexPaneToolResult {
 	return { content: [{ type: "text", text: message }], isError: true };
@@ -204,6 +221,11 @@ function errorResult(message: string): RexPaneToolResult {
 
 function okResult(text: string, details?: Record<string, unknown>): RexPaneToolResult {
 	return { content: [{ type: "text", text }], ...(details ? { details } : {}) };
+}
+
+/** Untrusted text (CLI output, a directory name) as one safe display line. */
+function display(value: string, maxChars = MAX_ERROR_CHARS): string {
+	return sanitizeSingleLine(value, maxChars);
 }
 
 function reportResult(report: PaneWaitReport): RexPaneToolResult {
@@ -308,6 +330,146 @@ async function resolveSessionOrError(
 	return { ok: true, sessionId };
 }
 
+/** Where a spawn or an agent scan runs when it is not in this OMP session. */
+interface RemoteArgs {
+	readonly host?: string;
+	readonly session?: string;
+}
+
+const MAX_SESSION_REF_CHARS = 128;
+const REMOTE_SESSION_LABEL = "omp-remote";
+
+function validateRemoteArgs(
+	raw: Record<string, unknown>,
+	action: "spawn" | "worker" | "agents",
+): Validated<RemoteArgs> {
+	const { host, session } = raw;
+	if (host !== undefined && !isValidRexHost(host)) {
+		return invalid(
+			`${action} host must be a Rex host label (from rex_remote hosts) or server address: 1-128 characters, no whitespace or control characters, not starting with "-".`,
+		);
+	}
+	if (
+		session !== undefined &&
+		(typeof session !== "string" ||
+			session.trim().length === 0 ||
+			session.length > MAX_SESSION_REF_CHARS ||
+			session.startsWith("-") ||
+			CONTROL_CHARS_RE.test(session))
+	) {
+		return invalid(
+			`${action} session must be a Rex session ID or label: up to ${MAX_SESSION_REF_CHARS} characters, no control characters, not starting with "-".`,
+		);
+	}
+	if (session !== undefined && host === undefined) {
+		return invalid(`${action} session requires host; without host, panes always use this OMP session.`);
+	}
+	return { ok: true, value: { ...(host !== undefined ? { host } : {}), ...(session !== undefined ? { session } : {}) } };
+}
+
+type SessionResolution =
+	| { readonly ok: true; readonly sessionId: string }
+	| { readonly ok: false; readonly result: RexPaneToolResult };
+
+async function listRemoteSessions(
+	deps: Pick<RexPaneToolDeps, "rex">,
+	action: string,
+	host: string,
+	signal?: AbortSignal,
+): Promise<
+	| { readonly ok: true; readonly sessions: readonly RexSessionSummary[] }
+	| { readonly ok: false; readonly result: RexPaneToolResult }
+> {
+	const listed = await deps.rex.listSessions(signal, { server: host });
+	if (signal?.aborted) return { ok: false, result: errorResult(`rex_pane ${action} aborted.`) };
+	if (!listed.ok) {
+		return {
+			ok: false,
+			result: errorResult(
+				`Failed to list Rex sessions on host ${sanitizeSingleLine(host, 128)}: ${sanitizeSingleLine(listed.error, 160)}`,
+			),
+		};
+	}
+	return { ok: true, sessions: listed.sessions };
+}
+
+/** The session on `host` that `session` names: a `session:` ID is used as given, anything else is looked up among the host's sessions by ID or label. */
+async function findRemoteSession(
+	deps: Pick<RexPaneToolDeps, "rex">,
+	action: string,
+	host: string,
+	session: string,
+	signal?: AbortSignal,
+): Promise<SessionResolution> {
+	if (session.startsWith("session:") && isValidRexBlock(session)) return { ok: true, sessionId: session };
+	const listed = await listRemoteSessions(deps, action, host, signal);
+	if (!listed.ok) return listed;
+	const wanted = session.toLowerCase();
+	const matches = listed.sessions.filter((s) => s.sessionId === session || s.label.toLowerCase() === wanted);
+	if (matches.length === 1) return { ok: true, sessionId: matches[0].sessionId };
+	const hostRef = sanitizeSingleLine(host, 128);
+	const sessionRef = sanitizeSingleLine(session, 80);
+	const known = listed.sessions.map((s) => sanitizeSingleLine(s.label, 64) || sanitizeSingleLine(s.sessionId, 64));
+	return {
+		ok: false,
+		result: errorResult(
+			matches.length === 0
+				? `Rex host ${hostRef} has no session "${sessionRef}" (${known.length > 0 ? `sessions: ${known.join(", ")}` : "it has no sessions"}).`
+				: `Session "${sessionRef}" matches ${matches.length} sessions on Rex host ${hostRef}; pass the session ID.`,
+		),
+	};
+}
+
+/** Where a new remote pane goes: the named session, else the host's first one, else a new "omp-remote" session. */
+async function resolveRemoteSession(
+	deps: Pick<RexPaneToolDeps, "rex">,
+	action: string,
+	host: string,
+	session: string | undefined,
+	signal?: AbortSignal,
+): Promise<SessionResolution> {
+	if (session !== undefined) return findRemoteSession(deps, action, host, session, signal);
+	const listed = await listRemoteSessions(deps, action, host, signal);
+	if (!listed.ok) return listed;
+	const first = listed.sessions[0];
+	if (first) return { ok: true, sessionId: first.sessionId };
+	const created = await deps.rex.createSession(REMOTE_SESSION_LABEL, { server: host }, signal);
+	if (signal?.aborted) return { ok: false, result: errorResult(`rex_pane ${action} aborted.`) };
+	if (!created.ok) {
+		return {
+			ok: false,
+			result: errorResult(
+				`Failed to create a Rex session on host ${sanitizeSingleLine(host, 128)}: ${sanitizeSingleLine(created.error, 160)}`,
+			),
+		};
+	}
+	return { ok: true, sessionId: created.sessionId };
+}
+
+/** The session a spawn goes into: this OMP session, or one on the remote host. */
+function resolveSpawnSession(
+	deps: Pick<RexPaneToolDeps, "rex" | "resolveSessionId">,
+	action: "spawn" | "worker",
+	remote: RemoteArgs,
+	signal?: AbortSignal,
+): Promise<SessionResolution> {
+	return remote.host === undefined
+		? resolveSessionOrError(deps, action, signal)
+		: resolveRemoteSession(deps, action, remote.host, remote.session, signal);
+}
+
+/** A remote pane's location for the registry and result details; nothing for a local pane. */
+function paneLocation(host: string | undefined, sessionId: string): { readonly host?: string; readonly sessionId?: string } {
+	return host !== undefined ? { host, sessionId } : {};
+}
+
+/** Result lines naming where a remote pane lives. */
+function describeLocation(host: string | undefined, sessionId: string): string[] {
+	return host !== undefined
+		? [`  host: ${sanitizeSingleLine(host, 128)}`, `  session: ${sanitizeSingleLine(sessionId, 128)}`]
+		: [];
+}
+
 interface LabelCwdArgs {
 	readonly label?: string;
 	readonly cwd?: string;
@@ -319,6 +481,9 @@ function validateLabelCwd(raw: Record<string, unknown>, action: string): Validat
 	}
 	if (raw.cwd !== undefined && typeof raw.cwd !== "string") {
 		return invalid(`${action} cwd must be a string.`);
+	}
+	if (raw.cwd !== undefined && CONTROL_CHARS_RE.test(raw.cwd)) {
+		return invalid(`${action} cwd must not contain control characters.`);
 	}
 	return { ok: true, value: { label: raw.label, cwd: raw.cwd } };
 }
@@ -518,11 +683,13 @@ function resolveSpawnLabelAndCwd(
 	registry: PaneRegistry,
 	ctx?: RexPaneToolContext,
 	fallbackBase?: string,
-): { readonly label: string; readonly cwd: string } {
+	remote = false,
+): { readonly label: string; readonly cwd: string | undefined } {
 	const existingLabels = new Set(registry.list().map((p) => p.label.toLowerCase()));
 	return {
 		label: deriveLabel(args.label, args.command, existingLabels, fallbackBase),
-		cwd: args.cwd || ctx?.cwd || process.cwd(),
+		// This machine's directory means nothing on another host: without an explicit cwd, a remote pane starts in the host's default one.
+		cwd: args.cwd || (remote ? undefined : ctx?.cwd || process.cwd()),
 	};
 }
 
@@ -556,10 +723,10 @@ function resolveWaitTarget(
 	if (!target.ok) return target;
 	const { entry } = target;
 	const paneRef = formatPaneRef(entry.label, entry.blockId);
-	if (!registry.canRead(entry.blockId)) {
+	if (!registry.canRead(entry.blockId, { host: entry.host })) {
 		return { ok: false, result: errorResult(`Pane ${paneRef} cannot be waited on.`) };
 	}
-	if (closeOnExit && !registry.canClose(entry.blockId)) {
+	if (closeOnExit && !registry.canClose(entry.blockId, { host: entry.host })) {
 		return {
 			ok: false,
 			result: errorResult(
@@ -587,17 +754,22 @@ async function handleSpawn(
 	const waitValidated = validateSpawnWaitArgs(raw, "spawn");
 	if (!waitValidated.ok) return waitValidated.result;
 	const waitArgs = waitValidated.value;
+	const remote = validateRemoteArgs(raw, "spawn");
+	if (!remote.ok) return remote.result;
+	const { host } = remote.value;
 
-	const session = await resolveSessionOrError(deps, "spawn", signal);
+	const session = await resolveSpawnSession(deps, "spawn", remote.value, signal);
 	if (!session.ok) return session.result;
+	const location = paneLocation(host, session.sessionId);
 
-	const placement: PaneSpawnPlacement = layout.value.placement ?? deps.config.defaultPlacement;
-	const { label, cwd } = resolveSpawnLabelAndCwd(common.value, deps.registry, ctx);
+	const placement: PaneSpawnPlacement =
+		layout.value.placement ?? (host !== undefined ? "window" : deps.config.defaultPlacement);
+	const { label, cwd } = resolveSpawnLabelAndCwd(common.value, deps.registry, ctx, undefined, host !== undefined);
 
 	const spawned = await deps.rex.spawnBlock(
 		{
 			sessionId: session.sessionId,
-			anchorBlockId: deps.rexBlock,
+			...(host !== undefined ? { server: host } : { anchorBlockId: deps.rexBlock }),
 			command: common.value.command,
 			cwd,
 			label,
@@ -610,8 +782,9 @@ async function handleSpawn(
 		signal,
 	);
 	if (!spawned.ok) {
-		return errorResult(`Failed to spawn Rex pane: ${spawned.error}`);
+		return errorResult(`Failed to spawn Rex pane: ${display(spawned.error)}`);
 	}
+	const spawnWarning = spawned.warning ? display(spawned.warning) : undefined;
 
 	const entry = deps.registry.addOwned({
 		blockId: spawned.blockId,
@@ -619,6 +792,7 @@ async function handleSpawn(
 		placement: spawned.placement,
 		command: common.value.command,
 		cwd,
+		...location,
 		wakeOnFail: layout.value.wakeOnFail ?? false,
 		createdAt: timers.nowMs(),
 	});
@@ -643,8 +817,13 @@ async function handleSpawn(
 				closeOn: waitArgs.closeOnExit === true ? "clean" : "never",
 				includeOutput: waitArgs.includeOutput,
 				maxLines: resolveMaxLines(waitArgs.lines, deps.config),
-				warnings: spawned.warning ? [spawned.warning] : [],
-				extraDetails: { placement: entry.placement, command: [...common.value.command], cwd },
+				warnings: spawnWarning ? [spawnWarning] : [],
+				extraDetails: {
+					placement: entry.placement,
+					command: [...common.value.command],
+					...(cwd !== undefined ? { cwd } : {}),
+					...location,
+				},
 				timers,
 				signal,
 			}),
@@ -653,17 +832,19 @@ async function handleSpawn(
 
 	const lines = [
 		`Spawned owned Rex pane ${paneRef} (${entry.blockId})`,
+		...describeLocation(host, session.sessionId),
 		`  placement: ${entry.placement}`,
 		`  command: ${common.value.command.join(" ")}`,
-		`  cwd: ${cwd}`,
+		...(cwd !== undefined ? [`  cwd: ${display(cwd, MAX_CWD_DISPLAY_CHARS)}`] : []),
 	];
-	if (spawned.warning) lines.push(`  warning: ${spawned.warning}`);
+	if (spawnWarning) lines.push(`  warning: ${spawnWarning}`);
 	return okResult(lines.join("\n"), {
 		blockId: entry.blockId,
 		label: entry.label,
 		placement: entry.placement,
 		command: [...common.value.command],
-		cwd,
+		...(cwd !== undefined ? { cwd } : {}),
+		...location,
 	});
 }
 
@@ -679,7 +860,7 @@ async function handleList(
 	const tracked = deps.registry.list();
 	await Promise.all(
 		tracked.map((entry) =>
-			refreshPaneMetadata(deps.rex, deps.registry, entry.blockId, nowMs(), signal),
+			refreshPaneMetadata(deps.rex, deps.registry, entry.blockId, nowMs(), signal, { host: entry.host }),
 		),
 	);
 	if (signal?.aborted) {
@@ -745,17 +926,18 @@ async function handleRead(
 	if (!target.ok) return target.result;
 	const entry = target.entry;
 	const paneRef = formatPaneRef(entry.label, entry.blockId);
-	if (!deps.registry.canRead(entry.blockId)) {
+	const where: PaneHostScope = { host: entry.host };
+	if (!deps.registry.canRead(entry.blockId, where)) {
 		return errorResult(`Pane ${paneRef} cannot be read.`);
 	}
 
-	const captured = await deps.rex.captureBlock(entry.blockId, signal);
+	const captured = await deps.rex.captureBlock(entry.blockId, signal, paneServerScope(entry));
 	if (!captured.ok) {
-		return errorResult(`Failed to capture pane ${paneRef}: ${captured.error}`);
+		return errorResult(`Failed to capture pane ${paneRef}: ${display(captured.error)}`);
 	}
 
 	const incremental = sinceLastRead
-		? computeIncrementalCapture((deps.registry.get(entry.blockId) ?? entry).readCursor, captured)
+		? computeIncrementalCapture((deps.registry.get(entry.blockId, where) ?? entry).readCursor, captured)
 		: undefined;
 	const allLines = incremental ? incremental.allLines : normalizeCaptureLines(captured.text);
 	const formatted = formatPaneLines(incremental ? incremental.lines : allLines, {
@@ -767,13 +949,13 @@ async function handleRead(
 
 	const parts: string[] = [];
 	if (raw.includeMeta !== false) {
-		await refreshPaneMetadata(deps.rex, deps.registry, entry.blockId, nowMs(), signal);
+		await refreshPaneMetadata(deps.rex, deps.registry, entry.blockId, nowMs(), signal, where);
 		if (signal?.aborted) {
 			return errorResult("rex_pane read aborted.");
 		}
-		const fresh = deps.registry.get(entry.blockId) ?? entry;
+		const fresh = deps.registry.get(entry.blockId, where) ?? entry;
 		parts.push(formatPaneSummary(fresh));
-		if (fresh.cwd) parts.push(`cwd: ${fresh.cwd}`);
+		if (fresh.cwd) parts.push(`cwd: ${display(fresh.cwd, MAX_CWD_DISPLAY_CHARS)}`);
 	}
 	if (formatted.banner) parts.push(formatted.banner);
 	parts.push(formatted.text);
@@ -783,6 +965,7 @@ async function handleRead(
 		deps.registry.recordReadCursor(
 			entry.blockId,
 			incremental ? incremental.nextCursor : cursorFromLines(allLines, captured.truncated === true),
+			where,
 		);
 	}
 
@@ -821,7 +1004,8 @@ async function handleSend(
 	if (!target.ok) return target.result;
 	const entry = target.entry;
 	const paneRef = formatPaneRef(entry.label, entry.blockId);
-	if (!deps.registry.canWrite(entry.blockId)) {
+	const where: PaneHostScope = { host: entry.host };
+	if (!deps.registry.canWrite(entry.blockId, where)) {
 		const shortId = shortBlockId(entry.blockId);
 		return errorResult(
 			`Pane ${paneRef} is read-only. Run /rex watch ${shortId} --writable to allow input.`,
@@ -834,18 +1018,18 @@ async function handleSend(
 		return errorResult("send requires non-empty text and/or keys.");
 	}
 	if (text) {
-		const res = await deps.rex.sendText(entry.blockId, text, signal);
-		if (!res.ok) return errorResult(`Failed to send text: ${res.error}`);
+		const res = await deps.rex.sendText(entry.blockId, text, signal, paneServerScope(entry));
+		if (!res.ok) return errorResult(`Failed to send text: ${display(res.error)}`);
 	}
 	if (keys) {
-		const res = signal?.aborted ? null : await deps.rex.sendKeys(entry.blockId, keys, signal);
+		const res = signal?.aborted ? null : await deps.rex.sendKeys(entry.blockId, keys, signal, paneServerScope(entry));
 		if (!res?.ok) {
 			// Text that already went through still counts as a dispatch.
-			if (text) deps.registry.recordDispatched(entry.blockId, nowMs());
-			return errorResult(res ? `Failed to send keys: ${res.error}` : "rex_pane send aborted.");
+			if (text) deps.registry.recordDispatched(entry.blockId, nowMs(), where);
+			return errorResult(res ? `Failed to send keys: ${display(res.error)}` : "rex_pane send aborted.");
 		}
 	}
-	deps.registry.recordDispatched(entry.blockId, nowMs());
+	deps.registry.recordDispatched(entry.blockId, nowMs(), where);
 	return okResult(`Sent input to ${paneRef}.`);
 }
 
@@ -858,18 +1042,18 @@ async function handleClose(
 	if (!target.ok) return target.result;
 	const entry = target.entry;
 	const paneRef = formatPaneRef(entry.label, entry.blockId);
-	if (!deps.registry.canClose(entry.blockId)) {
+	if (!deps.registry.canClose(entry.blockId, { host: entry.host })) {
 		return errorResult(
 			`Refusing to close ${paneRef}: only owned companion panes can be closed by the agent.`,
 		);
 	}
-	const releaseSuppression = deps.suppressBlockEvents?.(entry.blockId);
+	const releaseSuppression = deps.suppressBlockEvents?.(entry.blockId, { host: entry.host });
 	try {
-		const closed = await deps.rex.closeBlocks([entry.blockId], signal);
+		const closed = await deps.rex.closeBlocks([entry.blockId], signal, undefined, paneServerScope(entry));
 		if (!closed.ok) {
-			return errorResult(`Failed to close pane ${paneRef}: ${closed.error}`);
+			return errorResult(`Failed to close pane ${paneRef}: ${display(closed.error)}`);
 		}
-		removeClosedBlock(deps, entry.blockId);
+		removeClosedBlock(deps, entry);
 		return okResult(`Closed owned Rex pane ${paneRef}.`);
 	} finally {
 		releaseSuppression?.();
@@ -883,6 +1067,9 @@ async function handleHandoff(
 	signal?: AbortSignal,
 	ctx?: RexPaneToolContext,
 ): Promise<RexPaneToolResult> {
+	if (raw.host !== undefined || raw.session !== undefined) {
+		return errorResult("handoff runs in the local Rex session; host and session do not apply.");
+	}
 	const common = validateCommonSpawnArgs(raw, "handoff");
 	if (!common.ok) return common.result;
 	if (raw.prompt !== undefined && typeof raw.prompt !== "string") {
@@ -917,8 +1104,9 @@ async function handleHandoff(
 		signal,
 	);
 	if (!spawned.ok) {
-		return errorResult(`Failed to spawn handoff pane: ${spawned.error}`);
+		return errorResult(`Failed to spawn handoff pane: ${display(spawned.error)}`);
 	}
+	const spawnWarning = spawned.warning ? display(spawned.warning) : undefined;
 
 	const entry = deps.registry.addOwned({
 		blockId: spawned.blockId,
@@ -952,7 +1140,7 @@ async function handleHandoff(
 		closeOn: waitArgs.value.closeOnExit === undefined ? "clean" : waitArgs.value.closeOnExit ? "any_exit" : "never",
 		includeOutput: waitArgs.value.includeOutput,
 		maxLines: resolveMaxLines(waitArgs.value.lines, deps.config),
-		warnings: spawned.warning ? [spawned.warning] : [],
+		warnings: spawnWarning ? [spawnWarning] : [],
 		extraDetails: { action: "handoff", placement: entry.placement },
 		timers,
 		signal,
@@ -1034,12 +1222,13 @@ async function handleMultiWait(
 		const target = resolveWaitTarget(value, args.closeOnExit === true, deps.registry);
 		if (!target.ok) return target.result;
 		const { entry } = target;
-		if (seen.has(entry.blockId)) {
+		const key = paneKey(entry.blockId, entry.host);
+		if (seen.has(key)) {
 			return errorResult(
 				`wait targets must name distinct panes; ${formatPaneRef(entry.label, entry.blockId)} appears more than once.`,
 			);
 		}
-		seen.add(entry.blockId);
+		seen.add(key);
 		entries.push(entry);
 	}
 
@@ -1079,15 +1268,30 @@ async function handleAgents(
 		return errorResult("agents includeSelf must be a boolean.");
 	}
 
-	const scope: AgentRadarScope = raw.scope ?? "session";
+	const remote = validateRemoteArgs(raw, "agents");
+	if (!remote.ok) return remote.result;
+	const { host, session } = remote.value;
+	// A remote host's sessions are its own: its whole server is scanned unless one session is named.
+	const scope: AgentRadarScope = raw.scope ?? (host !== undefined ? "server" : "session");
 	const state: AgentRadarStateFilter = raw.state ?? "all";
 	const includeSelf = raw.includeSelf === true;
 
 	let currentSessionId: string | null = null;
-	if (scope === "session") {
-		const session = await resolveSessionOrError(deps, "agents", signal);
-		if (!session.ok) return session.result;
-		currentSessionId = session.sessionId;
+	let remoteSessionId: string | undefined;
+	if (host !== undefined) {
+		if (session !== undefined) {
+			const found = await findRemoteSession(deps, "agents", host, session, signal);
+			if (!found.ok) return found.result;
+			remoteSessionId = found.sessionId;
+		} else if (scope === "session") {
+			return errorResult(
+				'agents scope "session" on a host needs session (an ID or label on that host); omit scope to scan its whole server.',
+			);
+		}
+	} else if (scope === "session") {
+		const local = await resolveSessionOrError(deps, "agents", signal);
+		if (!local.ok) return local.result;
+		currentSessionId = local.sessionId;
 	} else {
 		currentSessionId = await deps.resolveSessionId();
 		if (signal?.aborted) {
@@ -1102,10 +1306,18 @@ async function handleAgents(
 			currentSessionId,
 			currentBlockId: deps.rexBlock,
 		},
-		{ scope, state, includeSelf, redactForeignText: true, signal },
+		{
+			scope,
+			state,
+			includeSelf,
+			redactForeignText: true,
+			...(host !== undefined ? { host } : {}),
+			...(remoteSessionId !== undefined ? { sessionId: remoteSessionId } : {}),
+			signal,
+		},
 	);
 	if (!res.ok) {
-		return errorResult(`Failed to scan Rex agents: ${res.error}`);
+		return errorResult(`Failed to scan Rex agents: ${display(res.error)}`);
 	}
 
 	return okResult(formatAgentRadar(res, nowMs()), {
@@ -1117,6 +1329,7 @@ async function handleAgents(
 		truncated: res.truncated,
 		skippedBlocks: res.skippedBlocks,
 		warnings: res.warnings,
+		...(host !== undefined ? { host } : {}),
 	});
 }
 
@@ -1136,29 +1349,39 @@ async function handleWorker(
 	const waitValidated = validateSpawnWaitArgs(raw, "worker");
 	if (!waitValidated.ok) return waitValidated.result;
 	const waitArgs = waitValidated.value;
+	const remote = validateRemoteArgs(raw, "worker");
+	if (!remote.ok) return remote.result;
+	const { host } = remote.value;
 
 	const { mode } = worker.options;
-	const command = buildOmpWorkerCommand(deps.ompBinPath ?? resolveOmpBinPath(), worker.options);
+	// A remote host runs omp from its own PATH, never this machine's path.
+	const command = buildOmpWorkerCommand(
+		host !== undefined ? "omp" : (deps.ompBinPath ?? resolveOmpBinPath()),
+		worker.options,
+	);
 
-	const session = await resolveSessionOrError(deps, "worker", signal);
+	const session = await resolveSpawnSession(deps, "worker", remote.value, signal);
 	if (!session.ok) return session.result;
+	const location = paneLocation(host, session.sessionId);
 
 	const warnings: string[] = [];
-	const spawnEnv = await resolveWorkerSpawnEnv(deps, warnings, signal);
+	const spawnEnv = await resolveWorkerSpawnEnv(deps, warnings, signal, host);
 	if (signal?.aborted) return errorResult("rex_pane worker aborted.");
 
-	const placement: PaneSpawnPlacement = layout.value.placement ?? deps.config.defaultPlacement;
+	const placement: PaneSpawnPlacement =
+		layout.value.placement ?? (host !== undefined ? "window" : deps.config.defaultPlacement);
 	const { label, cwd } = resolveSpawnLabelAndCwd(
 		{ command, ...labelCwd.value },
 		deps.registry,
 		ctx,
 		"omp-worker",
+		host !== undefined,
 	);
 
 	const spawned = await deps.rex.spawnBlock(
 		{
 			sessionId: session.sessionId,
-			anchorBlockId: deps.rexBlock,
+			...(host !== undefined ? { server: host } : { anchorBlockId: deps.rexBlock }),
 			command,
 			cwd,
 			label,
@@ -1173,9 +1396,9 @@ async function handleWorker(
 		signal,
 	);
 	if (!spawned.ok) {
-		return errorResult(`Failed to spawn omp worker pane: ${spawned.error}`);
+		return errorResult(`Failed to spawn omp worker pane: ${display(spawned.error)}`);
 	}
-	if (spawned.warning) warnings.push(spawned.warning);
+	if (spawned.warning) warnings.push(display(spawned.warning));
 
 	const entry = deps.registry.addOwned({
 		blockId: spawned.blockId,
@@ -1183,6 +1406,7 @@ async function handleWorker(
 		placement: spawned.placement,
 		command,
 		cwd,
+		...location,
 		wakeOnFail: layout.value.wakeOnFail === true,
 		workerMode: mode,
 		createdAt: timers.nowMs(),
@@ -1200,7 +1424,8 @@ async function handleWorker(
 		const lines = [
 			`Spawned visible omp worker ${paneRef} (mode=${mode}, placement=${entry.placement})`,
 			`  blockId: ${entry.blockId}`,
-			`  cwd: ${cwd}`,
+			...describeLocation(host, session.sessionId),
+			...(cwd !== undefined ? [`  cwd: ${display(cwd, MAX_CWD_DISPLAY_CHARS)}`] : []),
 			`Use rex_pane wait/read/send/close with target "${entry.label}" to manage it.`,
 		];
 		for (const warning of warnings) lines.push(`  warning: ${warning}`);
@@ -1211,6 +1436,7 @@ async function handleWorker(
 			mode,
 			placement: entry.placement,
 			waited: false,
+			...location,
 		});
 	}
 
@@ -1230,6 +1456,7 @@ async function handleWorker(
 				mode,
 				placement: entry.placement,
 				waited: true,
+				...location,
 			},
 			timers,
 			signal,
@@ -1239,17 +1466,21 @@ async function handleWorker(
 
 /**
  * The omp profile variables to pass with `--env`, or undefined when there are none or the Rex CLI
- * predates the flag (0.1.0-preview.26); a dropped set is reported through `warnings`.
+ * (on `host`, when given) predates the flag (0.1.0-preview.26); a dropped set is reported through
+ * `warnings`.
  */
 async function resolveWorkerSpawnEnv(
 	deps: Pick<RexPaneToolDeps, "rex" | "env">,
 	warnings: string[],
 	signal?: AbortSignal,
+	host?: string,
 ): Promise<Record<string, string> | undefined> {
 	const env = pickWorkerEnv(deps.env ?? process.env);
+	// PI_CODING_AGENT_DIR is a path on this machine; a remote omp keeps its own data directory.
+	if (host !== undefined) delete env.PI_CODING_AGENT_DIR;
 	const names = Object.keys(env);
 	if (names.length === 0) return undefined;
-	const server = await deps.rex.queryServerStatus(signal);
+	const server = await deps.rex.queryServerStatus(signal, paneServerScope({ host }));
 	if (server.ok && supportsSpawnEnv(server.status)) return env;
 	const reason = server.ok
 		? `Rex ${sanitizeSingleLine(server.status.rexVersion, 40)} does not support --env (needs 0.1.0-preview.26 or newer)`
@@ -1270,7 +1501,7 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 		name: "rex_pane",
 		label: "Rex Pane",
 		description:
-			"Manage visible companion Rex terminal panes owned by this OMP session, scan active Rex agents, spawn visible omp workers, and read user-watched Rex panes. Supports spawn/list/read/send/close, blocking floating handoff, wait (exit, status, listening port, or output pattern; one pane or a fan-in over several), incremental or regex-filtered read, agents radar, and visible omp worker orchestration.",
+			"Manage visible companion Rex terminal panes owned by this OMP session (or on a configured remote Rex host), scan active Rex agents, spawn visible omp workers, and read user-watched Rex panes. Supports spawn/list/read/send/close, blocking floating handoff, wait (exit, status, listening port, or output pattern; one pane or a fan-in over several), incremental or regex-filtered read, agents radar, and visible omp worker orchestration. Pass host to spawn, worker, or agents to work on a remote host; its panes are then read, sent to, waited on, and closed like local ones.",
 		parameters: {
 			type: "object",
 			properties: {
@@ -1342,7 +1573,7 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				},
 				includeSessionBlocks: {
 					type: "boolean",
-					description: "For list: also list untracked sibling terminal blocks in this Rex session.",
+					description: "For list: also list untracked sibling terminal blocks in this OMP session's local Rex session.",
 				},
 				target: {
 					type: "string",
@@ -1377,7 +1608,8 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				scope: {
 					type: "string",
 					enum: [...AGENT_RADAR_SCOPES],
-					description: "For agents: scan scope ('session' default or 'server' across all Rex sessions).",
+					description:
+						"For agents: scan scope ('session' default, or 'server' across all Rex sessions; with host the default is 'server').",
 				},
 				state: {
 					type: "string",
@@ -1462,6 +1694,16 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 					description:
 						"For read: return only output added since this pane's read cursor (the first read returns everything and sets the cursor). With pattern, only that new output is filtered and the cursor advances; a pattern read without sinceLastRead filters the full buffer and leaves the cursor alone. For wait (pattern waits only): only output after the cursor can match, and a match moves the cursor past the matched line. Without a cursor the whole buffer is searched (details.cursor='none'); if the cursor cannot be found (cleared or redrawn screen), output already on screen is treated as read (details.cursor='reset').",
 				},
+				host: {
+					type: "string",
+					description:
+						"For spawn/worker/agents: run on this Rex host (a label from rex_remote hosts, or a server address) instead of this OMP session's Rex server. Remote panes are tracked like local ones, so read/send/close/list/wait need no host (handoff is local only). On a host, panes default to placement 'window' and start in the host's default directory unless cwd (a path on that host) is set; workers run omp from the host's PATH and get OMP_PROFILE/PI_PROFILE (not this machine's PI_CODING_AGENT_DIR) when its Rex supports --env.",
+				},
+				session: {
+					type: "string",
+					description:
+						"With host. For spawn/worker: the Rex session ID or label on that host to place the pane in (default: its first session, or a new 'omp-remote' session if it has none). For agents with scope 'session': the session to scan.",
+				},
 			},
 			required: ["action"],
 		},
@@ -1480,6 +1722,15 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				if (misplaced.length > 0) {
 					const verb = misplaced.length === 1 ? "it applies" : "they apply";
 					return errorResult(`${raw.action} does not accept ${misplaced.join(" or ")}; ${verb} only to wait.`);
+				}
+			}
+
+			if (typeof raw.action === "string" && VALID_ACTIONS.has(raw.action) && !HOST_OPTION_ACTIONS[raw.action]) {
+				const misplaced = ["host", "session"].filter((key) => raw[key] !== undefined);
+				if (misplaced.length > 0) {
+					return errorResult(
+						`${raw.action} does not accept ${misplaced.join(", ")}; tracked panes route to their own host automatically.`,
+					);
 				}
 			}
 

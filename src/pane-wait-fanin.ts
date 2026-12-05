@@ -1,10 +1,12 @@
 import { REX_PROBE_CONCURRENCY, mapBounded } from "./concurrency.ts";
-import { formatPaneRef, formatPaneSummary, shortBlockId, type PaneEntry } from "./pane-registry.ts";
+import { formatPaneRef, formatPaneSummary, paneKey, shortBlockId, type PaneEntry } from "./pane-registry.ts";
 import {
 	isAlreadyExited,
 	needsSession,
+	remoteSessionError,
 	resolveWaitCondition,
 	runWaitCondition,
+	waitSessionFor,
 	type PaneWaitResult,
 	type PaneWaitTimers,
 	type WaitCondition,
@@ -45,7 +47,10 @@ export const MAX_WAIT_TARGETS = 16;
 
 export interface MultiPaneWaitRequest {
 	readonly entries: readonly PaneEntry[];
-	/** Known session; resolved through deps.resolveSessionId when any pane needs one. */
+	/**
+	 * Known local session; resolved through deps.resolveSessionId when any local pane needs one.
+	 * Panes on remote hosts always wait in their own session.
+	 */
 	readonly sessionId?: string;
 	/** Resolved per pane, so `auto` mixes interactive workers (status) and commands (exit). */
 	readonly spec: WaitConditionSpec;
@@ -83,7 +88,7 @@ interface SettledPane extends FinishedPane {
 /**
  * Captures each finished pane's bounded output (at most REX_PROBE_CONCURRENCY captures at once,
  * splitting the character budget across the panes that return output) and closes eligible owned
- * panes in one batch. Null when the caller aborted while output was being captured.
+ * panes in one batch per host. Null when the caller aborted while output was being captured.
  */
 async function settlePanes(
 	deps: PaneWaitDeps,
@@ -106,9 +111,11 @@ async function settlePanes(
 
 	const toClose = finished
 		.filter(({ index, result }) => shouldAutoClose(planned[index]!.entry, request.closeOn, result))
-		.map(({ index }) => planned[index]!.entry.blockId);
+		.map(({ index }) => planned[index]!.entry);
 	// Each pane's suppression ended when its wait settled; cover the close so the watcher does not announce it.
-	const releases = toClose.map((blockId) => deps.suppressBlockEvents?.(blockId));
+	const releases = toClose.map(({ blockId, host }) =>
+		deps.suppressBlockEvents?.(blockId, host !== undefined ? { host } : undefined),
+	);
 	let closeWarnings: ReadonlyMap<string, string>;
 	try {
 		closeWarnings = await closeOwnedPanes(deps, toClose, "pane");
@@ -118,16 +125,21 @@ async function settlePanes(
 
 	return finished.map((pane, i): SettledPane => {
 		const p = planned[pane.index]!;
-		const { blockId } = p.entry;
-		const closeWarning = closeWarnings.get(blockId);
+		const { blockId, host } = p.entry;
+		const key = paneKey(blockId, host);
+		const closeWarning = closeWarnings.get(key);
 		return {
 			...pane,
 			planned: p,
 			output: outputs[i] ?? "",
-			closed: pane.result.outcome === "closed" || (toClose.includes(blockId) && closeWarning === undefined),
+			closed:
+				pane.result.outcome === "closed" ||
+				(toClose.some((closing) => paneKey(closing.blockId, closing.host) === key) && closeWarning === undefined),
 			...(closeWarning ? { closeWarning } : {}),
 			lastStatus:
-				pane.result.outcome === "timed_out" ? (deps.registry.get(blockId)?.programStatus ?? null) : null,
+				pane.result.outcome === "timed_out"
+					? (deps.registry.get(blockId, { host })?.programStatus ?? null)
+					: null,
 		};
 	});
 }
@@ -174,7 +186,7 @@ function settledPaneDetails(settled: SettledPane): Record<string, unknown> {
 
 /** Summary line for a pane that never settled; one that left the registry is reported as closed. */
 function unsettledPaneLine(deps: PaneWaitDeps, planned: PlannedWait): string {
-	const live = deps.registry.get(planned.entry.blockId);
+	const live = deps.registry.get(planned.entry.blockId, { host: planned.entry.host });
 	return live
 		? formatPaneSummary(live, "  ")
 		: `  - ${planned.entry.label} [${shortBlockId(planned.entry.blockId)}] (closed)`;
@@ -192,7 +204,7 @@ function unsettledPaneDetails(
 		waitFor: planned.condition.kind,
 		alreadyExited: planned.alreadyExited,
 	};
-	const live = deps.registry.get(planned.entry.blockId);
+	const live = deps.registry.get(planned.entry.blockId, { host: planned.entry.host });
 	if (!live) return { ...base, outcome: "closed", state: "closed" };
 	return {
 		...base,
@@ -219,8 +231,13 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 	}));
 	const totalCount = planned.length;
 
+	for (const p of planned) {
+		const missingSession = remoteSessionError(p.entry, p.condition);
+		if (missingSession) return { ok: false, error: missingSession };
+	}
+	// Only a local pane that waits by session needs the local one; remote panes wait in their own.
 	let sessionId = request.sessionId;
-	if (!sessionId && planned.some((p) => needsSession(p.entry, p.condition))) {
+	if (!sessionId && planned.some((p) => p.entry.host === undefined && needsSession(p.entry, p.condition))) {
 		const resolved = await deps.resolveSessionId();
 		if (signal?.aborted) return { ok: false, error: MULTI_WAIT_ABORTED };
 		if (!resolved) return { ok: false, error: "Unable to resolve current Rex session for REX_BLOCK." };
@@ -250,7 +267,7 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 			planned.map(async (p, i) => {
 				let result: PaneWaitResult;
 				try {
-					result = await runWaitCondition(deps, sessionId, p.entry, {
+					result = await runWaitCondition(deps, waitSessionFor(p.entry, sessionId), p.entry, {
 						condition: p.condition,
 						timeoutSeconds: request.timeoutSeconds,
 						timers,
@@ -269,10 +286,10 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 				// This pane's wait is over for good: record it and stop suppressing its events now.
 				let handled = false;
 				if (!p.alreadyExited) {
-					applyWaitResult(deps, p.entry.blockId, result, timers.nowMs);
+					applyWaitResult(deps, p.entry.blockId, result, timers.nowMs, { host: p.entry.host });
 					handled = waitHandledExit(result);
 				}
-				recordMatchCursor(deps, p.entry.blockId, result);
+				recordMatchCursor(deps, p.entry.blockId, result, { host: p.entry.host });
 				release(i, handled);
 				if (returnWhen === "any") fanInAbort.abort();
 			}),

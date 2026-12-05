@@ -234,4 +234,32 @@ describe("rex-context v2", () => {
 		// Only one pair of markers exists despite injected marker text in labels
 		expect(block.split(REX_CONTEXT_END_MARKER).length - 1).toBe(1);
 	});
+
+	test("lists a local sibling that shares its block ID with a tracked remote pane, but not one a local pane tracks", () => {
+		const reg = createPaneRegistry("block:self");
+		reg.addOwned({
+			blockId: "block:01a2-dup111",
+			label: "remote-train",
+			placement: "window",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			createdAt: 1,
+		});
+		reg.addOwned({ blockId: "block:01a2-own222", label: "dev", placement: "split-right", createdAt: 2 });
+
+		const block = buildRexContextBlock({
+			rexBlock: "block:self",
+			sessionId: "session:s1",
+			panes: reg.list(),
+			topology: {
+				siblingPanes: [
+					{ blockId: "block:01a2-dup111", label: "local-logs" },
+					{ blockId: "block:01a2-own222", label: "dev" },
+				],
+			},
+		});
+
+		expect(block.split("\n")).toContain("- remote-train [dup111] (owned, rw, running, host=gpu-box)");
+		expect(block.split("\n")).toContain("Other panes in session (attach via /rex watch <id>): local-logs [dup111]");
+	});
 });

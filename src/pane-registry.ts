@@ -2,11 +2,16 @@ import { isValidPaneSpawnPlacement, type PaneSpawnPlacement } from "./config.ts"
 import {
 	REX_TERMINAL_CREATOR,
 	asRecord,
+	isValidRexBlock,
+	isValidRexHost,
+	normalizeRexHost,
+	sameRexHost,
 	type RexBlockInfo,
 	type RexClient,
 	type RexForegroundProcess,
 	type RexListeningPort,
 	type RexProgramStatus,
+	type RexServerScope,
 } from "./rex.ts";
 import { describeProgramStatus, formatProgramState, normalizeProgramState } from "./program-status.ts";
 import type { PaneReadCursor } from "./pane-output.ts";
@@ -31,6 +36,17 @@ const INTERACTIVE_SHELLS: Readonly<Record<string, true>> = {
 	pwsh: true,
 	login: true,
 };
+
+/** Where a pane lives: the Rex host it runs on, absent for a pane in the local session. */
+export type PaneHostScope = { readonly host?: string };
+
+/**
+ * The key a pane is tracked under. Block IDs are only unique within one Rex server, so a pane is
+ * identified by its host together with its block ID; hosts compare without regard to case.
+ */
+export function paneKey(blockId: string, host?: string): string {
+	return `${normalizeRexHost(host)}\0${blockId}`;
+}
 
 export type PaneRole = "owned" | "watched";
 export type PanePlacement = PaneSpawnPlacement | "existing";
@@ -70,6 +86,10 @@ export interface PaneEntry {
 	readonly placement: PanePlacement;
 	readonly command?: readonly string[];
 	readonly cwd?: string;
+	/** Rex host the pane runs on; absent for panes in the local OMP session. */
+	readonly host?: string;
+	/** Session on `host` that holds the pane; only ever set together with `host`. */
+	readonly sessionId?: string;
 	readonly createdAt: number;
 	readonly state: "running" | "exited";
 	readonly lastExit?: PaneExitInfo;
@@ -93,6 +113,9 @@ export interface PersistedPaneItemV1 {
 	readonly placement: PanePlacement;
 	readonly command?: readonly string[];
 	readonly cwd?: string;
+	/** Remote panes only; local panes omit both so their persisted shape never changes. */
+	readonly host?: string;
+	readonly sessionId?: string;
 	readonly createdAt: number;
 }
 
@@ -115,6 +138,9 @@ export interface AddOwnedPaneInput {
 	readonly workerMode?: WorkerMode;
 	readonly command?: readonly string[];
 	readonly cwd?: string;
+	/** Where a remote pane lives; `sessionId` only counts together with `host`. */
+	readonly host?: string;
+	readonly sessionId?: string;
 	readonly wakeOnFail?: boolean;
 	readonly createdAt: number;
 }
@@ -125,34 +151,51 @@ export interface UpsertWatchedPaneInput {
 	readonly writable?: boolean;
 	readonly wakeOnFail?: boolean;
 	readonly cwd?: string;
+	/** Where a remote pane lives; `sessionId` only counts together with `host`. */
+	readonly host?: string;
+	readonly sessionId?: string;
 	readonly createdAt: number;
 }
 
 export interface ReconcileResult {
 	readonly restored: string[];
 	readonly pruned: string[];
+	/**
+	 * Persisted panes of remote hosts. A local reconcile can say nothing about them, so it neither
+	 * restores nor prunes them; hand them to `reconcileRemoteGroup` once their host answers.
+	 */
+	readonly pendingRemote: readonly PersistedPaneItemV1[];
 }
 
 export interface PaneRegistry {
 	list(): readonly PaneEntry[];
-	get(blockId: string): PaneEntry | undefined;
-	has(blockId: string): boolean;
+	/**
+	 * Panes are found by block ID and host together, since IDs are only unique within one Rex server. With
+	 * a `scope`, exactly the pane of that host (no host: the local session). Without one, the local pane with
+	 * that ID, else the only pane with it on any host; panes of several remote hosts that share the ID are
+	 * ambiguous, so none is found. Every method that takes a block ID follows this rule.
+	 */
+	get(blockId: string, scope?: PaneHostScope): PaneEntry | undefined;
+	has(blockId: string, scope?: PaneHostScope): boolean;
 	liveCount(): number;
 	addOwned(input: AddOwnedPaneInput): PaneEntry;
+	/** Without `input.host`, a re-watch finds its pane as `get` does and keeps it where it lives. */
 	upsertWatched(input: UpsertWatchedPaneInput): PaneEntry;
-	remove(blockId: string): PaneEntry | undefined;
-	recordClosed(blockId: string, at: number): PaneEntry | undefined;
+	remove(blockId: string, scope?: PaneHostScope): PaneEntry | undefined;
+	recordClosed(blockId: string, at: number, scope?: PaneHostScope): PaneEntry | undefined;
 	clear(): void;
+	/** Resolves across every tracked pane; a target that several panes answer to, on different hosts too, is ambiguous. */
 	resolveTarget(target: string): TargetResolution;
-	canRead(blockId: string): boolean;
-	canWrite(blockId: string): boolean;
-	canClose(blockId: string): boolean;
-	recordExit(blockId: string, exit: PaneExitInfo): PaneEventRecord | null;
-	hydrateExit(blockId: string, exit: PaneExitInfo): void;
+	canRead(blockId: string, scope?: PaneHostScope): boolean;
+	canWrite(blockId: string, scope?: PaneHostScope): boolean;
+	canClose(blockId: string, scope?: PaneHostScope): boolean;
+	recordExit(blockId: string, exit: PaneExitInfo, scope?: PaneHostScope): PaneEventRecord | null;
+	hydrateExit(blockId: string, exit: PaneExitInfo, scope?: PaneHostScope): void;
 	recordForeground(
 		blockId: string,
 		foreground: RexForegroundProcess | null,
 		at: number,
+		scope?: PaneHostScope,
 	): PaneEventRecord | null;
 	/** Records the root status record; callers drop child records (see RexSessionEvent.root). */
 	recordProgramStatus(
@@ -160,17 +203,35 @@ export interface PaneRegistry {
 		status: RexProgramStatus | null,
 		at: number,
 		options?: { readonly suppressUnread?: boolean },
+		scope?: PaneHostScope,
 	): PaneEventRecord | null;
-	recordDispatched(blockId: string, at: number): void;
-	recordPorts(blockId: string, ports: readonly RexListeningPort[]): void;
-	recordReadCursor(blockId: string, cursor: PaneReadCursor): void;
+	recordDispatched(blockId: string, at: number, scope?: PaneHostScope): void;
+	recordPorts(blockId: string, ports: readonly RexListeningPort[], scope?: PaneHostScope): void;
+	recordReadCursor(blockId: string, cursor: PaneReadCursor, scope?: PaneHostScope): void;
 	drainUnreadEvents(): readonly DrainedPaneEvent[];
 	toPersistedEntry(sessionId: string): PersistedPanesEntryV1;
+	/**
+	 * Restores and prunes the persisted panes of the local session. Remote panes are neither
+	 * restored nor pruned here: they come back in `pendingRemote` for `reconcileRemoteGroup`.
+	 * Without `preserveExisting` the whole registry is replaced, remote entries included.
+	 */
 	reconcileFromPersisted(
 		persisted: PersistedPanesEntryV1,
 		liveBlocks: readonly RexBlockInfo[],
 		options?: { readonly preserveExisting?: boolean },
 	): ReconcileResult;
+	/**
+	 * Restores and prunes the persisted panes of one remote `(host, sessionId)` against the blocks
+	 * that session lists. Items of other hosts or sessions are ignored; without `preserveExisting`
+	 * the entries tracked for that group are replaced, and nobody else's are touched.
+	 */
+	reconcileRemoteGroup(
+		items: readonly PersistedPaneItemV1[],
+		host: string,
+		sessionId: string,
+		liveBlocks: readonly RexBlockInfo[],
+		options?: { readonly preserveExisting?: boolean },
+	): { readonly restored: string[]; readonly pruned: string[] };
 }
 export function shortBlockId(blockId: string): string {
 	const cleaned = blockId.replace(/^block:/, "");
@@ -180,6 +241,8 @@ export function shortBlockId(blockId: string): string {
 export function formatPaneRef(label: string, blockId: string): string {
 	return `"${label}" [${shortBlockId(blockId)}]`;
 }
+
+const MAX_HOST_DISPLAY_CHARS = 128;
 
 export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
 	const roleTag =
@@ -197,7 +260,9 @@ export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
 		entry.ports.length > 0
 			? `, ports: ${entry.ports.map((p) => `${p.address}:${p.port}`).join(", ")}`
 			: "";
-	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${roleTag}, ${mode}${wake}, ${state}${statusTag}${ports})`;
+	const hostTag =
+		entry.host !== undefined ? `, host=${sanitizeSingleLine(entry.host, MAX_HOST_DISPLAY_CHARS)}` : "";
+	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${roleTag}, ${mode}${wake}, ${state}${statusTag}${ports}${hostTag})`;
 }
 
 export function getUntrackedSiblingTerminals(
@@ -205,18 +270,43 @@ export function getUntrackedSiblingTerminals(
 	selfBlockId: string | null,
 	registry: PaneRegistry,
 ): RexBlockInfo[] {
-	return blocks.filter(
-		(b) =>
-			b.blockId !== selfBlockId &&
-			!registry.has(b.blockId) &&
-			b.creatorName === REX_TERMINAL_CREATOR,
-	);
+	return blocks.filter((b) => {
+		// `blocks` are the local session's: a pane tracked on another host that happens to share an ID does not
+		// make the local block tracked.
+		const trackedLocally = registry.has(b.blockId, { host: undefined });
+		return b.blockId !== selfBlockId && !trackedLocally && b.creatorName === REX_TERMINAL_CREATOR;
+	});
 }
 
 export function formatSiblingTerminalSummary(block: RexBlockInfo, indent = ""): string {
 	return `${indent}- ${block.label || "(unlabeled)"} [${shortBlockId(block.blockId)}] (${block.blockId})`;
 }
-export function resolveBlockTarget<T extends { readonly blockId: string; readonly label: string }>(
+
+function ambiguousTarget<T extends { readonly blockId: string; readonly label: string; readonly host?: string }>(
+	trimmed: string,
+	matches: readonly T[],
+): { readonly ok: false; readonly reason: "ambiguous"; readonly error: string } {
+	const sharedId = new Set(matches.map((item) => item.blockId)).size < matches.length;
+	const showHosts = matches.some((item) => item.host !== undefined);
+	const desc = matches
+		.map((item) => {
+			const where = !showHosts
+				? ""
+				: item.host !== undefined
+					? ` on ${sanitizeSingleLine(item.host, MAX_HOST_DISPLAY_CHARS)}`
+					: " (local)";
+			return `${item.label || "(unlabeled)"} [${shortBlockId(item.blockId)}]${where}`;
+		})
+		.join(", ");
+	const hint = sharedId
+		? "Block IDs are only unique within one Rex host: use a pane label that only one of them has."
+		: "Use full block ID or short ID.";
+	return { ok: false, reason: "ambiguous", error: `Target "${trimmed}" is ambiguous (matches: ${desc}). ${hint}` };
+}
+
+export function resolveBlockTarget<
+	T extends { readonly blockId: string; readonly label: string; readonly host?: string },
+>(
 	target: string,
 	items: readonly T[],
 	notFoundError: (trimmed: string) => string,
@@ -230,8 +320,10 @@ export function resolveBlockTarget<T extends { readonly blockId: string; readonl
 		return { ok: false, reason: "empty", error: "Target pane identifier is required." };
 	}
 
-	const exact = items.find((item) => item.blockId === trimmed);
-	if (exact) return { ok: true, item: exact };
+	// Items of different hosts may share a block ID, so a match is identified by host and block together.
+	const exact = items.filter((item) => item.blockId === trimmed);
+	if (exact.length === 1) return { ok: true, item: exact[0]! };
+	if (exact.length > 1) return ambiguousTarget(trimmed, exact);
 
 	const lower = trimmed.toLowerCase();
 	const labelMatches = items.filter((item) => item.label.toLowerCase() === lower);
@@ -241,24 +333,20 @@ export function resolveBlockTarget<T extends { readonly blockId: string; readonl
 			: [];
 
 	const combined = new Map<string, T>();
-	for (const item of labelMatches) combined.set(item.blockId, item);
-	for (const item of suffixMatches) combined.set(item.blockId, item);
+	for (const item of labelMatches) combined.set(paneKey(item.blockId, item.host), item);
+	for (const item of suffixMatches) combined.set(paneKey(item.blockId, item.host), item);
 
 	if (combined.size === 1) {
 		return { ok: true, item: combined.values().next().value! };
 	}
-	if (combined.size > 1) {
-		const desc = [...combined.values()]
-			.map((item) => `${item.label || "(unlabeled)"} [${shortBlockId(item.blockId)}]`)
-			.join(", ");
-		return {
-			ok: false,
-			reason: "ambiguous",
-			error: `Target "${trimmed}" is ambiguous (matches: ${desc}). Use full block ID or short ID.`,
-		};
-	}
+	if (combined.size > 1) return ambiguousTarget(trimmed, [...combined.values()]);
 
 	return { ok: false, reason: "not_found", error: notFoundError(trimmed) };
+}
+
+/** The `-S` scope that routes Rex calls for a pane to its host; absent for panes in the local session. */
+export function paneServerScope(entry: Pick<PaneEntry, "host"> | undefined): RexServerScope | undefined {
+	return entry?.host !== undefined ? { server: entry.host } : undefined;
 }
 
 export async function refreshPaneMetadata(
@@ -267,18 +355,25 @@ export async function refreshPaneMetadata(
 	blockId: string,
 	at: number,
 	signal?: AbortSignal,
+	scope?: PaneHostScope,
 ): Promise<void> {
+	const entry = registry.get(blockId, scope);
+	// A tracked pane says where it lives; for a block the registry does not know, the caller's scope does.
+	const where: PaneHostScope = entry !== undefined ? { host: entry.host } : (scope ?? {});
+	const server = paneServerScope(where);
 	const [procRes, portsRes] = await Promise.all([
-		rex.queryBlockProcess(blockId, signal),
-		rex.queryBlockPorts(blockId, signal),
+		rex.queryBlockProcess(blockId, signal, server),
+		rex.queryBlockPorts(blockId, signal, server),
 	]);
+	// The caller gave up while the host was answering: its answers describe a moment it no longer cares about.
+	if (signal?.aborted) return;
 	if (procRes.ok) {
-		registry.recordForeground(blockId, procRes.foreground, at);
+		registry.recordForeground(blockId, procRes.foreground, at, where);
 		if (procRes.lastExit && procRes.foreground === null) {
-			registry.hydrateExit(blockId, { ...procRes.lastExit, at });
+			registry.hydrateExit(blockId, { ...procRes.lastExit, at }, where);
 		}
 	}
-	if (portsRes.ok) registry.recordPorts(blockId, portsRes.ports);
+	if (portsRes.ok) registry.recordPorts(blockId, portsRes.ports, where);
 }
 
 function isInteractiveShellName(name: string): boolean {
@@ -295,14 +390,74 @@ function appendBoundedEvent(
 	return next.slice(next.length - MAX_UNREAD_EVENTS_PER_PANE);
 }
 
+/** `host`/`sessionId` of a remote pane. Local panes carry neither, so their persisted shape never changes. */
+function remoteLocation(
+	host: string | undefined,
+	sessionId: string | undefined,
+): { readonly host?: string; readonly sessionId?: string } {
+	if (host === undefined) return {};
+	return sessionId === undefined ? { host } : { host, sessionId };
+}
+
+/** The entry a persisted pane comes back as: running again, with fresh runtime state. */
+function restoredEntry(item: PersistedPaneItemV1, live: RexBlockInfo): PaneEntry {
+	return {
+		blockId: item.blockId,
+		label: live.label || item.label || shortBlockId(item.blockId),
+		role: item.role,
+		...(item.role === "owned" && isValidWorkerMode(item.workerMode)
+			? { workerMode: item.workerMode }
+			: {}),
+		writable: item.role === "owned" ? true : item.writable,
+		wakeOnFail: item.wakeOnFail,
+		placement: item.placement,
+		...(item.command ? { command: [...item.command] } : {}),
+		...(item.cwd ? { cwd: item.cwd } : {}),
+		...remoteLocation(item.host, item.sessionId),
+		createdAt: item.createdAt,
+		state: "running",
+		ports: [],
+		unreadEvents: [],
+	};
+}
+
 export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
+	/** Tracked panes by `paneKey` (host and block ID), in the order they were added. */
 	const entries = new Map<string, PaneEntry>();
 	let orphanedEvents: DrainedPaneEvent[] = [];
 
-	function assertNotSelf(blockId: string): void {
-		if (selfBlockId && blockId === selfBlockId) {
+	/** Whether a pane is the OMP pane itself: only a pane of the local session can be, as another host's block may share its ID. */
+	function isSelfPane(blockId: string, host: string | undefined): boolean {
+		return host === undefined && Boolean(selfBlockId) && blockId === selfBlockId;
+	}
+
+	function assertNotSelf(blockId: string, host: string | undefined): void {
+		if (isSelfPane(blockId, host)) {
 			throw new Error(`Refusing to track self pane (${selfBlockId})`);
 		}
+	}
+
+	/**
+	 * The pane `blockId` names under `scope`: exactly that host's pane when a scope is given (no host: the local
+	 * session), else the local pane, else the only pane with that ID on any host. Panes of several remote hosts
+	 * that share the ID cannot be told apart without a host, so none is found.
+	 */
+	function find(blockId: string, scope?: PaneHostScope): PaneEntry | undefined {
+		if (scope !== undefined) return entries.get(paneKey(blockId, scope.host));
+		const local = entries.get(paneKey(blockId));
+		if (local !== undefined) return local;
+		let only: PaneEntry | undefined;
+		for (const entry of entries.values()) {
+			if (entry.blockId !== blockId) continue;
+			if (only !== undefined) return undefined;
+			only = entry;
+		}
+		return only;
+	}
+
+	/** Swaps a tracked pane for its updated self; the pane keeps its place and key. */
+	function replace(prev: PaneEntry, next: PaneEntry): void {
+		entries.set(paneKey(prev.blockId, prev.host), next);
 	}
 
 	function pushOrphaned(items: readonly DrainedPaneEvent[]): void {
@@ -312,17 +467,47 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			orphanedEvents = orphanedEvents.slice(orphanedEvents.length - MAX_ORPHANED_EVENTS);
 		}
 	}
+
+	/** Restores persisted panes that `liveBlocks` still lists and reports the rest as pruned. */
+	function reconcileItems(
+		items: readonly PersistedPaneItemV1[],
+		liveBlocks: readonly RexBlockInfo[],
+		preserveExisting: boolean,
+	): { readonly restored: string[]; readonly pruned: string[] } {
+		const liveMap = new Map<string, RexBlockInfo>(liveBlocks.map((b) => [b.blockId, b]));
+		const restored: string[] = [];
+		const pruned: string[] = [];
+		for (const item of items) {
+			if (isSelfPane(item.blockId, item.host)) {
+				pruned.push(item.blockId);
+				continue;
+			}
+			const live = liveMap.get(item.blockId);
+			if (!live) {
+				pruned.push(item.blockId);
+				continue;
+			}
+			const key = paneKey(item.blockId, item.host);
+			if (preserveExisting && entries.has(key)) {
+				continue;
+			}
+			entries.set(key, restoredEntry(item, live));
+			restored.push(item.blockId);
+		}
+		return { restored, pruned };
+	}
+
 	return {
 		list(): readonly PaneEntry[] {
 			return [...entries.values()];
 		},
 
-		get(blockId: string): PaneEntry | undefined {
-			return entries.get(blockId);
+		get(blockId: string, scope?: PaneHostScope): PaneEntry | undefined {
+			return find(blockId, scope);
 		},
 
-		has(blockId: string): boolean {
-			return entries.has(blockId);
+		has(blockId: string, scope?: PaneHostScope): boolean {
+			return find(blockId, scope) !== undefined;
 		},
 
 		liveCount(): number {
@@ -330,7 +515,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		},
 
 		addOwned(input: AddOwnedPaneInput): PaneEntry {
-			assertNotSelf(input.blockId);
+			assertNotSelf(input.blockId, input.host);
 			const entry: PaneEntry = {
 				blockId: input.blockId,
 				label: input.label,
@@ -341,25 +526,27 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				placement: input.placement,
 				...(input.command ? { command: [...input.command] } : {}),
 				...(input.cwd ? { cwd: input.cwd } : {}),
+				...remoteLocation(input.host, input.sessionId),
 				createdAt: input.createdAt,
 				state: "running",
 				ports: [],
 				unreadEvents: [],
 			};
-			entries.set(input.blockId, entry);
+			entries.set(paneKey(entry.blockId, entry.host), entry);
 			return entry;
 		},
 
 		upsertWatched(input: UpsertWatchedPaneInput): PaneEntry {
-			assertNotSelf(input.blockId);
-			const prev = entries.get(input.blockId);
+			const prev = find(input.blockId, input.host !== undefined ? { host: input.host } : undefined);
+			// A re-watch that names no host keeps the pane it finds where it lives, so that is where this pane lives.
+			assertNotSelf(input.blockId, input.host ?? prev?.host);
 			if (prev && prev.role === "owned") {
 				const updated: PaneEntry = {
 					...prev,
 					label: input.label || prev.label,
 					wakeOnFail: input.wakeOnFail ?? prev.wakeOnFail,
 				};
-				entries.set(input.blockId, updated);
+				replace(prev, updated);
 				return updated;
 			}
 			const entry: PaneEntry = {
@@ -370,6 +557,9 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				wakeOnFail: input.wakeOnFail ?? prev?.wakeOnFail ?? false,
 				placement: "existing",
 				...(input.cwd ?? prev?.cwd ? { cwd: input.cwd ?? prev?.cwd } : {}),
+				...(input.host !== undefined
+					? remoteLocation(input.host, input.sessionId)
+					: remoteLocation(prev?.host, prev?.sessionId)),
 				createdAt: prev?.createdAt ?? input.createdAt,
 				state: prev?.state ?? "running",
 				lastExit: prev?.lastExit,
@@ -381,20 +571,20 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				unreadEvents: prev?.unreadEvents ?? [],
 				...(prev?.readCursor ? { readCursor: prev.readCursor } : {}),
 			};
-			entries.set(input.blockId, entry);
+			entries.set(paneKey(entry.blockId, entry.host), entry);
 			return entry;
 		},
 
-		remove(blockId: string): PaneEntry | undefined {
-			const prev = entries.get(blockId);
-			entries.delete(blockId);
+		remove(blockId: string, scope?: PaneHostScope): PaneEntry | undefined {
+			const prev = find(blockId, scope);
+			if (prev) entries.delete(paneKey(prev.blockId, prev.host));
 			return prev;
 		},
 
-		recordClosed(blockId: string, at: number): PaneEntry | undefined {
-			const prev = entries.get(blockId);
+		recordClosed(blockId: string, at: number, scope?: PaneHostScope): PaneEntry | undefined {
+			const prev = find(blockId, scope);
 			if (!prev) return undefined;
-			entries.delete(blockId);
+			entries.delete(paneKey(prev.blockId, prev.host));
 			const carried: DrainedPaneEvent[] = prev.unreadEvents.map((event) => ({
 				blockId,
 				label: prev.label,
@@ -428,25 +618,23 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			return res.ok ? { ok: true, entry: res.item } : res;
 		},
 
-		canRead(blockId: string): boolean {
-			if (selfBlockId && blockId === selfBlockId) return false;
-			return entries.has(blockId);
+		canRead(blockId: string, scope?: PaneHostScope): boolean {
+			const entry = find(blockId, scope);
+			return entry !== undefined && !isSelfPane(blockId, entry.host);
 		},
 
-		canWrite(blockId: string): boolean {
-			if (selfBlockId && blockId === selfBlockId) return false;
-			const entry = entries.get(blockId);
-			return Boolean(entry && entry.writable);
+		canWrite(blockId: string, scope?: PaneHostScope): boolean {
+			const entry = find(blockId, scope);
+			return entry !== undefined && !isSelfPane(blockId, entry.host) && entry.writable;
 		},
 
-		canClose(blockId: string): boolean {
-			if (selfBlockId && blockId === selfBlockId) return false;
-			const entry = entries.get(blockId);
-			return Boolean(entry && entry.role === "owned");
+		canClose(blockId: string, scope?: PaneHostScope): boolean {
+			const entry = find(blockId, scope);
+			return entry !== undefined && !isSelfPane(blockId, entry.host) && entry.role === "owned";
 		},
 
-		recordExit(blockId: string, exit: PaneExitInfo): PaneEventRecord | null {
-			const prev = entries.get(blockId);
+		recordExit(blockId: string, exit: PaneExitInfo, scope?: PaneHostScope): PaneEventRecord | null {
+			const prev = find(blockId, scope);
 			if (!prev) return null;
 			const detail = exit.error ? ` (${exit.error})` : "";
 			const event: PaneEventRecord = {
@@ -454,7 +642,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				kind: "exited",
 				summary: `${prev.label} [${shortBlockId(blockId)}] exited with code ${exit.exitCode}${detail}`,
 			};
-			entries.set(blockId, {
+			replace(prev, {
 				...prev,
 				state: "exited",
 				lastExit: exit,
@@ -464,10 +652,10 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			return event;
 		},
 
-		hydrateExit(blockId: string, exit: PaneExitInfo): void {
-			const prev = entries.get(blockId);
+		hydrateExit(blockId: string, exit: PaneExitInfo, scope?: PaneHostScope): void {
+			const prev = find(blockId, scope);
 			if (!prev || prev.state === "exited") return;
-			entries.set(blockId, {
+			replace(prev, {
 				...prev,
 				state: "exited",
 				lastExit: exit,
@@ -479,8 +667,9 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			blockId: string,
 			foreground: RexForegroundProcess | null,
 			at: number,
+			scope?: PaneHostScope,
 		): PaneEventRecord | null {
-			const prev = entries.get(blockId);
+			const prev = find(blockId, scope);
 			if (!prev) return null;
 			const prevFg = prev.foreground ?? null;
 			let event: PaneEventRecord | null = null;
@@ -493,7 +682,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 					summary: `${prevFg.name} finished in ${prev.label} [${shortBlockId(blockId)}]`,
 				};
 			}
-			entries.set(blockId, {
+			replace(prev, {
 				...prev,
 				foreground,
 				...(foreground?.cwd ? { cwd: foreground.cwd } : {}),
@@ -507,8 +696,9 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			status: RexProgramStatus | null,
 			at: number,
 			options?: { readonly suppressUnread?: boolean },
+			scope?: PaneHostScope,
 		): PaneEventRecord | null {
-			const prev = entries.get(blockId);
+			const prev = find(blockId, scope);
 			if (!prev) return null;
 			const prevState = prev.programStatus
 				? normalizeProgramState(prev.programStatus.state)
@@ -526,7 +716,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 					summary: `${prev.label} [${shortBlockId(blockId)}] status=${describeProgramStatus(status)}`,
 				};
 			}
-			entries.set(blockId, {
+			replace(prev, {
 				...prev,
 				programStatus: status,
 				unreadEvents:
@@ -537,37 +727,37 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			return event;
 		},
 
-		recordDispatched(blockId: string, at: number): void {
-			const prev = entries.get(blockId);
+		recordDispatched(blockId: string, at: number, scope?: PaneHostScope): void {
+			const prev = find(blockId, scope);
 			if (!prev) return;
-			entries.set(blockId, {
+			replace(prev, {
 				...prev,
 				lastDispatchedAt: at,
 				lastDispatchedStatusAt: prev.programStatus?.updatedAt,
 			});
 		},
 
-		recordPorts(blockId: string, ports: readonly RexListeningPort[]): void {
-			const prev = entries.get(blockId);
+		recordPorts(blockId: string, ports: readonly RexListeningPort[], scope?: PaneHostScope): void {
+			const prev = find(blockId, scope);
 			if (!prev) return;
-			entries.set(blockId, { ...prev, ports: [...ports] });
+			replace(prev, { ...prev, ports: [...ports] });
 		},
 
-		recordReadCursor(blockId: string, cursor: PaneReadCursor): void {
-			const prev = entries.get(blockId);
+		recordReadCursor(blockId: string, cursor: PaneReadCursor, scope?: PaneHostScope): void {
+			const prev = find(blockId, scope);
 			if (!prev) return;
-			entries.set(blockId, { ...prev, readCursor: cursor });
+			replace(prev, { ...prev, readCursor: cursor });
 		},
 
 		drainUnreadEvents(): readonly DrainedPaneEvent[] {
 			const drained: DrainedPaneEvent[] = orphanedEvents;
 			orphanedEvents = [];
-			for (const [id, entry] of entries.entries()) {
+			for (const [key, entry] of entries.entries()) {
 				if (entry.unreadEvents.length === 0) continue;
 				for (const event of entry.unreadEvents) {
-					drained.push({ blockId: id, label: entry.label, event });
+					drained.push({ blockId: entry.blockId, label: entry.label, event });
 				}
-				entries.set(id, { ...entry, unreadEvents: [] });
+				entries.set(key, { ...entry, unreadEvents: [] });
 			}
 			drained.sort((a, b) => a.event.at - b.event.at);
 			return drained;
@@ -588,6 +778,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 					placement: entry.placement,
 					...(entry.command ? { command: [...entry.command] } : {}),
 					...(entry.cwd ? { cwd: entry.cwd } : {}),
+					...remoteLocation(entry.host, entry.sessionId),
 					createdAt: entry.createdAt,
 				});
 			}
@@ -599,49 +790,48 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			liveBlocks: readonly RexBlockInfo[],
 			options?: { readonly preserveExisting?: boolean },
 		): ReconcileResult {
-			const liveMap = new Map<string, RexBlockInfo>(liveBlocks.map((b) => [b.blockId, b]));
-			if (!options?.preserveExisting) {
+			const preserveExisting = options?.preserveExisting === true;
+			if (!preserveExisting) {
 				entries.clear();
 				orphanedEvents = [];
 			}
-			const restored: string[] = [];
-			const pruned: string[] = [];
-
+			const local: PersistedPaneItemV1[] = [];
+			const pendingRemote: PersistedPaneItemV1[] = [];
 			for (const item of persisted.panes) {
-				if (selfBlockId && item.blockId === selfBlockId) {
-					pruned.push(item.blockId);
-					continue;
-				}
-				const live = liveMap.get(item.blockId);
-				if (!live) {
-					pruned.push(item.blockId);
-					continue;
-				}
-				if (options?.preserveExisting && entries.has(item.blockId)) {
-					continue;
-				}
-				entries.set(item.blockId, {
-					blockId: item.blockId,
-					label: live.label || item.label || shortBlockId(item.blockId),
-					role: item.role,
-					...(item.role === "owned" && isValidWorkerMode(item.workerMode)
-						? { workerMode: item.workerMode }
-						: {}),
-					writable: item.role === "owned" ? true : item.writable,
-					wakeOnFail: item.wakeOnFail,
-					placement: item.placement,
-					...(item.command ? { command: [...item.command] } : {}),
-					...(item.cwd ? { cwd: item.cwd } : {}),
-					createdAt: item.createdAt,
-					state: "running",
-					ports: [],
-					unreadEvents: [],
-				});
-				restored.push(item.blockId);
+				if (item.host === undefined) local.push(item);
+				else if (item.sessionId !== undefined) pendingRemote.push(item);
 			}
-			return { restored, pruned };
+			return { ...reconcileItems(local, liveBlocks, preserveExisting), pendingRemote };
+		},
+
+		reconcileRemoteGroup(
+			items: readonly PersistedPaneItemV1[],
+			host: string,
+			sessionId: string,
+			liveBlocks: readonly RexBlockInfo[],
+			options?: { readonly preserveExisting?: boolean },
+		): { readonly restored: string[]; readonly pruned: string[] } {
+			const preserveExisting = options?.preserveExisting === true;
+			if (!preserveExisting) {
+				for (const [key, entry] of entries) {
+					if (sameRexHost(entry.host, host) && entry.sessionId === sessionId) entries.delete(key);
+				}
+			}
+			const group = items.filter((item) => sameRexHost(item.host, host) && item.sessionId === sessionId);
+			return reconcileItems(group, liveBlocks, preserveExisting);
 		},
 	};
+}
+
+/** Where a persisted pane lives: a valid host with its session, or neither. Anything else is corrupt. */
+function parsePersistedLocation(
+	rec: Record<string, unknown>,
+): { readonly host?: string; readonly sessionId?: string } | null {
+	if (rec.host === undefined && rec.sessionId === undefined) return {};
+	if (isValidRexHost(rec.host) && typeof rec.sessionId === "string" && isValidRexBlock(rec.sessionId)) {
+		return { host: rec.host, sessionId: rec.sessionId };
+	}
+	return null;
 }
 
 function parsePersistedPaneItem(raw: unknown): PersistedPaneItemV1 | null {
@@ -649,6 +839,8 @@ function parsePersistedPaneItem(raw: unknown): PersistedPaneItemV1 | null {
 	if (!rec) return null;
 	if (typeof rec.blockId !== "string" || rec.blockId.length === 0) return null;
 	if (rec.role !== "owned" && rec.role !== "watched") return null;
+	const location = parsePersistedLocation(rec);
+	if (!location) return null;
 	const placement: PanePlacement =
 		rec.placement === "existing" || isValidPaneSpawnPlacement(rec.placement)
 			? rec.placement
@@ -665,6 +857,7 @@ function parsePersistedPaneItem(raw: unknown): PersistedPaneItemV1 | null {
 		placement,
 		...(Array.isArray(rec.command) ? { command: rec.command.map(String) } : {}),
 		...(typeof rec.cwd === "string" ? { cwd: rec.cwd } : {}),
+		...location,
 		createdAt: typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0,
 	};
 }

@@ -8,14 +8,19 @@ import {
 	detectRuleDrift,
 	generateRexRuleLua,
 	isValidRexBlock,
+	isValidRexHost,
+	normalizeRexHost,
+	parseListeningPorts,
 	parseResumeRecords,
 	parseRexConfigCheck,
 	resolveOmpBinPath,
 	OMP_TRUST_ENV_VARS,
 	resolveOmpSessionsDir,
+	sameRexHost,
 	supportsResumeEnvRules,
 	supportsSpawnEnv,
 	writeRexLuaFileAtomic,
+	withServerArgs,
 	writeRexRuleFile,
 } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
@@ -469,5 +474,786 @@ describe("writeRexLuaFileAtomic", () => {
 		expect(() => writeRexLuaFileAtomic(link, "-- new\n")).toThrow(/symlink/);
 		expect(fs.readFileSync(target, "utf8")).toBe("-- original\n");
 		expect(fs.readdirSync(dir).sort()).toEqual(["omp.lua", "target.lua"]);
+	});
+});
+
+describe("isValidRexHost", () => {
+	test("accepts labels and server addresses", () => {
+		for (const ok of ["studio", "gpu-box", "build.example.com:7777", "10.0.0.5", "a".repeat(128)]) {
+			expect(isValidRexHost(ok)).toBe(true);
+		}
+	});
+
+	test("rejects empty, flag-like, whitespace, control and oversized values", () => {
+		for (const bad of [
+			"",
+			"-S",
+			"--server",
+			"a b",
+			"a\tb",
+			"a\nb",
+			"a\0b",
+			"a\x7fb",
+			"a\x85b",
+			"a".repeat(129),
+			undefined,
+			null,
+			42,
+		]) {
+			expect(isValidRexHost(bad)).toBe(false);
+		}
+	});
+});
+
+describe("withServerArgs", () => {
+	test("returns args untouched without a server and prepends -S with one", () => {
+		expect(withServerArgs(["ls"])).toEqual({ ok: true, args: ["ls"] });
+		expect(withServerArgs(["ls"], "studio")).toEqual({ ok: true, args: ["-S", "studio", "ls"] });
+	});
+
+	test("refuses invalid servers", () => {
+		expect(withServerArgs(["ls"], "-x")).toEqual({ ok: false, error: "invalid_rex_host" });
+		expect(withServerArgs(["ls"], "")).toEqual({ ok: false, error: "invalid_rex_host" });
+	});
+});
+
+describe("normalizeRexHost and sameRexHost", () => {
+	test("normalizing lowercases a host and maps an absent host to the local (empty) one", () => {
+		expect(normalizeRexHost("GPU-Box")).toBe("gpu-box");
+		expect(normalizeRexHost("Build.Example.com:7777")).toBe("build.example.com:7777");
+		expect(normalizeRexHost(undefined)).toBe("");
+		expect(normalizeRexHost()).toBe("");
+	});
+
+	test("hosts compare case-insensitively, and an absent host equals only another absent host", () => {
+		expect(sameRexHost("GPU-Box", "gpu-box")).toBe(true);
+		expect(sameRexHost("gpu-box", "gpu-box")).toBe(true);
+		expect(sameRexHost("gpu-box", "other-box")).toBe(false);
+		expect(sameRexHost(undefined, undefined)).toBe(true);
+		expect(sameRexHost()).toBe(true);
+		expect(sameRexHost(undefined, "gpu-box")).toBe(false);
+		expect(sameRexHost("gpu-box", undefined)).toBe(false);
+	});
+});
+
+describe("parseListeningPorts", () => {
+	const entry = (port: unknown) => ({ address: "127.0.0.1", port, protocol: "tcp" });
+
+	test("keeps ports 1 through 65535 and drops anything that is not a TCP port number", () => {
+		const parsed = parseListeningPorts(
+			[1, 80, 65535, 0, -1, 65536, 70000, 1.5, 3000.25, Number.NaN, Number.POSITIVE_INFINITY, "8080", null].map(entry),
+		);
+		expect(parsed.map((p) => p.port)).toEqual([1, 80, 65535]);
+	});
+
+	test("still requires an address, a protocol and a numeric pid when one is given", () => {
+		expect(
+			parseListeningPorts([
+				{ address: "0.0.0.0", port: 8080, protocol: "tcp", pid: 41 },
+				{ port: 8081, protocol: "tcp" },
+				{ address: "0.0.0.0", port: 8082 },
+				{ address: "0.0.0.0", port: 8083, protocol: "tcp", pid: "41" },
+			]),
+		).toEqual([
+			{ address: "0.0.0.0", port: 8080, protocol: "tcp", pid: 41 },
+			{ address: "0.0.0.0", port: 8083, protocol: "tcp" },
+		]);
+		expect(parseListeningPorts("not a list")).toEqual([]);
+	});
+
+	test("a Rex ports reply drops out-of-range ports, so a forward never targets one", async () => {
+		const proc = okProc(JSON.stringify({ ports: [entry(0), entry(8888), entry(99999)] }));
+		const res = await createRexClient({ processPort: proc }).queryBlockPorts("block:b1");
+		expect(res).toEqual({ ok: true, ports: [{ address: "127.0.0.1", port: 8888, protocol: "tcp" }] });
+	});
+});
+
+function okProc(stdout = "{}") {
+	return createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout }) });
+}
+
+describe("host-scoped RexClient calls", () => {
+	const scope = { server: "studio" };
+
+	test("every scoped call prepends -S <server> and stays unscoped otherwise", async () => {
+		const blocks = JSON.stringify({ blocks: [] });
+		const session = JSON.stringify({ session_id: "s1", label: "x", windows: [] });
+		const sessions = JSON.stringify({ sessions: [] });
+		const status = JSON.stringify({ rex_version: "0.1.0-preview.30", api_revision: 31 });
+		const cases: Array<{
+			name: string;
+			stdout: string;
+			run: (c: ReturnType<typeof createRexClient>, s?: { server?: string }) => Promise<unknown>;
+			args: string[];
+		}> = [
+			{
+				name: "listSessions",
+				stdout: sessions,
+				run: (c, s) => c.listSessions(undefined, s),
+				args: ["ls", "--json"],
+			},
+			{
+				name: "inspectSession",
+				stdout: session,
+				run: (c, s) => c.inspectSession("s1", undefined, s),
+				args: ["session", "inspect", "s1", "--json"],
+			},
+			{
+				name: "listBlocks",
+				stdout: blocks,
+				run: (c, s) => c.listBlocks("s1", undefined, s),
+				args: ["block", "ls", "-s", "s1", "--json", "--short=false"],
+			},
+			{
+				name: "focusBlock",
+				stdout: "",
+				run: (c, s) => c.focusBlock("b1", undefined, s),
+				args: ["block", "focus", "b1"],
+			},
+			{
+				name: "captureBlock",
+				stdout: "text",
+				run: (c, s) => c.captureBlock("b1", undefined, s),
+				args: ["capture", "-b", "b1", "--trim", "--unwrap"],
+			},
+			{
+				name: "sendText",
+				stdout: "",
+				run: (c, s) => c.sendText("b1", "-hi", undefined, s),
+				args: ["send", "-b", "b1", "--", "-hi"],
+			},
+			{
+				name: "sendKeys",
+				stdout: "",
+				run: (c, s) => c.sendKeys("b1", ["Enter"], undefined, s),
+				args: ["send-key", "-b", "b1", "--", "Enter"],
+			},
+			{
+				name: "closeBlocks",
+				stdout: "",
+				run: (c, s) => c.closeBlocks(["b1", "b2"], undefined, undefined, s),
+				args: ["block", "close", "b1", "b2"],
+			},
+			{
+				name: "queryBlockProcess",
+				stdout: "{}",
+				run: (c, s) => c.queryBlockProcess("b1", undefined, s),
+				args: ["block", "call", "-b", "b1", "process"],
+			},
+			{
+				name: "queryBlockPorts",
+				stdout: "{}",
+				run: (c, s) => c.queryBlockPorts("b1", undefined, s),
+				args: ["block", "call", "-b", "b1", "ports"],
+			},
+			{
+				name: "queryServerStatus",
+				stdout: status,
+				run: (c, s) => c.queryServerStatus(undefined, s),
+				args: ["server", "status", "--json"],
+			},
+			{
+				name: "waitBlock",
+				stdout: JSON.stringify({ exit_code: 0 }),
+				run: (c, s) => c.waitBlock("s1", "b1", { timeoutSeconds: 3, ...(s ?? {}) }),
+				args: ["wait", "-s", "s1", "b1", "--for", "3s", "--json"],
+			},
+		];
+		for (const tc of cases) {
+			const scopedProc = okProc(tc.stdout);
+			await tc.run(createRexClient({ processPort: scopedProc }), scope);
+			expect([tc.name, scopedProc.calls[0]?.args]).toEqual([tc.name, ["-S", "studio", ...tc.args]]);
+
+			const localProc = okProc(tc.stdout);
+			await tc.run(createRexClient({ processPort: localProc }));
+			expect([tc.name, localProc.calls[0]?.args]).toEqual([tc.name, tc.args]);
+		}
+	});
+
+	test("queryBlockProgramStatus scopes the api call", async () => {
+		const proc = okProc(JSON.stringify({ records: [] }));
+		await createRexClient({ processPort: proc }).queryBlockProgramStatus("s1", "b1", undefined, scope);
+		expect(proc.calls[0]?.args.slice(0, 4)).toEqual([
+			"-S",
+			"studio",
+			"api",
+			"call",
+		]);
+	});
+
+	test("invalid hosts are refused without running rex", async () => {
+		const proc = okProc();
+		const client = createRexClient({ processPort: proc });
+		const bad = { server: "-evil" };
+		const results = await Promise.all([
+			client.listSessions(undefined, bad),
+			client.inspectSession("s1", undefined, bad),
+			client.listBlocks("s1", undefined, bad),
+			client.focusBlock("b1", undefined, bad),
+			client.captureBlock("b1", undefined, bad),
+			client.sendText("b1", "x", undefined, bad),
+			client.sendKeys("b1", ["Enter"], undefined, bad),
+			client.closeBlocks(["b1"], undefined, undefined, bad),
+			client.queryBlockProcess("b1", undefined, bad),
+			client.queryBlockPorts("b1", undefined, bad),
+			client.queryBlockProgramStatus("s1", "b1", undefined, bad),
+			client.queryServerStatus(undefined, bad),
+			client.waitBlock("s1", "b1", bad),
+			client.createSession("x", bad),
+			client.spawnBlock({
+				sessionId: "s1",
+				command: ["sh"],
+				cwd: "/tmp",
+				label: "x",
+				placement: "window",
+				server: "-evil",
+			}),
+		]);
+		for (const r of results) expect(r).toEqual({ ok: false, error: "invalid_rex_host" });
+		expect(proc.calls).toHaveLength(0);
+	});
+
+	test("subscribeSessionEvents scopes the event stream and fails closed on invalid hosts", () => {
+		const proc = okProc();
+		const client = createRexClient({ processPort: proc });
+		client.subscribeSessionEvents("s1", scope);
+		client.subscribeSessionEvents("s1");
+		expect(proc.eventStreams[0]?.args).toEqual(["-S", "studio", "events", "-s", "s1", "--json"]);
+		expect(proc.eventStreams[1]?.args).toEqual(["events", "-s", "s1", "--json"]);
+
+		let closeError: string | undefined;
+		client.subscribeSessionEvents("s1", { server: "--bad" }).onClose((_c, e) => {
+			closeError = e;
+		});
+		expect(closeError).toBe("invalid_rex_host");
+		expect(proc.eventStreams).toHaveLength(2);
+	});
+});
+
+describe("spawnBlock host scoping", () => {
+	const spawnJson = JSON.stringify({ block_ids: ["b9"] });
+	const base = {
+		sessionId: "s1",
+		command: ["omp"],
+		cwd: "/work",
+		label: "w",
+	} as const;
+
+	test("remote window spawn omits -b and scopes with -S", async () => {
+		const proc = okProc(spawnJson);
+		const res = await createRexClient({ processPort: proc }).spawnBlock({
+			...base,
+			placement: "window",
+			server: "gpu-box",
+		});
+		expect(res).toEqual({ ok: true, blockId: "b9", placement: "window" });
+		const args = proc.calls[0]!.args;
+		expect(args.slice(0, 5)).toEqual(["-S", "gpu-box", "run", "-s", "s1"]);
+		expect(args).not.toContain("-b");
+	});
+
+	test("split without an anchor omits -b; with an anchor passes it", async () => {
+		const noAnchor = okProc(spawnJson);
+		await createRexClient({ processPort: noAnchor }).spawnBlock({
+			...base,
+			placement: "split-right",
+			server: "gpu-box",
+		});
+		expect(noAnchor.calls[0]!.args.slice(0, 6)).toEqual([
+			"-S",
+			"gpu-box",
+			"split",
+			"-s",
+			"s1",
+			"--split=right",
+		]);
+
+		const anchored = okProc(spawnJson);
+		await createRexClient({ processPort: anchored }).spawnBlock({
+			...base,
+			placement: "split-below",
+			anchorBlockId: "b1",
+		});
+		expect(anchored.calls[0]!.args.slice(0, 6)).toEqual([
+			"split",
+			"-s",
+			"s1",
+			"-b",
+			"b1",
+			"--split=below",
+		]);
+	});
+
+	test("omits --cwd when no working directory is given and passes it when set", async () => {
+		const noCwd = okProc(spawnJson);
+		const res = await createRexClient({ processPort: noCwd }).spawnBlock({
+			sessionId: "s1",
+			command: ["omp"],
+			label: "w",
+			placement: "window",
+			server: "gpu-box",
+		});
+		expect(res).toEqual({ ok: true, blockId: "b9", placement: "window" });
+		expect(noCwd.calls[0]!.args.some((arg) => arg === "-c" || arg.startsWith("--cwd"))).toBe(false);
+		expect(noCwd.calls[0]!.args).toContain("--label=w");
+
+		const withCwd = okProc(spawnJson);
+		await createRexClient({ processPort: withCwd }).spawnBlock({
+			...base,
+			placement: "window",
+			server: "gpu-box",
+		});
+		expect(withCwd.calls[0]!.args).toContain("--cwd=/work");
+	});
+
+	test("rejects control characters in the working directory without running rex", async () => {
+		const badDirs = ["/work\nrm -rf /", "/work\rx", "/work\ty", "/work\x1b[2J", "/work\x7f", "/work\x85", "\x01/work"];
+		for (const cwd of badDirs) {
+			const proc = okProc(spawnJson);
+			const res = await createRexClient({ processPort: proc }).spawnBlock({
+				...base,
+				cwd,
+				placement: "window",
+				server: "gpu-box",
+			});
+			expect({ cwd, res }).toEqual({ cwd, res: { ok: false, error: "invalid_cwd" } });
+			expect(proc.calls).toHaveLength(0);
+		}
+	});
+
+	test("accepts working directories with spaces and non-ASCII characters", async () => {
+		const proc = okProc(spawnJson);
+		const res = await createRexClient({ processPort: proc }).spawnBlock({
+			...base,
+			cwd: "/Users/me/my проект",
+			placement: "window",
+		});
+		expect(res).toEqual({ ok: true, blockId: "b9", placement: "window" });
+		expect(proc.calls[0]!.args).toContain("--cwd=/Users/me/my проект");
+	});
+
+	test("float follow-up float_block and focus calls stay scoped to the host", async () => {
+		const proc = okProc(spawnJson);
+		const res = await createRexClient({ processPort: proc }).spawnBlock({
+			...base,
+			placement: "float",
+			focus: true,
+			server: "gpu-box",
+		});
+		expect(res).toEqual({ ok: true, blockId: "b9", placement: "float" });
+		expect(proc.calls).toHaveLength(3);
+		expect(proc.calls[1]!.args.slice(0, 5)).toEqual([
+			"-S",
+			"gpu-box",
+			"api",
+			"call",
+			"session.float_block",
+		]);
+		expect(proc.calls[2]!.args).toEqual(["-S", "gpu-box", "block", "focus", "b9"]);
+	});
+
+	test("rejects an invalid anchor block id but not an absent one", async () => {
+		const proc = okProc(spawnJson);
+		const client = createRexClient({ processPort: proc });
+		expect(
+			await client.spawnBlock({ ...base, placement: "split-right", anchorBlockId: "bad id" }),
+		).toEqual({ ok: false, error: "invalid_rex_block" });
+		expect(proc.calls).toHaveLength(0);
+	});
+});
+
+describe("listHosts and checkHosts", () => {
+	test("listHosts unwraps the nested wire shape and formats warnings", async () => {
+		const proc = okProc(
+			JSON.stringify({
+				home: { label: "home", endpoint: "tcp://h:1", this_machine: false, reached: true },
+				hosts: [
+					{
+						host: { id: "h1", label: "studio", endpoints: ["tcp://s:2", "tcp://s:3"], source: "cfg" },
+						from: "home",
+						held: false,
+					},
+					{ host: { id: "h2", label: "box", endpoints: ["tcp://b:1"] }, from: "this_machine", held: true },
+					{ host: { id: "h3", label: "noep", endpoints: [] }, from: "home", held: false },
+					{ label: "flat", endpoint: "tcp://f:1", source: "home" },
+					{ host: { id: "h4", label: "" } },
+					"junk",
+				],
+				warnings: [{ server: "studio", message: "stale" }, { message: "bare" }, "plain", { server: "x" }, 3],
+			}),
+		);
+		const res = await createRexClient({ processPort: proc }).listHosts();
+		expect(res).toEqual({
+			ok: true,
+			home: { label: "home", endpoint: "tcp://h:1", thisMachine: false, reached: true },
+			hosts: [
+				{ label: "studio", endpoint: "tcp://s:2", source: "cfg" },
+				{ label: "box", endpoint: "tcp://b:1", source: "this_machine" },
+				{ label: "noep", endpoint: "", source: "home" },
+				{ label: "flat", endpoint: "tcp://f:1", source: "home" },
+			],
+			warnings: ["studio: stale", "bare", "plain"],
+		});
+		expect(proc.calls[0]?.args).toEqual(["hosts", "--json"]);
+	});
+
+	test("listHosts tolerates a missing home and reports bad JSON and CLI errors", async () => {
+		expect(
+			await createRexClient({ processPort: okProc(JSON.stringify({ hosts: [] })) }).listHosts(),
+		).toEqual({ ok: true, home: null, hosts: [], warnings: [] });
+		expect(await createRexClient({ processPort: okProc("nope") }).listHosts()).toEqual({
+			ok: false,
+			error: "invalid_rex_json",
+		});
+		const failing = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: false, error: "rex_exit_1" }),
+		});
+		expect(await createRexClient({ processPort: failing }).listHosts()).toEqual({
+			ok: false,
+			error: "rex_exit_1",
+		});
+	});
+
+	test("checkHosts passes validated labels and parses results", async () => {
+		const proc = okProc(
+			JSON.stringify({
+				hosts: [
+					{ label: "studio", endpoint: "tcp://s:2", status: "reachable" },
+					{ label: "box", status: "down", detail: "not rex" },
+					{ status: "reachable" },
+				],
+			}),
+		);
+		const res = await createRexClient({ processPort: proc }).checkHosts(["studio", "box"]);
+		expect(res).toEqual({
+			ok: true,
+			results: [
+				{ label: "studio", endpoint: "tcp://s:2", status: "reachable" },
+				{ label: "box", status: "down", detail: "not rex" },
+			],
+		});
+		expect(proc.calls[0]?.args).toEqual(["hosts", "check", "--json", "--", "studio", "box"]);
+
+		const all = okProc(JSON.stringify({ hosts: [] }));
+		await createRexClient({ processPort: all }).checkHosts();
+		expect(all.calls[0]?.args).toEqual(["hosts", "check", "--json"]);
+	});
+
+	test("checkHosts rejects invalid labels without running rex", async () => {
+		const proc = okProc();
+		expect(await createRexClient({ processPort: proc }).checkHosts(["ok", "--all"])).toEqual({
+			ok: false,
+			error: "invalid_rex_host",
+		});
+		expect(proc.calls).toHaveLength(0);
+	});
+});
+
+describe("createSession", () => {
+	const created = JSON.stringify({ session_id: "s7", label: "omp-remote" });
+
+	test("creates a session on a host with a sanitized label", async () => {
+		const proc = okProc(created);
+		const res = await createRexClient({ processPort: proc }).createSession("--omp-remote\n", {
+			server: "studio",
+		});
+		expect(res).toEqual({ ok: true, sessionId: "s7", label: "omp-remote" });
+		expect(proc.calls[0]?.args).toEqual(["-S", "studio", "session", "new", "--json", "omp-remote"]);
+	});
+
+	test("omits the label when none is given", async () => {
+		const proc = okProc(created);
+		await createRexClient({ processPort: proc }).createSession();
+		expect(proc.calls[0]?.args).toEqual(["session", "new", "--json"]);
+	});
+
+	test("rejects unusable labels and malformed responses", async () => {
+		const proc = okProc(created);
+		expect(await createRexClient({ processPort: proc }).createSession("  --  ")).toEqual({
+			ok: false,
+			error: "invalid_label",
+		});
+		expect(proc.calls).toHaveLength(0);
+		expect(await createRexClient({ processPort: okProc("{}") }).createSession("x")).toEqual({
+			ok: false,
+			error: "invalid_rex_json",
+		});
+	});
+});
+
+describe("copyFiles", () => {
+	test("to-host scopes with -S and sends a `:dest` operand with -r, -s and --", async () => {
+		const proc = okProc("");
+		const res = await createRexClient({ processPort: proc }).copyFiles({
+			host: "web",
+			direction: "to-host",
+			source: "./site",
+			destination: "/var/www/",
+			recursive: true,
+			sessionId: "s1",
+		});
+		expect(res).toEqual({ ok: true });
+		expect(proc.calls[0]?.args).toEqual([
+			"-S",
+			"web",
+			"cp",
+			"-r",
+			"-s",
+			"s1",
+			"--",
+			"./site",
+			":/var/www/",
+		]);
+	});
+
+	test("from-host uses a `:source` operand and keeps option-like paths after --", async () => {
+		const proc = okProc("");
+		await createRexClient({ processPort: proc }).copyFiles({
+			host: "web",
+			direction: "from-host",
+			source: "-weird.txt",
+			destination: "-out",
+		});
+		expect(proc.calls[0]?.args).toEqual(["-S", "web", "cp", "--", ":-weird.txt", "-out"]);
+	});
+
+	test("accepts host:port server addresses and one-character host labels", async () => {
+		for (const host of ["10.0.0.5:7777", "w"]) {
+			const proc = okProc("");
+			const res = await createRexClient({ processPort: proc }).copyFiles({
+				host,
+				direction: "to-host",
+				source: "a",
+				destination: "b",
+			});
+			expect(res).toEqual({ ok: true });
+			expect(proc.calls[0]?.args).toEqual(["-S", host, "cp", "--", "a", ":b"]);
+		}
+	});
+
+	test("rejects invalid inputs without running rex", async () => {
+		const proc = okProc("");
+		const client = createRexClient({ processPort: proc });
+		const ok = {
+			host: "web",
+			direction: "to-host" as const,
+			source: "a",
+			destination: "b",
+		};
+		const cases: Array<[Parameters<typeof client.copyFiles>[0], string]> = [
+			[{ ...ok, host: "-x" }, "invalid_rex_host"],
+			[{ ...ok, source: "C:\\dir\\f" }, "invalid_local_path"],
+			[{ ...ok, direction: "sideways" as never }, "invalid_direction"],
+			[{ ...ok, source: "" }, "invalid_copy_path"],
+			[{ ...ok, destination: "" }, "invalid_copy_path"],
+			[{ ...ok, source: "a\0b" }, "invalid_copy_path"],
+			[{ ...ok, destination: "a\nb" }, "invalid_copy_path"],
+			[{ ...ok, sessionId: "bad id" }, "invalid_rex_session"],
+			// local side would be read as a remote spec by rex cp
+			[{ ...ok, source: ":secret" }, "invalid_local_path"],
+			[{ ...ok, source: "other:file" }, "invalid_local_path"],
+			[{ ...ok, direction: "from-host", destination: "other:dir" }, "invalid_local_path"],
+		];
+		for (const [opts, error] of cases) {
+			expect(await client.copyFiles(opts)).toEqual({ ok: false, error });
+		}
+		expect(proc.calls).toHaveLength(0);
+	});
+
+	test("colons after a slash in the local path are fine", async () => {
+		const proc = okProc("");
+		const res = await createRexClient({ processPort: proc }).copyFiles({
+			host: "web",
+			direction: "to-host",
+			source: "./a:b",
+			destination: "x:y",
+		});
+		expect(res).toEqual({ ok: true });
+		expect(proc.calls[0]?.args).toEqual(["-S", "web", "cp", "--", "./a:b", ":x:y"]);
+	});
+
+	test("propagates CLI failures", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: false, error: "rex_exit_1" }),
+		});
+		expect(
+			await createRexClient({ processPort: proc }).copyFiles({
+				host: "web",
+				direction: "to-host",
+				source: "a",
+				destination: "b",
+			}),
+		).toEqual({ ok: false, error: "rex_exit_1" });
+	});
+});
+
+describe("openTarget", () => {
+	test("opens targets after a -- separator", async () => {
+		const proc = okProc("");
+		expect(
+			await createRexClient({ processPort: proc }).openTarget(["http://127.0.0.1:3000", "-x"]),
+		).toEqual({ ok: true });
+		expect(proc.calls[0]?.args).toEqual(["open", "--", "http://127.0.0.1:3000", "-x"]);
+	});
+
+	test("reports an old CLI without `rex open` as unsupported", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({
+				ok: false,
+				error: 'Command failed: rex open -- x\nError: unknown command "open" for "rex"',
+			}),
+		});
+		expect(await createRexClient({ processPort: proc }).openTarget(["x"])).toEqual({
+			ok: false,
+			error: "unsupported_rex_open",
+			unsupported: true,
+		});
+	});
+
+	test("passes other failures through and rejects empty or control-char targets", async () => {
+		const failing = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: false, error: "rex_exit_1" }),
+		});
+		expect(await createRexClient({ processPort: failing }).openTarget(["x"])).toEqual({
+			ok: false,
+			error: "rex_exit_1",
+		});
+		const proc = okProc("");
+		const client = createRexClient({ processPort: proc });
+		for (const targets of [[], [""], ["a\0b"], ["ok", "a\nb"]]) {
+			expect(await client.openTarget(targets)).toEqual({
+				ok: false,
+				error: "invalid_open_target",
+			});
+		}
+		expect(proc.calls).toHaveLength(0);
+	});
+});
+
+describe("forwards", () => {
+	test("listForwards builds scoped args and parses entries", async () => {
+		const proc = okProc(
+			JSON.stringify({
+				forwards: [
+					{
+						block_id: "f1",
+						session_id: "s1",
+						state: "active",
+						direction: "client -> server",
+						listen: "127.0.0.1:8080",
+						connect: "localhost:80",
+					},
+					{ block_id: "f2", state: "orphaned" },
+					{ id: "f3", state: "active", target: "t:1" },
+					{ state: "active" },
+				],
+			}),
+		);
+		const res = await createRexClient({ processPort: proc }).listForwards({
+			server: "studio",
+			sessionId: "s1",
+			all: true,
+		});
+		expect(res).toEqual({
+			ok: true,
+			forwards: [
+				{
+					id: "f1",
+					sessionId: "s1",
+					state: "active",
+					direction: "client -> server",
+					listen: "127.0.0.1:8080",
+					target: "localhost:80",
+				},
+				{ id: "f2", state: "orphaned" },
+				{ id: "f3", state: "active", target: "t:1" },
+			],
+		});
+		expect(proc.calls[0]?.args).toEqual([
+			"-S",
+			"studio",
+			"forward",
+			"ls",
+			"-s",
+			"s1",
+			"-A",
+			"--json",
+			"--short=false",
+		]);
+	});
+
+	test("listForwards defaults to unscoped args and validates inputs", async () => {
+		const proc = okProc(JSON.stringify({ forwards: [] }));
+		const client = createRexClient({ processPort: proc });
+		expect(await client.listForwards()).toEqual({ ok: true, forwards: [] });
+		expect(proc.calls[0]?.args).toEqual(["forward", "ls", "--json", "--short=false"]);
+		expect(await client.listForwards({ server: "-x" })).toEqual({
+			ok: false,
+			error: "invalid_rex_host",
+		});
+		expect(await client.listForwards({ sessionId: "bad id" })).toEqual({
+			ok: false,
+			error: "invalid_rex_session",
+		});
+		expect(proc.calls).toHaveLength(1);
+		expect(await createRexClient({ processPort: okProc("[]") }).listForwards()).toEqual({
+			ok: false,
+			error: "invalid_rex_json",
+		});
+	});
+
+	test("closeForwards builds close args for ids, --all and --orphaned", async () => {
+		const proc = okProc("");
+		const client = createRexClient({ processPort: proc });
+		expect(
+			await client.closeForwards({ server: "studio", sessionId: "s1", ids: ["f1", "f2"] }),
+		).toEqual({ ok: true });
+		expect(await client.closeForwards({ all: true })).toEqual({ ok: true });
+		expect(await client.closeForwards({ sessionId: "s1", orphaned: true })).toEqual({ ok: true });
+		expect(proc.calls.map((c) => c.args)).toEqual([
+			["-S", "studio", "forward", "close", "-s", "s1", "--", "f1", "f2"],
+			["forward", "close", "--all"],
+			["forward", "close", "-s", "s1", "--orphaned"],
+		]);
+	});
+
+	test("closeForwards rejects invalid or ambiguous requests without running rex", async () => {
+		const proc = okProc("");
+		const client = createRexClient({ processPort: proc });
+		expect(await client.closeForwards({ server: "-x", all: true })).toEqual({
+			ok: false,
+			error: "invalid_rex_host",
+		});
+		expect(await client.closeForwards({ ids: ["--all"] })).toEqual({
+			ok: false,
+			error: "invalid_forward_id",
+		});
+		expect(await client.closeForwards({ all: true, orphaned: true })).toEqual({
+			ok: false,
+			error: "invalid_input",
+		});
+		expect(await client.closeForwards({})).toEqual({ ok: false, error: "invalid_input" });
+		expect(await client.closeForwards({ sessionId: "bad id", all: true })).toEqual({
+			ok: false,
+			error: "invalid_rex_session",
+		});
+		expect(proc.calls).toHaveLength(0);
+	});
+
+	test("spawnForward streams `rex [-S host] forward ...` and refuses invalid hosts", () => {
+		const proc = okProc();
+		const client = createRexClient({ processPort: proc });
+		const local = client.spawnForward(["new", "-L", "8080:localhost:80"]);
+		const remote = client.spawnForward(["open", "3000"], { server: "studio" });
+		expect(local.ok).toBe(true);
+		expect(remote.ok).toBe(true);
+		expect(proc.eventStreams[0]?.args).toEqual(["forward", "new", "-L", "8080:localhost:80"]);
+		expect(proc.eventStreams[1]?.args).toEqual(["-S", "studio", "forward", "open", "3000"]);
+		expect(proc.eventStreams[1]?.bin).toBe("rex");
+		expect(client.spawnForward(["new"], { server: "-x" })).toEqual({
+			ok: false,
+			error: "invalid_rex_host",
+		});
+		expect(proc.eventStreams).toHaveLength(2);
 	});
 });

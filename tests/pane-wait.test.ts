@@ -6,7 +6,7 @@ import {
 	type CompiledOutputPattern,
 	type PaneReadCursor,
 } from "../src/pane-output.ts";
-import { createPaneRegistry, type PaneEntry, type PaneRegistry } from "../src/pane-registry.ts";
+import { createPaneRegistry, paneKey, type PaneEntry, type PaneRegistry } from "../src/pane-registry.ts";
 import { runMultiPaneWait, type MultiPaneWaitRequest } from "../src/pane-wait-fanin.ts";
 import {
 	PATTERN_MAX_POLL_MS,
@@ -20,7 +20,16 @@ import {
 	type PaneWaitTimers,
 	type WaitCondition,
 } from "../src/pane-wait-primitives.ts";
-import { captureBoundedTail, runPaneWait, type PaneWaitDeps, type PaneWaitReport, type PaneWaitRequest } from "../src/pane-wait.ts";
+import {
+	applyWaitResult,
+	captureBoundedTail,
+	closeOwnedPanes,
+	recordMatchCursor,
+	runPaneWait,
+	type PaneWaitDeps,
+	type PaneWaitReport,
+	type PaneWaitRequest,
+} from "../src/pane-wait.ts";
 import { createPaneWatcher, type BlockEventListener, type BlockStreamEvent } from "../src/pane-watcher.ts";
 import type { RexBlockPortsResult, RexBlockProcessResult, RexCaptureResult, RexListeningPort } from "../src/rex.ts";
 import { blockEventLine, flushAsync } from "./helpers.ts";
@@ -861,6 +870,19 @@ describe("captureBoundedTail", () => {
 		expect(out).toBe("");
 		expect(called).toBe(false);
 	});
+
+	test("captures through the given host scope, and without one for a local pane", async () => {
+		const scopes: unknown[] = [];
+		const rex = {
+			captureBlock: async (_blockId: string, _signal?: AbortSignal, scope?: unknown) => {
+				scopes.push(scope);
+				return captureOk("a\n");
+			},
+		};
+		await captureBoundedTail(rex, BLOCK, 50, undefined, undefined, undefined, { server: "gpu-box" });
+		await captureBoundedTail(rex, BLOCK, 50);
+		expect(scopes).toEqual([{ server: "gpu-box" }, undefined]);
+	});
 });
 
 describe("exits that never reach the wait as an event", () => {
@@ -1436,11 +1458,29 @@ describe("runMultiPaneWait", () => {
 		readonly watched?: boolean;
 		/** Registered as already exited with this code. */
 		readonly exited?: number;
+		/** Registered as a pane of this remote host (and session). */
+		readonly host?: string;
+		readonly sessionId?: string;
+	}
+
+	/** One Rex call a wait made, with the host it was routed to (`undefined`: the local server). */
+	interface RexCall {
+		readonly method:
+			| "waitBlock"
+			| "captureBlock"
+			| "queryBlockPorts"
+			| "queryBlockProcess"
+			| "queryBlockProgramStatus"
+			| "closeBlocks";
+		/** A close batch joins its block ids with commas. */
+		readonly blockId: string;
+		readonly server: string | undefined;
+		readonly sessionId?: string;
 	}
 
 	interface FanInControls {
 		/** Returns an error message to fail that `rex block close` call; undefined lets it succeed. */
-		closeError: (ids: readonly string[]) => string | undefined;
+		closeError: (ids: readonly string[], server?: string) => string | undefined;
 		/** While set, every output capture waits on it. */
 		captureGate: Promise<void> | undefined;
 		/** Most output captures that were ever in flight at once. */
@@ -1459,8 +1499,14 @@ describe("runMultiPaneWait", () => {
 		readonly processResults: Record<string, RexBlockProcessResult>;
 		readonly suppressed: Array<{ blockId: string; options: unknown }>;
 		readonly released: Array<{ blockId: string; exitHandled: boolean | undefined }>;
+		/** Every status a wait probed, with the location it handed the watcher. */
+		readonly probed: Array<{ blockId: string; status: unknown; scope: unknown }>;
 		readonly waitSignals: Record<string, AbortSignal | undefined>;
 		readonly portSignals: Record<string, AbortSignal | undefined>;
+		/** Every Rex call the waits made, in order. */
+		readonly calls: RexCall[];
+		/** The location each block subscription handed the watcher. */
+		readonly subscribeScopes: Array<{ blockId: string; scope: unknown }>;
 		readonly controls: FanInControls;
 		sessionResolutions(): number;
 		liveListeners(): number;
@@ -1472,6 +1518,8 @@ describe("runMultiPaneWait", () => {
 	}
 
 	function createFanInHarness(specs: readonly PaneSpec[]): FanInHarness {
+		const calls: RexCall[] = [];
+		const subscribeScopes: Array<{ blockId: string; scope: unknown }> = [];
 		const timers = createFakeTimers();
 		const registry: PaneRegistry = createPaneRegistry("block:self");
 		const listeners = new Map<string, Set<BlockEventListener>>();
@@ -1483,6 +1531,7 @@ describe("runMultiPaneWait", () => {
 		const processResults: Record<string, RexBlockProcessResult> = {};
 		const suppressed: Array<{ blockId: string; options: unknown }> = [];
 		const released: Array<{ blockId: string; exitHandled: boolean | undefined }> = [];
+		const probed: Array<{ blockId: string; status: unknown; scope: unknown }> = [];
 		const waitSignals: Record<string, AbortSignal | undefined> = {};
 		const portSignals: Record<string, AbortSignal | undefined> = {};
 		const controls: FanInControls = { closeError: () => undefined, captureGate: undefined, peakCaptures: 0 };
@@ -1490,13 +1539,15 @@ describe("runMultiPaneWait", () => {
 		let sessionResolutions = 0;
 
 		for (const spec of specs) {
+			const location = spec.host !== undefined ? { host: spec.host, sessionId: spec.sessionId } : {};
 			if (spec.watched) {
-				registry.upsertWatched({ blockId: spec.blockId, label: spec.label, createdAt: 1 });
+				registry.upsertWatched({ blockId: spec.blockId, label: spec.label, ...location, createdAt: 1 });
 			} else {
 				registry.addOwned({
 					blockId: spec.blockId,
 					label: spec.label,
 					placement: "split-right",
+					...location,
 					...(spec.workerMode ? { workerMode: spec.workerMode } : {}),
 					createdAt: 1,
 				});
@@ -1514,7 +1565,12 @@ describe("runMultiPaneWait", () => {
 		};
 
 		const rex = {
-			waitBlock: async (_sessionId: string, blockId: string, options?: { signal?: AbortSignal }) => {
+			waitBlock: async (
+				sessionId: string,
+				blockId: string,
+				options?: { signal?: AbortSignal; server?: string },
+			) => {
+				calls.push({ method: "waitBlock", blockId, sessionId, server: options?.server });
 				waitSignals[blockId] = options?.signal;
 				const aborted = new Promise<unknown>((resolve) => {
 					const resolveAborted = () => resolve({ ok: false, error: "aborted" });
@@ -1523,7 +1579,8 @@ describe("runMultiPaneWait", () => {
 				});
 				return Promise.race([gateFor(blockId).promise, aborted]);
 			},
-			captureBlock: async (blockId: string) => {
+			captureBlock: async (blockId: string, _signal?: AbortSignal, scope?: { server?: string }) => {
+				calls.push({ method: "captureBlock", blockId, server: scope?.server });
 				capturesInFlight++;
 				controls.peakCaptures = Math.max(controls.peakCaptures, capturesInFlight);
 				try {
@@ -1533,15 +1590,33 @@ describe("runMultiPaneWait", () => {
 					capturesInFlight--;
 				}
 			},
-			queryBlockPorts: async (blockId: string, signal?: AbortSignal) => {
+			queryBlockPorts: async (blockId: string, signal?: AbortSignal, scope?: { server?: string }) => {
+				calls.push({ method: "queryBlockPorts", blockId, server: scope?.server });
 				portSignals[blockId] = signal;
 				return { ok: true, ports: listeningPorts[blockId] ?? [] } as RexBlockPortsResult;
 			},
-			queryBlockProcess: async (blockId: string) => processResults[blockId] ?? RUNNING,
-			queryBlockProgramStatus: async () => ({ ok: true, root: null }),
-			closeBlocks: async (ids: readonly string[]) => {
+			queryBlockProcess: async (blockId: string, _signal?: AbortSignal, scope?: { server?: string }) => {
+				calls.push({ method: "queryBlockProcess", blockId, server: scope?.server });
+				return processResults[blockId] ?? RUNNING;
+			},
+			queryBlockProgramStatus: async (
+				sessionId: string,
+				blockId: string,
+				_signal?: AbortSignal,
+				scope?: { server?: string },
+			) => {
+				calls.push({ method: "queryBlockProgramStatus", blockId, sessionId, server: scope?.server });
+				return { ok: true, root: null };
+			},
+			closeBlocks: async (
+				ids: readonly string[],
+				_signal?: AbortSignal,
+				_timeoutMs?: number,
+				scope?: { server?: string },
+			) => {
+				calls.push({ method: "closeBlocks", blockId: ids.join(","), server: scope?.server });
 				closed.push([...ids]);
-				const error = controls.closeError(ids);
+				const error = controls.closeError(ids, scope?.server);
 				return error === undefined ? { ok: true } : { ok: false, error };
 			},
 		} as unknown as PaneWaitDeps["rex"];
@@ -1563,7 +1638,8 @@ describe("runMultiPaneWait", () => {
 					released.push({ blockId, exitHandled: release?.exitHandled });
 				};
 			},
-			subscribeBlockEvents: (blockId, listener) => {
+			subscribeBlockEvents: (blockId, listener, scope) => {
+				subscribeScopes.push({ blockId, scope });
 				let set = listeners.get(blockId);
 				if (!set) {
 					set = new Set();
@@ -1574,7 +1650,9 @@ describe("runMultiPaneWait", () => {
 					set.delete(listener);
 				};
 			},
-			recordProbedStatus: () => {},
+			recordProbedStatus: (blockId, status, scope) => {
+				probed.push({ blockId, status, scope });
+			},
 		};
 
 		return {
@@ -1588,8 +1666,11 @@ describe("runMultiPaneWait", () => {
 			processResults,
 			suppressed,
 			released,
+			probed,
 			waitSignals,
 			portSignals,
+			calls,
+			subscribeScopes,
 			controls,
 			sessionResolutions: () => sessionResolutions,
 			liveListeners: () => [...listeners.values()].reduce((n, set) => n + set.size, 0),
@@ -2261,6 +2342,460 @@ describe("runMultiPaneWait", () => {
 		});
 	});
 
+	describe("panes on remote hosts", () => {
+		const HOST = "gpu-box";
+		const SESSION = "session:01a2-remote1";
+		const REMOTE_A = "block:01a2-rmta01";
+		const REMOTE_B = "block:01a2-rmtb01";
+		const OTHER = "block:01a2-othr01";
+		const remote = { host: HOST, sessionId: SESSION } as const;
+
+		function waitRequest(
+			h: FanInHarness,
+			blockId: string,
+			condition: WaitCondition,
+			extra: Partial<PaneWaitRequest> = {},
+		): PaneWaitRequest {
+			return {
+				action: "wait",
+				entry: h.entries(blockId)[0]!,
+				condition,
+				timeoutSeconds: TIMEOUT_SECONDS,
+				closeOn: "never",
+				includeOutput: false,
+				maxLines: 50,
+				timers: h.timers,
+				...extra,
+			};
+		}
+
+		const callsTo = (h: FanInHarness, method: RexCall["method"]): RexCall[] =>
+			h.calls.filter((call) => call.method === method);
+
+		test("an exit wait runs on the pane's own host and session and never resolves the local session", async () => {
+			const h = createFanInHarness([{ blockId: REMOTE_A, label: "train", ...remote }]);
+			h.captureText[REMOTE_A] = "epoch 3\n";
+			const pending = runPaneWait(
+				h.deps,
+				waitRequest(h, REMOTE_A, { kind: "exit" }, { includeOutput: true, sessionId: "session:local" }),
+			);
+			await flushAsync();
+			h.settleWait(REMOTE_A, exitedWait(0));
+			const report = okReport(await pending);
+
+			expect(report.details).toMatchObject({ outcome: "exited", exitCode: 0, output: "epoch 3" });
+			expect(h.calls).toEqual([
+				{ method: "waitBlock", blockId: REMOTE_A, sessionId: SESSION, server: HOST },
+				{ method: "captureBlock", blockId: REMOTE_A, server: HOST },
+			]);
+			expect(h.sessionResolutions()).toBe(0);
+		});
+
+		test("a status wait probes through the host, subscribes with the pane's location, and exit-probes through the host", async () => {
+			const h = createFanInHarness([{ blockId: REMOTE_A, label: "agent", workerMode: "interactive", ...remote }]);
+			const pending = runPaneWait(h.deps, waitRequest(h, REMOTE_A, { kind: "status", stopOnBlocked: false }));
+			await flushAsync();
+			h.emit(REMOTE_A, statusEvent(REMOTE_A, "done"));
+			const report = okReport(await pending);
+
+			expect(report.details).toMatchObject({ outcome: "status_done" });
+			expect(h.calls).toEqual([
+				{ method: "queryBlockProgramStatus", blockId: REMOTE_A, sessionId: SESSION, server: HOST },
+				{ method: "queryBlockProcess", blockId: REMOTE_A, server: HOST },
+			]);
+			expect(h.subscribeScopes).toEqual([{ blockId: REMOTE_A, scope: { host: HOST, sessionId: SESSION } }]);
+			expect(h.sessionResolutions()).toBe(0);
+		});
+
+		test("a port wait probes ports and the process through the host", async () => {
+			const h = createFanInHarness([{ blockId: REMOTE_A, label: "notebook", ...remote }]);
+			h.listeningPorts[REMOTE_A] = [tcp(8888)];
+			const report = okReport(await runPaneWait(h.deps, waitRequest(h, REMOTE_A, { kind: "port", port: 8888 })));
+
+			expect(report.details).toMatchObject({ outcome: "port_ready", targetPort: 8888 });
+			expect(h.calls).toEqual([
+				{ method: "queryBlockPorts", blockId: REMOTE_A, server: HOST },
+				{ method: "queryBlockProcess", blockId: REMOTE_A, server: HOST },
+			]);
+			expect(h.subscribeScopes).toEqual([{ blockId: REMOTE_A, scope: { host: HOST, sessionId: SESSION } }]);
+		});
+
+		test("a pattern wait captures through the host, also for a pane already known to have exited", async () => {
+			const live = createFanInHarness([{ blockId: REMOTE_A, label: "train", ...remote }]);
+			live.captureText[REMOTE_A] = "model ready\n";
+			const report = okReport(
+				await runPaneWait(live.deps, waitRequest(live, REMOTE_A, patternCondition(compile("ready")))),
+			);
+			expect(report.details).toMatchObject({ outcome: "pattern_matched", matchedLine: "model ready" });
+			expect(live.calls).toEqual([
+				{ method: "captureBlock", blockId: REMOTE_A, server: HOST },
+				{ method: "queryBlockProcess", blockId: REMOTE_A, server: HOST },
+			]);
+
+			const gone = createFanInHarness([{ blockId: REMOTE_A, label: "train", exited: 1, ...remote }]);
+			gone.captureText[REMOTE_A] = "model ready\n";
+			okReport(await runPaneWait(gone.deps, waitRequest(gone, REMOTE_A, patternCondition(compile("ready")))));
+			expect(gone.calls).toEqual([{ method: "captureBlock", blockId: REMOTE_A, server: HOST }]);
+			expect(gone.sessionResolutions()).toBe(0);
+		});
+
+		test("a pattern wait's final capture after the pane exits also goes through the host", async () => {
+			const h = createFanInHarness([{ blockId: REMOTE_A, label: "train", ...remote }]);
+			h.captureText[REMOTE_A] = "booting\n";
+			const pending = runPaneWait(h.deps, waitRequest(h, REMOTE_A, patternCondition(compile("never printed"))));
+			await flushAsync();
+			h.emit(REMOTE_A, { kind: "child_exited", blockId: REMOTE_A, exitCode: 3 });
+			const report = okReport(await pending);
+
+			expect(report.details).toMatchObject({ outcome: "exited", exitCode: 3 });
+			const captures = callsTo(h, "captureBlock");
+			// The poll before the exit and the final capture after it.
+			expect(captures).toHaveLength(2);
+			expect(captures.every((call) => call.server === HOST)).toBe(true);
+		});
+
+		test("auto-closing a finished remote pane runs `rex block close` on its host", async () => {
+			const h = createFanInHarness([{ blockId: REMOTE_A, label: "train", ...remote }]);
+			const pending = runPaneWait(h.deps, waitRequest(h, REMOTE_A, { kind: "exit" }, { closeOn: "clean" }));
+			await flushAsync();
+			h.settleWait(REMOTE_A, exitedWait(0));
+			const report = okReport(await pending);
+
+			expect(report.details).toMatchObject({ outcome: "exited", closed: true });
+			expect(callsTo(h, "closeBlocks")).toEqual([{ method: "closeBlocks", blockId: REMOTE_A, server: HOST }]);
+			expect(h.registry.has(REMOTE_A)).toBe(false);
+		});
+
+		test("a local pane's waits carry no host scope and still use the local session", async () => {
+			const h = createFanInHarness([{ blockId: CMD_A, label: "build" }]);
+			h.captureText[CMD_A] = "built\n";
+			const pending = runPaneWait(
+				h.deps,
+				waitRequest(h, CMD_A, { kind: "exit" }, { includeOutput: true, closeOn: "clean" }),
+			);
+			await flushAsync();
+			h.settleWait(CMD_A, exitedWait(0));
+			okReport(await pending);
+
+			expect(h.calls.map((call) => call.method)).toEqual(["waitBlock", "captureBlock", "closeBlocks"]);
+			expect(h.calls.every((call) => call.server === undefined)).toBe(true);
+			expect(h.calls[0]).toMatchObject({ sessionId: "session:s1" });
+			expect(h.sessionResolutions()).toBe(1);
+
+			const status = createFanInHarness([{ blockId: WORKER, label: "agent", workerMode: "interactive" }]);
+			const statusPending = runPaneWait(
+				status.deps,
+				waitRequest(status, WORKER, { kind: "status", stopOnBlocked: false }),
+			);
+			await flushAsync();
+			status.emit(WORKER, statusEvent(WORKER, "done"));
+			okReport(await statusPending);
+			expect(status.subscribeScopes).toEqual([{ blockId: WORKER, scope: undefined }]);
+		});
+
+		test("exit and status waits on a remote pane without a recorded session fail clearly; other waits still run", async () => {
+			const h = createFanInHarness([{ blockId: REMOTE_A, label: "train", host: HOST }]);
+			for (const condition of [
+				{ kind: "exit" },
+				{ kind: "status", stopOnBlocked: false },
+			] as const) {
+				const report = await runPaneWait(h.deps, waitRequest(h, REMOTE_A, condition));
+				if (report.ok) throw new Error(`${condition.kind} wait should have failed`);
+				expect(report.error).toContain(HOST);
+				expect(report.error).toContain("no recorded Rex session");
+			}
+			expect(h.calls).toEqual([]);
+			expect(h.sessionResolutions()).toBe(0);
+
+			h.listeningPorts[REMOTE_A] = [tcp(8888)];
+			okReport(await runPaneWait(h.deps, waitRequest(h, REMOTE_A, { kind: "port" })));
+			expect(callsTo(h, "queryBlockPorts")).toEqual([{ method: "queryBlockPorts", blockId: REMOTE_A, server: HOST }]);
+		});
+
+		test("a fan-in mixing local and remote panes waits on each pane's own server and session", async () => {
+			const h = createFanInHarness([
+				{ blockId: CMD_A, label: "build" },
+				{ blockId: REMOTE_A, label: "train", ...remote },
+			]);
+			h.captureText[CMD_A] = "local out\n";
+			h.captureText[REMOTE_A] = "remote out\n";
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, [CMD_A, REMOTE_A], { includeOutput: true }));
+			await flushAsync();
+			h.settleWait(REMOTE_A, exitedWait(0));
+			h.settleWait(CMD_A, exitedWait(2));
+			const report = okReport(await pending);
+
+			expect(report.text).toContain("Waited on 2 panes (all): 2 settled.");
+			expect(resultsOf(report)).toMatchObject([
+				{ blockId: CMD_A, outcome: "exited", exitCode: 2, output: "local out" },
+				{ blockId: REMOTE_A, outcome: "exited", exitCode: 0, output: "remote out" },
+			]);
+			expect(callsTo(h, "waitBlock")).toEqual([
+				{ method: "waitBlock", blockId: CMD_A, sessionId: "session:s1", server: undefined },
+				{ method: "waitBlock", blockId: REMOTE_A, sessionId: SESSION, server: HOST },
+			]);
+			const captures = callsTo(h, "captureBlock");
+			expect(captures).toHaveLength(2);
+			expect(captures).toContainEqual({ method: "captureBlock", blockId: CMD_A, server: undefined });
+			expect(captures).toContainEqual({ method: "captureBlock", blockId: REMOTE_A, server: HOST });
+			expect(h.sessionResolutions()).toBe(1);
+		});
+
+		test("a fan-in of remote panes only never resolves the local session, and mixes every wait kind", async () => {
+			const h = createFanInHarness([
+				{ blockId: REMOTE_A, label: "agent", workerMode: "interactive", ...remote },
+				{ blockId: REMOTE_B, label: "train", ...remote },
+				{ blockId: OTHER, label: "other", host: "other-box", sessionId: "session:o1" },
+			]);
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, [REMOTE_A, REMOTE_B, OTHER]));
+			await flushAsync();
+			h.emit(REMOTE_A, statusEvent(REMOTE_A, "done"));
+			h.settleWait(REMOTE_B, exitedWait(0));
+			h.settleWait(OTHER, exitedWait(1));
+			const report = okReport(await pending);
+
+			expect(resultsOf(report).map((r) => r.outcome)).toEqual(["status_done", "exited", "exited"]);
+			expect(callsTo(h, "waitBlock")).toEqual([
+				{ method: "waitBlock", blockId: REMOTE_B, sessionId: SESSION, server: HOST },
+				{ method: "waitBlock", blockId: OTHER, sessionId: "session:o1", server: "other-box" },
+			]);
+			expect(callsTo(h, "queryBlockProgramStatus")).toEqual([
+				{ method: "queryBlockProgramStatus", blockId: REMOTE_A, sessionId: SESSION, server: HOST },
+			]);
+			expect(h.sessionResolutions()).toBe(0);
+		});
+
+		test("auto-closing finished panes of several servers issues one close per server, each on its own host", async () => {
+			const h = createFanInHarness([
+				{ blockId: CMD_A, label: "build" },
+				{ blockId: REMOTE_A, label: "train-a", ...remote },
+				{ blockId: REMOTE_B, label: "train-b", ...remote },
+				{ blockId: OTHER, label: "other", host: "other-box", sessionId: "session:o1" },
+			]);
+			const ids = [CMD_A, REMOTE_A, REMOTE_B, OTHER];
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, ids, { closeOn: "clean" }));
+			await flushAsync();
+			for (const id of ids) h.settleWait(id, exitedWait(0));
+			const report = okReport(await pending);
+
+			expect(callsTo(h, "closeBlocks")).toEqual([
+				{ method: "closeBlocks", blockId: CMD_A, server: undefined },
+				{ method: "closeBlocks", blockId: `${REMOTE_A},${REMOTE_B}`, server: HOST },
+				{ method: "closeBlocks", blockId: OTHER, server: "other-box" },
+			]);
+			expect(resultsOf(report).every((r) => r.closed === true)).toBe(true);
+			expect(h.registry.list()).toEqual([]);
+		});
+
+		test("a failed close on one server leaves only that server's pane open and tracked", async () => {
+			const h = createFanInHarness([
+				{ blockId: CMD_A, label: "build" },
+				{ blockId: REMOTE_A, label: "train-a", ...remote },
+				{ blockId: REMOTE_B, label: "train-b", ...remote },
+			]);
+			h.controls.closeError = (closeIds) => (closeIds.includes(REMOTE_A) ? "host unreachable" : undefined);
+			const ids = [CMD_A, REMOTE_A, REMOTE_B];
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, ids, { closeOn: "clean" }));
+			await flushAsync();
+			for (const id of ids) h.settleWait(id, exitedWait(0));
+			const report = okReport(await pending);
+
+			// The remote batch failed, so its panes were retried one by one; the local close was unaffected.
+			expect(callsTo(h, "closeBlocks")).toEqual([
+				{ method: "closeBlocks", blockId: CMD_A, server: undefined },
+				{ method: "closeBlocks", blockId: `${REMOTE_A},${REMOTE_B}`, server: HOST },
+				{ method: "closeBlocks", blockId: REMOTE_A, server: HOST },
+				{ method: "closeBlocks", blockId: REMOTE_B, server: HOST },
+			]);
+			expect(resultsOf(report)).toMatchObject([
+				{ blockId: CMD_A, closed: true },
+				{ blockId: REMOTE_A, closed: false, closeWarning: "Could not auto-close pane (host unreachable); pane remains tracked." },
+				{ blockId: REMOTE_B, closed: true },
+			]);
+			expect(h.registry.has(CMD_A)).toBe(false);
+			expect(h.registry.has(REMOTE_A)).toBe(true);
+			expect(h.registry.has(REMOTE_B)).toBe(false);
+		});
+	});
+
+	describe("panes that share a block ID across hosts", () => {
+		// Block IDs are only unique within one Rex server: a host's pane can carry the ID of a local pane, and a
+		// wait must record, suppress, subscribe to and close exactly the pane it was started for.
+		const HOST = "gpu-box";
+		const SESSION = "session:01a2-remote1";
+		const SHARED = "block:01a2-dup777";
+		const local = { host: undefined } as const;
+		const remote = { host: HOST } as const;
+
+		type PaneTweaks = Partial<Pick<PaneSpec, "label" | "workerMode">>;
+
+		function sharedPanes(localPane: PaneTweaks, remotePane: PaneTweaks): FanInHarness {
+			return createFanInHarness([
+				{ blockId: SHARED, label: "build", ...localPane },
+				{ blockId: SHARED, label: "train", host: HOST, sessionId: SESSION, ...remotePane },
+			]);
+		}
+
+		const closes = (h: FanInHarness): RexCall[] => h.calls.filter((call) => call.method === "closeBlocks");
+
+		function singleWait(h: FanInHarness, entry: PaneEntry, extra: Partial<PaneWaitRequest> = {}): PaneWaitRequest {
+			return {
+				action: "wait",
+				entry,
+				condition: { kind: "exit" },
+				timeoutSeconds: TIMEOUT_SECONDS,
+				closeOn: "never",
+				includeOutput: false,
+				maxLines: 50,
+				timers: h.timers,
+				...extra,
+			};
+		}
+
+		test("auto-closing finished panes closes, forgets and reports each pane by its own host, even when only one close fails", async () => {
+			const h = sharedPanes({}, {});
+			h.controls.closeError = (_ids, server) => (server === HOST ? "host unreachable" : undefined);
+			const pending = runMultiPaneWait(
+				h.deps,
+				multiRequest(h, [], { entries: h.registry.list(), closeOn: "clean" }),
+			);
+			await flushAsync();
+			h.settleWait(SHARED, exitedWait(0));
+			const report = okReport(await pending);
+
+			expect(closes(h)).toEqual([
+				{ method: "closeBlocks", blockId: SHARED, server: undefined },
+				{ method: "closeBlocks", blockId: SHARED, server: HOST },
+			]);
+			const [localResult, remoteResult] = resultsOf(report);
+			expect(localResult).toMatchObject({ blockId: SHARED, label: "build", closed: true });
+			expect(localResult).not.toHaveProperty("closeWarning");
+			expect(remoteResult).toMatchObject({
+				blockId: SHARED,
+				label: "train",
+				closed: false,
+				closeWarning: "Could not auto-close pane (host unreachable); pane remains tracked.",
+			});
+			expect(h.registry.has(SHARED, local)).toBe(false);
+			expect(h.registry.has(SHARED, remote)).toBe(true);
+			expect(h.closedNotified).toEqual([[SHARED]]);
+		});
+
+		test("each wait's event suppression and block subscription carry the host of its own pane", async () => {
+			const h = sharedPanes({}, { workerMode: "interactive" });
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, [], { entries: h.registry.list() }));
+			await flushAsync();
+			h.emit(SHARED, statusEvent(SHARED, "done"));
+			h.settleWait(SHARED, exitedWait(0));
+			okReport(await pending);
+
+			expect(h.suppressed).toEqual([
+				{ blockId: SHARED, options: undefined },
+				{ blockId: SHARED, options: { muteStatus: true, keepBlockedNotifications: true, host: HOST } },
+			]);
+			expect(h.subscribeScopes).toEqual([{ blockId: SHARED, scope: { host: HOST, sessionId: SESSION } }]);
+		});
+
+		test("the close of a finished remote pane is covered by a suppression that names its host", async () => {
+			const h = sharedPanes({}, {});
+			const pending = runMultiPaneWait(
+				h.deps,
+				multiRequest(h, [], { entries: h.registry.list(), closeOn: "clean" }),
+			);
+			await flushAsync();
+			h.settleWait(SHARED, exitedWait(0));
+			okReport(await pending);
+
+			// The wait's own suppressions, then the one that keeps the watcher from announcing each pane's close.
+			expect(h.suppressed).toEqual([
+				{ blockId: SHARED, options: undefined },
+				{ blockId: SHARED, options: { host: HOST } },
+				{ blockId: SHARED, options: undefined },
+				{ blockId: SHARED, options: { host: HOST } },
+			]);
+		});
+
+		test("a status wait hands the watcher the status it probed, scoped to its own pane's host", async () => {
+			const h = sharedPanes({ workerMode: "interactive" }, { workerMode: "interactive" });
+			const pending = runMultiPaneWait(h.deps, multiRequest(h, [], { entries: h.registry.list() }));
+			await flushAsync();
+			h.emit(SHARED, statusEvent(SHARED, "done"));
+			okReport(await pending);
+
+			expect(h.probed).toEqual([
+				{ blockId: SHARED, status: null, scope: { host: undefined } },
+				{ blockId: SHARED, status: null, scope: { host: HOST } },
+			]);
+		});
+
+		test("a port wait on a remote pane without a recorded session still subscribes on its host", async () => {
+			const h = createFanInHarness([
+				{ blockId: SHARED, label: "build" },
+				{ blockId: SHARED, label: "train", host: HOST },
+			]);
+			h.listeningPorts[SHARED] = [tcp(8888)];
+			okReport(await runPaneWait(h.deps, singleWait(h, h.registry.get(SHARED, remote)!, { condition: { kind: "port" } })));
+
+			expect(h.subscribeScopes).toEqual([{ blockId: SHARED, scope: { host: HOST } }]);
+		});
+
+		test("a pane still pending is summarized from the registry entry of its own host", async () => {
+			const h = sharedPanes({}, { label: "agent", workerMode: "interactive" });
+			h.registry.recordPorts(SHARED, [tcp(8888)], remote);
+			const pending = runMultiPaneWait(
+				h.deps,
+				multiRequest(h, [], { entries: h.registry.list(), returnWhen: "any" }),
+			);
+			await flushAsync();
+			// The local exit wait settles first; the remote agent is still going.
+			h.settleWait(SHARED, exitedWait(0));
+			const report = okReport(await pending);
+
+			expect(report.text).toContain("Remaining panes:");
+			expect(report.text).toContain("agent [dup777]");
+			expect(report.text).toContain("host=gpu-box");
+			expect(resultsOf(report)).toMatchObject([
+				{ label: "build", outcome: "exited" },
+				{ label: "agent", outcome: "pending", state: "running", ports: [{ port: 8888 }] },
+			]);
+		});
+
+		test("a single wait records its exit and read cursor on the pane of its own host", async () => {
+			const h = sharedPanes({}, {});
+			h.captureText[SHARED] = "epoch 3\n";
+			const pending = runPaneWait(
+				h.deps,
+				singleWait(h, h.registry.get(SHARED, remote)!, { includeOutput: true }),
+			);
+			await flushAsync();
+			h.settleWait(SHARED, exitedWait(0));
+			okReport(await pending);
+
+			expect(h.registry.get(SHARED, remote)).toMatchObject({
+				state: "exited",
+				lastExit: { exitCode: 0 },
+				readCursor: cursorOf("epoch 3\n"),
+			});
+			const untouched = h.registry.get(SHARED, local)!;
+			expect(untouched.state).toBe("running");
+			expect(untouched.readCursor).toBeUndefined();
+		});
+
+		test("auto-closing a finished remote pane leaves the local pane with the same ID tracked and unreported", async () => {
+			const h = sharedPanes({}, {});
+			const pending = runPaneWait(h.deps, singleWait(h, h.registry.get(SHARED, remote)!, { closeOn: "clean" }));
+			await flushAsync();
+			h.settleWait(SHARED, exitedWait(0));
+			const report = okReport(await pending);
+
+			expect(report.details).toMatchObject({ closed: true });
+			expect(closes(h)).toEqual([{ method: "closeBlocks", blockId: SHARED, server: HOST }]);
+			expect(h.registry.has(SHARED, remote)).toBe(false);
+			expect(h.registry.has(SHARED, local)).toBe(true);
+			expect(h.closedNotified).toEqual([]);
+		});
+	});
+
 	test("an outer abort unwinds every target in both modes and releases all suppressions and listeners", async () => {
 		for (const returnWhen of ["all", "any"] as const) {
 			const h = createFanInHarness([
@@ -2296,5 +2831,174 @@ describe("runMultiPaneWait", () => {
 		);
 		expect(report).toEqual({ ok: false, error: "rex_pane wait aborted." });
 		expect(h.suppressed.length).toBe(h.released.length);
+	});
+});
+
+describe("panes closed on different Rex hosts", () => {
+	// Block IDs are only unique within one Rex server: a pane closed on a remote host can share its ID with a
+	// block of this session, so only local closes may prune the sibling topology.
+	const SHARED = "block:01a2-dup777";
+	const LOCAL = "block:01a2-loc001";
+
+	function setup() {
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: SHARED,
+			label: "train",
+			placement: "window",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			createdAt: 1,
+		});
+		registry.addOwned({ blockId: LOCAL, label: "dev", placement: "split-right", createdAt: 2 });
+		const notified: string[][] = [];
+		const closeCalls: Array<{ ids: readonly string[]; server: string | undefined }> = [];
+		let changed = 0;
+		const rex = {
+			closeBlocks: async (
+				ids: readonly string[],
+				_signal?: AbortSignal,
+				_timeoutMs?: number,
+				scope?: { server?: string },
+			) => {
+				closeCalls.push({ ids: [...ids], server: scope?.server });
+				return { ok: true };
+			},
+		} as unknown as PaneWaitDeps["rex"];
+		const deps = {
+			rex,
+			registry,
+			onBlocksClosed: (blockIds: readonly string[]) => void notified.push([...blockIds]),
+			onRegistryChanged: () => void changed++,
+		};
+		return { registry, notified, closeCalls, deps, changed: () => changed };
+	}
+
+	test("a pane that closed during a wait is reported for sibling pruning only when it is local", () => {
+		const h = setup();
+		applyWaitResult(h.deps, SHARED, { outcome: "closed" }, () => 1);
+		applyWaitResult(h.deps, LOCAL, { outcome: "closed" }, () => 1);
+
+		expect(h.registry.list()).toEqual([]);
+		expect(h.notified).toEqual([[LOCAL]]);
+		expect(h.changed()).toBe(2);
+	});
+
+	test("auto-closing panes on several hosts reports only the local ones for sibling pruning", async () => {
+		const h = setup();
+		const warnings = await closeOwnedPanes(h.deps, h.registry.list(), "pane");
+
+		expect([...warnings]).toEqual([]);
+		expect(h.closeCalls).toEqual([
+			{ ids: [SHARED], server: "gpu-box" },
+			{ ids: [LOCAL], server: undefined },
+		]);
+		expect(h.registry.list()).toEqual([]);
+		expect(h.notified).toEqual([[LOCAL]]);
+		expect(h.changed()).toBe(2);
+	});
+});
+
+describe("wait results for panes that share a block ID across hosts", () => {
+	const HOST = "gpu-box";
+	const SHARED = "block:01a2-dup777";
+	const local = { host: undefined } as const;
+	const remote = { host: HOST } as const;
+
+	function setup(options: { readonly failHost?: string } = {}) {
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({ blockId: SHARED, label: "dev", placement: "split-right", createdAt: 1 });
+		registry.addOwned({
+			blockId: SHARED,
+			label: "train",
+			placement: "window",
+			host: HOST,
+			sessionId: "session:r1",
+			createdAt: 2,
+		});
+		const notified: string[][] = [];
+		let changed = 0;
+		const rex = {
+			closeBlocks: async (
+				_ids: readonly string[],
+				_signal?: AbortSignal,
+				_timeoutMs?: number,
+				scope?: { server?: string },
+			) =>
+				scope?.server !== undefined && scope.server === options.failHost
+					? { ok: false, error: "host unreachable" }
+					: { ok: true },
+		} as unknown as PaneWaitDeps["rex"];
+		const deps = {
+			rex,
+			registry,
+			onBlocksClosed: (blockIds: readonly string[]) => void notified.push([...blockIds]),
+			onRegistryChanged: () => void changed++,
+		};
+		return { registry, notified, deps, changed: () => changed };
+	}
+
+	test("applyWaitResult records every outcome on the pane of the host it names", () => {
+		const h = setup();
+		applyWaitResult(h.deps, SHARED, { outcome: "port_ready", ports: [tcp(8888)] }, () => 5, remote);
+		applyWaitResult(h.deps, SHARED, { outcome: "status_blocked", status: { state: "blocked" } }, () => 6, local);
+		applyWaitResult(h.deps, SHARED, { outcome: "exited", exitCode: 2, error: "boom" }, () => 7, remote);
+
+		expect(h.registry.get(SHARED, remote)).toMatchObject({
+			ports: [tcp(8888)],
+			state: "exited",
+			lastExit: { exitCode: 2, error: "boom", at: 7 },
+		});
+		expect(h.registry.get(SHARED, local)).toMatchObject({
+			ports: [],
+			state: "running",
+			programStatus: { state: "blocked" },
+		});
+
+		const matched = {
+			outcome: "pattern_matched",
+			pattern: "ok",
+			ignoreCase: false,
+			matchedLine: "ok",
+			exitedAfterMatch: { exitCode: 0 },
+		} as const;
+		applyWaitResult(h.deps, SHARED, matched, () => 8, local);
+		expect(h.registry.get(SHARED, local)).toMatchObject({ state: "exited", lastExit: { exitCode: 0, at: 8 } });
+		expect(h.registry.get(SHARED, remote)).toMatchObject({ lastExit: { exitCode: 2, at: 7 } });
+	});
+
+	test("a closed outcome forgets only the pane of the host it names, and only a local close is reported for sibling pruning", () => {
+		const h = setup();
+		applyWaitResult(h.deps, SHARED, { outcome: "closed" }, () => 1, remote);
+		expect(h.registry.has(SHARED, remote)).toBe(false);
+		expect(h.registry.has(SHARED, local)).toBe(true);
+		expect(h.notified).toEqual([]);
+
+		applyWaitResult(h.deps, SHARED, { outcome: "closed" }, () => 2, local);
+		expect(h.registry.list()).toEqual([]);
+		expect(h.notified).toEqual([[SHARED]]);
+		expect(h.changed()).toBe(2);
+	});
+
+	test("recordMatchCursor moves the read cursor of the pane of the host it names", () => {
+		const h = setup();
+		const readCursor = cursorOf("a\nb\n");
+		const matched = { outcome: "pattern_matched", pattern: "b", ignoreCase: false, matchedLine: "b", readCursor } as const;
+		recordMatchCursor(h.deps, SHARED, matched, remote);
+		expect(h.registry.get(SHARED, remote)?.readCursor).toEqual(readCursor);
+		expect(h.registry.get(SHARED, local)?.readCursor).toBeUndefined();
+	});
+
+	test("closeOwnedPanes forgets only the panes that closed and keys each warning by pane", async () => {
+		const h = setup({ failHost: HOST });
+		const warnings = await closeOwnedPanes(h.deps, h.registry.list(), "pane");
+
+		expect([...warnings.keys()]).toEqual([paneKey(SHARED, HOST)]);
+		expect(warnings.get(paneKey(SHARED, HOST))).toBe(
+			"Could not auto-close pane (host unreachable); pane remains tracked.",
+		);
+		expect(h.registry.has(SHARED, local)).toBe(false);
+		expect(h.registry.has(SHARED, remote)).toBe(true);
+		expect(h.notified).toEqual([[SHARED]]);
 	});
 });

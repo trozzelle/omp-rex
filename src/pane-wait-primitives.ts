@@ -4,10 +4,23 @@ import {
 	type CompiledOutputPattern,
 	type PaneReadCursor,
 } from "./pane-output.ts";
-import type { PaneEntry, WorkerMode } from "./pane-registry.ts";
-import type { BlockEventListener, BlockStreamEvent } from "./pane-watcher.ts";
+import {
+	formatPaneRef,
+	paneServerScope,
+	type PaneEntry,
+	type PaneHostScope,
+	type WorkerMode,
+} from "./pane-registry.ts";
+import type { BlockEventListener, BlockEventScope, BlockStreamEvent } from "./pane-watcher.ts";
 import { normalizeProgramState, type NormalizedProgramState } from "./program-status.ts";
-import type { RexCaptureResult, RexClient, RexLastExit, RexListeningPort, RexProgramStatus } from "./rex.ts";
+import type {
+	RexCaptureResult,
+	RexClient,
+	RexLastExit,
+	RexListeningPort,
+	RexProgramStatus,
+	RexServerScope,
+} from "./rex.ts";
 import { sanitizeSingleLine } from "./text.ts";
 
 export const WAIT_FOR_MODES = ["auto", "exit", "status", "port", "pattern"] as const;
@@ -87,9 +100,21 @@ export interface WaitPrimitiveDeps {
 		RexClient,
 		"waitBlock" | "captureBlock" | "queryBlockProcess" | "queryBlockProgramStatus" | "queryBlockPorts"
 	>;
-	readonly subscribeBlockEvents: (blockId: string, listener: BlockEventListener) => () => void;
-	/** The pane watcher's status sink, so probed statuses record and toast like live events. */
-	readonly recordProbedStatus: (blockId: string, status: RexProgramStatus | null) => void;
+	/** `scope` locates a remote pane's block, so its events are followed on its host's stream. */
+	readonly subscribeBlockEvents: (
+		blockId: string,
+		listener: BlockEventListener,
+		scope?: BlockEventScope,
+	) => () => void;
+	/**
+	 * The pane watcher's status sink, so probed statuses record and toast like live events. `scope` names the
+	 * host the pane runs on, so the status lands on that host's pane rather than one that shares its block ID.
+	 */
+	readonly recordProbedStatus: (
+		blockId: string,
+		status: RexProgramStatus | null,
+		scope?: PaneHostScope,
+	) => void;
 }
 
 interface WaitBounds {
@@ -126,7 +151,7 @@ interface EventWaitHandlers {
  */
 async function runEventWait(
 	deps: Pick<WaitPrimitiveDeps, "subscribeBlockEvents">,
-	blockId: string,
+	target: Pick<PaneEntry, "blockId" | "host" | "sessionId">,
 	bounds: WaitBounds,
 	setup: (ctx: EventWaitContext) => EventWaitHandlers,
 ): Promise<PaneWaitResult> {
@@ -148,9 +173,15 @@ async function runEventWait(
 
 	try {
 		signal?.addEventListener("abort", onAbort, { once: true });
-		unsubscribe = deps.subscribeBlockEvents(blockId, (event) => {
-			if (!settled) handlers.onEvent(event);
-		});
+		unsubscribe = deps.subscribeBlockEvents(
+			target.blockId,
+			(event) => {
+				if (!settled) handlers.onEvent(event);
+			},
+			target.host !== undefined
+				? { host: target.host, ...(target.sessionId !== undefined ? { sessionId: target.sessionId } : {}) }
+				: undefined,
+		);
 		timeoutHandle = {
 			handle: timers.setTimer(
 				() => settle(handlers.onTimeout?.() ?? { outcome: "timed_out" }),
@@ -177,12 +208,12 @@ async function runEventWait(
  */
 async function probeExit(
 	rex: Pick<RexClient, "queryBlockProcess">,
-	blockId: string,
+	pane: Pick<PaneEntry, "blockId" | "host">,
 	ctx: EventWaitContext,
 	onExit: (exit: RexLastExit) => void,
 ): Promise<void> {
 	try {
-		const res = await rex.queryBlockProcess(blockId, ctx.signal);
+		const res = await rex.queryBlockProcess(pane.blockId, ctx.signal, paneServerScope(pane));
 		if (!ctx.isSettled() && res.ok && res.lastExit && res.foreground === null) onExit(res.lastExit);
 	} catch {
 		// Probe failures are not fatal: events, timeout, or abort settle the wait.
@@ -195,8 +226,13 @@ export async function waitForPaneExit(
 	blockId: string,
 	timeoutSeconds: number,
 	signal?: AbortSignal,
+	scope?: RexServerScope,
 ): Promise<PaneWaitResult> {
-	const waited = await rex.waitBlock(sessionId, blockId, { timeoutSeconds, signal });
+	const waited = await rex.waitBlock(sessionId, blockId, {
+		timeoutSeconds,
+		signal,
+		...(scope?.server !== undefined ? { server: scope.server } : {}),
+	});
 	if (!waited.ok) {
 		return waited.error === "aborted" ? { outcome: "aborted" } : { outcome: "error", error: waited.error };
 	}
@@ -243,7 +279,8 @@ export function waitForPaneStatus(
 	options: WaitBounds & { readonly stopOnBlocked: boolean },
 ): Promise<PaneWaitResult> {
 	const { timers, stopOnBlocked } = options;
-	return runEventWait(deps, entry.blockId, options, (ctx) => {
+	const scope = paneServerScope(entry);
+	return runEventWait(deps, entry, options, (ctx) => {
 		let sawActive = false;
 		// Bumped on every live root status event; a probe that started before one is stale.
 		let liveSeq = 0;
@@ -284,10 +321,10 @@ export function waitForPaneStatus(
 		const probe = async (): Promise<void> => {
 			const seqAtStart = liveSeq;
 			try {
-				const res = await deps.rex.queryBlockProgramStatus(sessionId, entry.blockId, ctx.signal);
+				const res = await deps.rex.queryBlockProgramStatus(sessionId, entry.blockId, ctx.signal, scope);
 				if (ctx.isSettled() || liveSeq !== seqAtStart || !res.ok) return;
 				if (res.root && isStatusSnapshotStale(entry, res.root)) return;
-				deps.recordProbedStatus(entry.blockId, res.root);
+				deps.recordProbedStatus(entry.blockId, res.root, { host: entry.host });
 				onRootStatus(res.root);
 			} catch {
 				// Probe failures are not fatal: live events, timeout, or abort settle the wait.
@@ -295,7 +332,7 @@ export function waitForPaneStatus(
 		};
 		const probeAll = (): void => {
 			void probe();
-			void probeExit(deps.rex, entry.blockId, ctx, (exit) => ctx.settle(exitedResult(exit)));
+			void probeExit(deps.rex, entry, ctx, (exit) => ctx.settle(exitedResult(exit)));
 		};
 
 		return {
@@ -338,10 +375,11 @@ export function waitForPaneStatus(
  */
 export function waitForPanePort(
 	deps: Pick<WaitPrimitiveDeps, "rex" | "subscribeBlockEvents">,
-	entry: Pick<PaneEntry, "blockId">,
+	entry: Pick<PaneEntry, "blockId" | "host" | "sessionId">,
 	options: WaitBounds & { readonly targetPort?: number },
 ): Promise<PaneWaitResult> {
 	const { timers, targetPort } = options;
+	const scope = paneServerScope(entry);
 	const matches = (ports: readonly RexListeningPort[]): boolean =>
 		targetPort === undefined ? ports.length > 0 : ports.some((p) => p.port === targetPort);
 	const ready = (ports: readonly RexListeningPort[]): PaneWaitResult => ({
@@ -350,7 +388,7 @@ export function waitForPanePort(
 		...(targetPort !== undefined ? { targetPort } : {}),
 	});
 
-	return runEventWait(deps, entry.blockId, options, (ctx) => {
+	return runEventWait(deps, entry, options, (ctx) => {
 		let probeInFlight = false;
 		let probeRequested = false;
 		let pollTimer: { readonly handle: unknown } | null = null;
@@ -370,7 +408,7 @@ export function waitForPanePort(
 			probeInFlight = true;
 			clearPollTimer();
 			try {
-				const res = await deps.rex.queryBlockPorts(entry.blockId, ctx.signal);
+				const res = await deps.rex.queryBlockPorts(entry.blockId, ctx.signal, scope);
 				if (ctx.isSettled()) return;
 				if (res.ok && matches(res.ports)) {
 					ctx.settle(ready(res.ports));
@@ -396,7 +434,7 @@ export function waitForPanePort(
 		};
 		const probeAll = (): void => {
 			void probe();
-			void probeExit(deps.rex, entry.blockId, ctx, (exit) => ctx.settle(exitedResult(exit)));
+			void probeExit(deps.rex, entry, ctx, (exit) => ctx.settle(exitedResult(exit)));
 		};
 
 		return {
@@ -491,16 +529,17 @@ function patternMatchedResult(
  */
 export function waitForPanePattern(
 	deps: Pick<WaitPrimitiveDeps, "rex" | "subscribeBlockEvents">,
-	entry: Pick<PaneEntry, "blockId" | "readCursor">,
+	entry: Pick<PaneEntry, "blockId" | "readCursor" | "host" | "sessionId">,
 	options: WaitBounds & {
 		readonly condition: Extract<WaitCondition, { kind: "pattern" }>;
 		readonly onCursorReset?: () => void;
 	},
 ): Promise<PaneWaitResult> {
 	const { timers, condition } = options;
+	const scope = paneServerScope(entry);
 	const scan = createPatternScanner(condition, entry.readCursor, options.onCursorReset);
 
-	return runEventWait(deps, entry.blockId, options, (ctx) => {
+	return runEventWait(deps, entry, options, (ctx) => {
 		// Set once the pane exits; polling stops and only the final capture can still match.
 		let pendingExit: { readonly exit: RexLastExit; readonly result: PaneWaitResult } | null = null;
 		let pollInFlight = false;
@@ -519,7 +558,7 @@ export function waitForPanePattern(
 			if (ctx.isSettled() || pendingExit || pollInFlight) return;
 			pollInFlight = true;
 			try {
-				const captured = await deps.rex.captureBlock(entry.blockId, pollAbort.signal);
+				const captured = await deps.rex.captureBlock(entry.blockId, pollAbort.signal, scope);
 				if (ctx.isSettled() || pendingExit) return;
 				if (captured.ok) {
 					const hit = scan(captured);
@@ -551,7 +590,7 @@ export function waitForPanePattern(
 			clearPollTimer();
 			pollAbort.abort();
 			try {
-				const captured = await deps.rex.captureBlock(entry.blockId, ctx.signal);
+				const captured = await deps.rex.captureBlock(entry.blockId, ctx.signal, scope);
 				const hit = captured.ok ? scan(captured) : null;
 				ctx.settle(hit ? patternMatchedResult(condition.pattern, hit, exit) : pendingExit.result);
 			} catch {
@@ -559,7 +598,7 @@ export function waitForPanePattern(
 			}
 		};
 		const checkExit = (): void => {
-			void probeExit(deps.rex, entry.blockId, ctx, (exit) => void settleExited(exit));
+			void probeExit(deps.rex, entry, ctx, (exit) => void settleExited(exit));
 		};
 
 		return {
@@ -602,6 +641,24 @@ export function needsSession(entry: PaneEntry, condition: WaitCondition): boolea
 	return !isAlreadyExited(entry) && (condition.kind === "exit" || condition.kind === "status");
 }
 
+/**
+ * The session a wait on `entry` addresses. A remote pane's session lives on its own host, so the
+ * caller's session (the local one) is never used for it.
+ */
+export function waitSessionFor(
+	entry: Pick<PaneEntry, "host" | "sessionId">,
+	localSessionId: string | undefined,
+): string | undefined {
+	return entry.host !== undefined ? entry.sessionId : localSessionId;
+}
+
+/** Why a wait on a remote pane that needs its session cannot run when none was recorded; null otherwise. */
+export function remoteSessionError(entry: PaneEntry, condition: WaitCondition): string | null {
+	if (entry.host === undefined || entry.sessionId !== undefined || !needsSession(entry, condition)) return null;
+	const paneRef = formatPaneRef(entry.label, entry.blockId);
+	return `Pane ${paneRef} runs on Rex host ${sanitizeSingleLine(entry.host, 128)} and has no recorded Rex session; cannot wait on it.`;
+}
+
 export interface WaitConditionOptions extends WaitBounds {
 	readonly condition: WaitCondition;
 	/** Pattern waits with `sinceLastRead`: the read cursor could not be located in the output. */
@@ -627,7 +684,7 @@ export async function runWaitCondition(
 			...(lastExit.error ? { error: lastExit.error } : {}),
 		};
 		if (condition.kind === "pattern") {
-			const captured = await deps.rex.captureBlock(entry.blockId, signal);
+			const captured = await deps.rex.captureBlock(entry.blockId, signal, paneServerScope(entry));
 			if (signal?.aborted) return { outcome: "aborted" };
 			const hit = captured.ok ? createPatternScanner(condition, entry.readCursor, options.onCursorReset)(captured) : null;
 			if (hit) return patternMatchedResult(condition.pattern, hit, exit);
@@ -636,7 +693,7 @@ export async function runWaitCondition(
 	}
 	switch (condition.kind) {
 		case "exit":
-			return waitForPaneExit(deps.rex, sessionId!, entry.blockId, timeoutSeconds, signal);
+			return waitForPaneExit(deps.rex, sessionId!, entry.blockId, timeoutSeconds, signal, paneServerScope(entry));
 		case "port":
 			return waitForPanePort(deps, entry, {
 				timeoutSeconds,

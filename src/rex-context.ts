@@ -77,18 +77,20 @@ export function buildRexContextBlock(input: string | RexContextData): string {
 		"When using the `rex` CLI, commands default to this Rex session and pane unless you target another one explicitly.",
 	];
 
-	const trackedIds = new Set<string>();
+	// Siblings are blocks of the local session, so only a pane tracked locally accounts for one: a pane on
+	// another Rex host may share its block ID without being the same pane.
+	const trackedLocally = new Set<string>();
 	if (data.panes && data.panes.length > 0) {
 		lines.push("Tracked Rex panes (use `rex_pane` tool to read/interact):");
 		for (const entry of data.panes) {
-			trackedIds.add(entry.blockId);
+			if (entry.host === undefined) trackedLocally.add(entry.blockId);
 			lines.push(sanitizeContextLine(formatPaneSummary(entry)));
 		}
 	}
 
 	const rawSiblings = data.topology?.siblingPanes ?? [];
 	const untrackedSiblings = rawSiblings.filter(
-		(s) => s.blockId !== data.rexBlock && !trackedIds.has(s.blockId),
+		(s) => s.blockId !== data.rexBlock && !trackedLocally.has(s.blockId),
 	);
 	if (untrackedSiblings.length > 0) {
 		const shown = untrackedSiblings.slice(0, MAX_SIBLING_CONTEXT_PANES).map((s) => {

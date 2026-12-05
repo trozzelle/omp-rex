@@ -4,13 +4,21 @@ import {
 	formatPaneSummary,
 	formatSiblingTerminalSummary,
 	getUntrackedSiblingTerminals,
+	paneServerScope,
 	refreshPaneMetadata,
 	resolveBlockTarget,
 	shortBlockId,
+	type PaneEntry,
 	type PaneRegistry,
 } from "./pane-registry.ts";
-import type { ReleaseBlockSuppression, WatcherStatus } from "./pane-watcher.ts";
+import type { ReleaseBlockSuppression, SuppressBlockEventsOptions, WatcherStatus } from "./pane-watcher.ts";
 import { formatAgentRadar, listBlocksForSessions, scanAgents } from "./rex-agents.ts";
+import {
+	formatManagedForwardSummary,
+	forwardTargetHost,
+	type ForwardCloseAllResult,
+	type ForwardManager,
+} from "./rex-forwards.ts";
 import {
 	OMP_LUA_ACTION_NAMES,
 	renderOmpLua,
@@ -27,11 +35,18 @@ import {
 import {
 	REX_TERMINAL_CREATOR,
 	isValidRexBlock,
+	normalizeRexHost,
 	supportsResumeEnvRules,
 	type RexBlockInfo,
 	type RexClient,
+	type RexHomeInfo,
+	type RexHostCheckEntry,
+	type RexHostInfo,
+	type RexServerForwardInfo,
+	type RexSimpleResult,
 	type RuleVariant,
 } from "./rex.ts";
+import { sanitizeSingleLine } from "./text.ts";
 
 export interface RexCommandResult {
 	readonly message: string;
@@ -55,9 +70,16 @@ export interface RexCommandDeps {
 		| "queryBlockProcess"
 		| "queryBlockPorts"
 		| "queryBlockProgramStatus"
+		| "listHosts"
+		| "checkHosts"
+		| "openTarget"
+		| "listForwards"
+		| "closeForwards"
 	> &
 		Partial<Pick<RexClient, "queryServerActions">>;
 	readonly registry: PaneRegistry;
+	/** Session-managed port forwards. Without it `/rex open` cannot forward a pane port and nothing is closed alongside the panes. */
+	readonly forwards?: ForwardManager;
 	readonly config: OmpRexConfig;
 	readonly configWarning?: string;
 	readonly rexBlock: string | null;
@@ -66,8 +88,9 @@ export interface RexCommandDeps {
 	readonly resolveSessionId: () => Promise<string | null>;
 	readonly onRegistryChanged: () => void;
 	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
+	/** Blocks of the local session that closed; a closed remote pane is never reported, as its ID may be a local sibling's. */
 	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
-	readonly suppressBlockEvents?: (blockId: string) => ReleaseBlockSuppression;
+	readonly suppressBlockEvents?: (blockId: string, options?: SuppressBlockEventsOptions) => ReleaseBlockSuppression;
 	readonly nowMs?: () => number;
 	/** Interactive picker (OMP UI). When absent, commands that need a target keep their usage hints. */
 	readonly select?: (title: string, options: string[]) => Promise<string | undefined>;
@@ -91,6 +114,9 @@ const SUBCOMMANDS = [
 	"clean",
 	"rule",
 	"lua",
+	"hosts",
+	"open",
+	"forward",
 ] as const;
 const AGENTS_FLAGS = ["--all", "--blocked", "--self"] as const;
 const AGENTS_FLAG_SET: ReadonlySet<string> = new Set(AGENTS_FLAGS);
@@ -116,6 +142,20 @@ const RULE_USAGE = "/rex rule [full|minimal] [--write] [--env|--no-env]";
 const LUA_USAGE = "/rex lua [full|minimal] [--write] [--env|--no-env] [--no-actions]";
 const FOCUS_USAGE = "Usage: /rex focus <target> | /rex focus [--all]";
 const WATCH_USAGE = "Usage: /rex watch <target> [--writable|--readonly] [--wake|--no-wake]";
+const HOSTS_USAGE = "/rex hosts [--check]";
+const OPEN_USAGE = "/rex open [<target|url|path>] [--url-only]";
+const FORWARD_USAGE = "/rex forward [ls | close [<id> | --all | --orphaned]]";
+const FORWARD_CLOSE_USAGE = "/rex forward close <id> | --all | --orphaned";
+const FORWARD_OPS = ["ls", "close"] as const;
+const FORWARD_CLOSE_FLAGS = ["--all", "--orphaned"] as const;
+const URL_ONLY_FLAG = "--url-only";
+const UNSUPPORTED_OPEN_MESSAGE =
+	"Your Rex CLI does not support `rex open` yet; upgrade Rex CLI to >= 0.1.0-preview.27. Forwarding a pane port with /rex open <pane> still works.";
+const NO_FORWARDS_CLOSED: ForwardCloseAllResult = { closedCount: 0, warnings: [] };
+const MAX_DISPLAY_CHARS = 200;
+const MAX_ERROR_CHARS = 300;
+const MAX_HOST_CHARS = 64;
+const MAX_PANE_LABEL_CHARS = 64;
 const CANCELLED: RexCommandResult = { level: "info", message: "Cancelled." };
 type SelectFn = NonNullable<RexCommandDeps["select"]>;
 function completeExclusiveOptions(
@@ -140,9 +180,29 @@ function completeExclusiveOptions(
 	return matches.length > 0 ? matches : null;
 }
 
+/** Tracked panes whose label, short ID, or block ID starts with `current`, as completions. */
+function completePanes(
+	entries: readonly PaneEntry[],
+	current: string,
+	withPrefix: (candidate: string) => string,
+): Array<{ value: string; label: string }> {
+	return entries
+		.filter(
+			(e) =>
+				e.label.toLowerCase().startsWith(current) ||
+				shortBlockId(e.blockId).toLowerCase().startsWith(current) ||
+				e.blockId.toLowerCase().startsWith(current),
+		)
+		.map((e) => ({
+			value: withPrefix(shortBlockId(e.blockId)),
+			label: `${e.label} [${shortBlockId(e.blockId)}]`,
+		}));
+}
+
 export function getRexArgumentCompletions(
 	prefix: string,
 	registry?: PaneRegistry,
+	forwards?: Pick<ForwardManager, "list">,
 ): Array<{ value: string; label: string }> | null {
 	const hasTrailingSpace = /\s$/.test(prefix);
 	const tokens = prefix.trim().split(/\s+/).filter(Boolean);
@@ -188,15 +248,41 @@ export function getRexArgumentCompletions(
 		}
 		const tracked = registry?.list() ?? [];
 		const entries = sub === "unwatch" ? tracked.filter((e) => e.role === "watched") : tracked;
-		for (const e of entries) {
-			if (
-				e.label.toLowerCase().startsWith(current) ||
-				shortBlockId(e.blockId).toLowerCase().startsWith(current) ||
-				e.blockId.toLowerCase().startsWith(current)
-			) {
+		out.push(...completePanes(entries, current, withPrefix));
+		return out.length > 0 ? out : null;
+	}
+
+	if (sub === "hosts") {
+		return completeExclusiveOptions(["--check"], {}, leadingTokens.slice(1), current, withPrefix);
+	}
+
+	if (sub === "open") {
+		const used = leadingTokens.slice(1);
+		const out: Array<{ value: string; label: string }> = [];
+		if (!used.includes(URL_ONLY_FLAG) && URL_ONLY_FLAG.startsWith(current)) {
+			out.push({ value: withPrefix(URL_ONLY_FLAG), label: URL_ONLY_FLAG });
+		}
+		// One target at most; the flag may come before or after it.
+		if (!used.some((token) => !token.startsWith("-")) && !current.startsWith("-")) {
+			out.push(...completePanes(registry?.list() ?? [], current, withPrefix));
+		}
+		return out.length > 0 ? out : null;
+	}
+
+	if (sub === "forward") {
+		if (leadingTokens.length === 1) {
+			const ops = FORWARD_OPS.filter((op) => op.startsWith(current));
+			return ops.length > 0 ? ops.map((op) => ({ value: withPrefix(op), label: op })) : null;
+		}
+		if (leadingTokens.length > 2 || leadingTokens[1].toLowerCase() !== "close") return null;
+		const out: Array<{ value: string; label: string }> = FORWARD_CLOSE_FLAGS.filter((flag) =>
+			flag.startsWith(current),
+		).map((flag) => ({ value: withPrefix(flag), label: flag }));
+		for (const fwd of forwards?.list() ?? []) {
+			if (fwd.id.toLowerCase().startsWith(current)) {
 				out.push({
-					value: withPrefix(shortBlockId(e.blockId)),
-					label: `${e.label} [${shortBlockId(e.blockId)}]`,
+					value: withPrefix(fwd.id),
+					label: `${fwd.id} [${fwd.kind}] ${display(fwd.target, 60)}`,
 				});
 			}
 		}
@@ -454,14 +540,32 @@ async function handleAgents(
 	};
 }
 
+/** A block to focus and the Rex host it runs on: no host for a block of the local server. */
 type FocusTarget =
-	| { readonly ok: true; readonly blockId: string; readonly label: string | null }
+	| {
+			readonly ok: true;
+			readonly blockId: string;
+			readonly label: string | undefined;
+			readonly host: string | undefined;
+	  }
 	| { readonly ok: false; readonly error: string };
 
 async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise<FocusTarget> {
+	// Only a tracked pane can live on a remote host, and it brings its host along.
 	const tracked = deps.registry.resolveTarget(target);
-	if (tracked.ok) return { ok: true, blockId: tracked.entry.blockId, label: tracked.entry.label };
+	if (tracked.ok) {
+		const { blockId, label, host } = tracked.entry;
+		return { ok: true, blockId, label, host };
+	}
 	if (tracked.reason !== "not_found") return { ok: false, error: tracked.error };
+
+	// Every other source belongs to the local Rex server: a block is never matched to a tracked pane by its ID.
+	const local = (block: { readonly blockId: string; readonly label?: string }): FocusTarget => ({
+		ok: true,
+		blockId: block.blockId,
+		label: block.label || undefined,
+		host: undefined,
+	});
 
 	const notFound = (trimmed: string): string => `No Rex pane matching "${trimmed}".`;
 	const listErrors: string[] = [];
@@ -471,7 +575,7 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 		if (listed.ok) {
 			deps.onSessionBlocksListed?.(listed.blocks);
 			const matched = resolveBlockTarget(target, listed.blocks, notFound);
-			if (matched.ok) return { ok: true, blockId: matched.item.blockId, label: matched.item.label || null };
+			if (matched.ok) return local(matched.item);
 			if (matched.reason !== "not_found") return { ok: false, error: matched.error };
 		} else {
 			listErrors.push(listed.error);
@@ -479,7 +583,7 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 	}
 
 	if (target.startsWith("block:") && target.length > "block:".length && isValidRexBlock(target)) {
-		return { ok: true, blockId: target, label: null };
+		return local({ blockId: target });
 	}
 
 	// Short IDs and labels listed by `/rex agents --all` can belong to other sessions.
@@ -493,7 +597,7 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 			else listErrors.push(res.error);
 		}
 		const matched = resolveBlockTarget(target, blocks, notFound);
-		if (matched.ok) return { ok: true, blockId: matched.item.blockId, label: matched.item.label || null };
+		if (matched.ok) return local(matched.item);
 		if (matched.reason !== "not_found") return { ok: false, error: matched.error };
 	} else {
 		listErrors.push(sessions.error);
@@ -508,13 +612,20 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 	};
 }
 
+/**
+ * Focuses a block on `host` (a Rex host label), or on the local server when there is none. The
+ * caller says where the block lives: block IDs are only unique within one Rex server, so neither
+ * the pane registry nor anything else can tell a block's host from its ID.
+ */
 async function focusBlockById(
 	blockId: string,
-	label: string | null,
+	label: string | undefined,
 	deps: RexCommandDeps,
+	host?: string,
 ): Promise<RexCommandResult> {
-	const ref = label ? formatPaneRef(label, blockId) : blockId;
-	const focused = await deps.rex.focusBlock(blockId);
+	const where = host !== undefined ? ` on ${display(host, MAX_HOST_CHARS)}` : "";
+	const ref = `${label ? formatPaneRef(label, blockId) : blockId}${where}`;
+	const focused = await deps.rex.focusBlock(blockId, undefined, paneServerScope({ host }));
 	if (!focused.ok) {
 		return {
 			level: "error",
@@ -538,7 +649,9 @@ async function focusViaPicker(select: SelectFn, deps: RexCommandDeps): Promise<R
 			siblings = getUntrackedSiblingTerminals(listed.blocks, deps.rexBlock, deps.registry);
 		}
 	}
-	const items = buildFocusPickerItems(deps.registry.list(), siblings);
+	// A pick is resolved against the list the picker was built from, not looked up by block ID later.
+	const tracked = deps.registry.list();
+	const items = buildFocusPickerItems(tracked, siblings);
 	if (items.length === 0) {
 		return { level: "info", message: "No Rex panes to focus." };
 	}
@@ -546,9 +659,11 @@ async function focusViaPicker(select: SelectFn, deps: RexCommandDeps): Promise<R
 	if (outcome.failure) return outcome.failure;
 	const picked = outcome.item;
 	if (!picked) return CANCELLED;
-	const label =
-		deps.registry.get(picked.id)?.label ?? siblings.find((b) => b.blockId === picked.id)?.label;
-	return focusBlockById(picked.id, label || null, deps);
+	// An item carries the host of the pane it stands for: a sibling of this session and a tracked remote pane
+	// can share a block ID, so the ID alone cannot say which one was picked.
+	const pane = tracked.find((entry) => entry.blockId === picked.id && entry.host === picked.host);
+	const label = pane?.label ?? siblings.find((b) => b.blockId === picked.id)?.label;
+	return focusBlockById(picked.id, label, deps, picked.host);
 }
 
 async function focusViaServerPicker(select: SelectFn, deps: RexCommandDeps): Promise<RexCommandResult> {
@@ -576,10 +691,11 @@ async function focusViaServerPicker(select: SelectFn, deps: RexCommandDeps): Pro
 	if (outcome.failure) return outcome.failure;
 	const picked = outcome.item;
 	if (!picked) return CANCELLED;
-	const label =
-		agents.find((a) => a.blockId === picked.id)?.label ??
-		deps.registry.get(picked.id)?.label;
-	return focusBlockById(picked.id, label || null, deps);
+	// An item carries the host of the pane it stands for. A scanned agent is a block of the local server, so a
+	// tracked pane on another host that shares its ID is a different pane, listed beside it.
+	const agent = picked.host === undefined ? agents.find((a) => a.blockId === picked.id) : undefined;
+	const pane = tracked.find((entry) => entry.blockId === picked.id && entry.host === picked.host);
+	return focusBlockById(picked.id, agent?.label ?? pane?.label, deps, picked.host);
 }
 
 async function handleFocus(
@@ -624,7 +740,7 @@ async function handleFocus(
 	if (!resolved.ok) {
 		return { level: "error", message: resolved.error };
 	}
-	return focusBlockById(resolved.blockId, resolved.label, deps);
+	return focusBlockById(resolved.blockId, resolved.label, deps, resolved.host);
 }
 
 async function handleWatch(
@@ -679,9 +795,10 @@ async function handleWatch(
 	let target = explicitTarget;
 	if (target === undefined) {
 		const siblings = getUntrackedSiblingTerminals(listed.blocks, deps.rexBlock, deps.registry);
+		// A pane watched on another host is not a block of this session, so it cannot be watched from here.
 		const items = buildWatchPickerItems(
 			siblings,
-			deps.registry.list().filter((e) => e.role === "watched"),
+			deps.registry.list().filter((e) => e.role === "watched" && e.host === undefined),
 		);
 		if (items.length === 0) {
 			return { level: "info", message: "No Rex panes available to watch." };
@@ -711,7 +828,18 @@ async function handleWatch(
 		};
 	}
 
+	// Unscoped on purpose: without a host, `upsertWatched` below keeps the pane it finds under this ID (the local
+	// one, else the only one on any host), so this block of the local session must not take over a pane that is
+	// tracked on another host under the same ID.
 	const existing = deps.registry.get(block.blockId);
+	if (existing?.host !== undefined) {
+		const blockRef = formatPaneRef(display(block.label, MAX_PANE_LABEL_CHARS) || shortBlockId(block.blockId), block.blockId);
+		const trackedRef = formatPaneRef(display(existing.label, MAX_PANE_LABEL_CHARS), existing.blockId);
+		return {
+			level: "warning",
+			message: `Cannot watch ${blockRef}: its block ID is already tracked as ${trackedRef} on ${display(existing.host, MAX_HOST_CHARS)}. Stop tracking that pane first (/rex unwatch, or /rex clean for an owned pane).`,
+		};
+	}
 	if (existing?.role === "owned" && writable === false) {
 		return {
 			level: "warning",
@@ -726,7 +854,7 @@ async function handleWatch(
 		createdAt: nowMs(),
 	});
 
-	await refreshPaneMetadata(deps.rex, deps.registry, block.blockId, nowMs());
+	await refreshPaneMetadata(deps.rex, deps.registry, block.blockId, nowMs(), undefined, { host: undefined });
 	deps.onRegistryChanged();
 
 	const note =
@@ -737,8 +865,14 @@ async function handleWatch(
 }
 
 async function handleUnwatch(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
-	let target = tokens[1];
-	if (!target) {
+	let entry: PaneEntry;
+	if (tokens[1] !== undefined) {
+		const resolved = deps.registry.resolveTarget(tokens[1]);
+		if (!resolved.ok) {
+			return { level: "warning", message: resolved.error };
+		}
+		entry = resolved.entry;
+	} else {
 		if (!deps.select) {
 			return { level: "warning", message: "Usage: /rex unwatch <target>" };
 		}
@@ -749,54 +883,120 @@ async function handleUnwatch(tokens: readonly string[], deps: RexCommandDeps): P
 		const outcome = await pickItem(deps.select, "Unwatch Rex pane", items);
 		if (outcome.failure) return outcome.failure;
 		if (!outcome.item) return CANCELLED;
-		target = outcome.item.id;
+		// A pick names its pane by block ID and host together: panes on several hosts may share the ID.
+		const picked = deps.registry.get(outcome.item.id, { host: outcome.item.host });
+		if (!picked) return { level: "warning", message: "That pane is no longer tracked." };
+		entry = picked;
 	}
-	const resolved = deps.registry.resolveTarget(target);
-	if (!resolved.ok) {
-		return { level: "warning", message: resolved.error };
-	}
-	if (resolved.entry.role === "owned") {
+	if (entry.role === "owned") {
 		return {
 			level: "warning",
-			message: `${formatPaneRef(resolved.entry.label, resolved.entry.blockId)} is an owned companion pane. Use /rex clean or rex_pane close instead.`,
+			message: `${formatPaneRef(entry.label, entry.blockId)} is an owned companion pane. Use /rex clean or rex_pane close instead.`,
 		};
 	}
-	deps.registry.remove(resolved.entry.blockId);
+	deps.registry.remove(entry.blockId, { host: entry.host });
 	deps.onRegistryChanged();
 	return {
 		level: "info",
-		message: `Stopped watching ${formatPaneRef(resolved.entry.label, resolved.entry.blockId)} (pane left open).`,
+		message: `Stopped watching ${formatPaneRef(entry.label, entry.blockId)} (pane left open).`,
 	};
 }
 
-async function handleClean(deps: RexCommandDeps): Promise<RexCommandResult> {
-	const ownedIds = deps.registry
-		.list()
-		.filter((e) => e.role === "owned")
-		.map((e) => e.blockId);
-	if (ownedIds.length === 0) {
-		return { level: "info", message: "No owned companion panes to close." };
+export interface OwnedPaneCloseGroup {
+	/** The Rex host the panes run on; undefined for the local session. */
+	readonly host: string | undefined;
+	readonly blockIds: readonly string[];
+	readonly result: RexSimpleResult;
+}
+
+/**
+ * Closes every owned pane with one `rex block close` per host (hosts compare without regard to case), all hosts
+ * concurrently. A group's panes leave the registry only when its close succeeded, so a failed host keeps its panes
+ * tracked. Watched panes are never touched.
+ */
+export async function closeOwnedPanes(
+	rex: Pick<RexClient, "closeBlocks">,
+	registry: PaneRegistry,
+	options: {
+		readonly timeoutMs?: number;
+		/** Mutes the watcher's close notifications for each pane, on the host it runs on, until the closes finish. */
+		readonly suppress?: (blockId: string, options?: SuppressBlockEventsOptions) => ReleaseBlockSuppression;
+	} = {},
+): Promise<OwnedPaneCloseGroup[]> {
+	// A group keeps the spelling of the host its first pane was tracked under.
+	const panesByHost = new Map<string, { readonly host: string | undefined; readonly panes: PaneEntry[] }>();
+	for (const entry of registry.list()) {
+		if (entry.role !== "owned") continue;
+		const key = normalizeRexHost(entry.host);
+		const group = panesByHost.get(key);
+		if (group) group.panes.push(entry);
+		else panesByHost.set(key, { host: entry.host, panes: [entry] });
 	}
-	const releases = ownedIds.map((id) => deps.suppressBlockEvents?.(id));
+	const releases = [...panesByHost.values()]
+		.flatMap(({ panes }) => panes)
+		.map((pane) => options.suppress?.(pane.blockId, { host: pane.host }));
 	try {
-		const closed = await deps.rex.closeBlocks(ownedIds);
-		if (!closed.ok) {
-			return { level: "error", message: `Failed to close owned panes: ${closed.error}` };
-		}
-		for (const id of ownedIds) {
-			deps.registry.remove(id);
-		}
-		deps.onBlocksClosed?.(ownedIds);
-		deps.onRegistryChanged();
-		return {
-			level: "info",
-			message: `Closed ${ownedIds.length} owned companion ${ownedIds.length === 1 ? "pane" : "panes"} (watched panes untouched).`,
-		};
+		return await Promise.all(
+			[...panesByHost.values()].map(async ({ host, panes }) => {
+				const blockIds = panes.map((pane) => pane.blockId);
+				const result = await rex.closeBlocks(
+					blockIds,
+					undefined,
+					options.timeoutMs,
+					paneServerScope({ host }),
+				);
+				if (result.ok) {
+					for (const pane of panes) registry.remove(pane.blockId, { host: pane.host });
+				}
+				return { host, blockIds, result };
+			}),
+		);
 	} finally {
 		for (const release of releases) {
 			release?.();
 		}
 	}
+}
+
+async function handleClean(deps: RexCommandDeps): Promise<RexCommandResult> {
+	const [groups, forwards] = await Promise.all([
+		closeOwnedPanes(deps.rex, deps.registry, { suppress: deps.suppressBlockEvents }),
+		deps.forwards?.closeAll() ?? NO_FORWARDS_CLOSED,
+	]);
+	const closedGroups = groups.filter((group) => group.result.ok);
+	const closedIds = closedGroups.flatMap((group) => group.blockIds);
+	if (closedIds.length > 0) {
+		// Only a pane of the local session can have been a sibling of the OMP pane: a remote pane may share its ID.
+		const closedLocally = closedGroups.filter((group) => group.host === undefined).flatMap((group) => group.blockIds);
+		if (closedLocally.length > 0) deps.onBlocksClosed?.(closedLocally);
+		deps.onRegistryChanged();
+	}
+
+	const closed: string[] = [];
+	if (closedIds.length > 0) {
+		closed.push(`${closedIds.length} owned companion ${closedIds.length === 1 ? "pane" : "panes"}`);
+	}
+	if (forwards.closedCount > 0) {
+		closed.push(`${forwards.closedCount} managed port ${forwards.closedCount === 1 ? "forward" : "forwards"}`);
+	}
+	const lines = closed.length > 0 ? [`Closed ${closed.join(" and ")} (watched panes untouched).`] : [];
+	let failed = false;
+	for (const group of groups) {
+		if (group.result.ok) continue;
+		failed = true;
+		const where = group.host !== undefined ? ` on ${display(group.host, MAX_HOST_CHARS)}` : "";
+		lines.push(`Failed to close owned panes${where}: ${display(group.result.error, MAX_ERROR_CHARS)}`);
+	}
+	for (const warning of forwards.warnings) {
+		lines.push(`warning: ${display(warning, MAX_ERROR_CHARS)}`);
+	}
+	if (lines.length === 0) {
+		return { level: "info", message: "No owned companion panes or managed port forwards to close." };
+	}
+	return {
+		level: failed ? "error" : forwards.warnings.length > 0 ? "warning" : "info",
+		message: lines.join("\n"),
+	};
 }
 
 async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
@@ -807,6 +1007,8 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 	const wStatus = deps.watcherStatus();
 	const watcherLabel =
 		wStatus === "idle" && allPanes.length === 0 ? "idle (no tracked panes)" : wStatus;
+	const remotePanes = summarizeRemotePanes(allPanes);
+	const managedForwards = deps.forwards?.list().length ?? 0;
 
 	const [serverStatus, trustRule, serverRecords, serverActions] = await Promise.all([
 		deps.rex.queryServerStatus(),
@@ -824,6 +1026,8 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 			: []),
 		`  Watcher: ${watcherLabel}`,
 		`  Tracked panes: ${ownedCount} owned, ${watchedCount} watched`,
+		...(remotePanes ? [`  Remote panes: ${remotePanes}`] : []),
+		...(managedForwards > 0 ? [`  Managed forwards: ${managedForwards}`] : []),
 		`  Config: sessionContext=${deps.config.sessionContext}, closeOwnedOnExit=${deps.config.closeOwnedOnExit}, defaultPlacement=${deps.config.defaultPlacement}, captureMaxLines=${deps.config.captureMaxLines}, wakeCooldownMs=${deps.config.wakeCooldownMs}, autoRename=${deps.config.autoRename}, statusBar=${deps.config.statusBar}`,
 	];
 
@@ -884,6 +1088,371 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 	return { level: "info", message: lines.join("\n") };
 }
 
+/** "gpu-box (2), build (1)": how many tracked panes run on each Rex host; empty when all are local. */
+function summarizeRemotePanes(panes: readonly PaneEntry[]): string {
+	const counts = new Map<string, number>();
+	for (const pane of panes) {
+		if (pane.host !== undefined) counts.set(pane.host, (counts.get(pane.host) ?? 0) + 1);
+	}
+	return [...counts].map(([host, count]) => `${display(host, MAX_HOST_CHARS)} (${count})`).join(", ");
+}
+
+/** Untrusted CLI, host, or pane text as one safe display line. */
+function display(value: string, maxChars = MAX_DISPLAY_CHARS): string {
+	return sanitizeSingleLine(value, maxChars);
+}
+
+function formatHomeLine(home: RexHomeInfo): string {
+	const label = display(home.label, MAX_HOST_CHARS) || "(unnamed)";
+	const endpoint = display(home.endpoint);
+	const state = `${home.thisMachine ? "this machine" : "another machine"}, ${home.reached ? "reached" : "not reached"}`;
+	return `  Home: ${label}${endpoint ? ` (${endpoint})` : ""} [${state}]`;
+}
+
+function formatHostLine(host: RexHostInfo, check: RexHostCheckEntry | undefined): string {
+	const endpoint = display(host.endpoint);
+	const parts = [`    - ${display(host.label, MAX_HOST_CHARS)}${endpoint ? ` (${endpoint})` : ""}`];
+	if (host.source) parts.push(`source: ${display(host.source, MAX_HOST_CHARS)}`);
+	if (check) {
+		const detail = check.detail ? ` (${display(check.detail)})` : "";
+		parts.push(`status: ${display(check.status, MAX_HOST_CHARS) || "unknown"}${detail}`);
+	}
+	return parts.join("  ");
+}
+
+async function handleHosts(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
+	const extraArgs = tokens.slice(1);
+	const unknown = extraArgs.filter((arg) => arg !== "--check");
+	if (unknown.length > 0) {
+		return {
+			level: "warning",
+			message: `Unknown /rex hosts argument(s): ${display(unknown.join(", "), 80)}. Usage: ${HOSTS_USAGE}`,
+		};
+	}
+	const check = extraArgs.length > 0;
+	const [listed, checked] = await Promise.all([
+		deps.rex.listHosts(),
+		check ? deps.rex.checkHosts() : Promise.resolve(null),
+	]);
+	if (!listed.ok) {
+		return { level: "error", message: `Failed to list Rex hosts: ${display(listed.error, MAX_ERROR_CHARS)}` };
+	}
+	const checks = checked?.ok ? checked.results : [];
+	const checkError = checked !== null && !checked.ok ? display(checked.error, MAX_ERROR_CHARS) : undefined;
+	const checkFor = (label: string): RexHostCheckEntry | undefined =>
+		checks.find((entry) => entry.label.toLowerCase() === label.toLowerCase());
+
+	const lines = ["Rex hosts"];
+	if (listed.home) lines.push(formatHomeLine(listed.home));
+	if (listed.hosts.length === 0) {
+		lines.push("  No configured hosts (add one with `rex hosts add`).");
+	} else {
+		lines.push(`  Configured hosts (${listed.hosts.length}):`);
+		for (const host of listed.hosts) lines.push(formatHostLine(host, checkFor(host.label)));
+	}
+	for (const warning of listed.warnings) lines.push(`  warning: ${display(warning, MAX_ERROR_CHARS)}`);
+	if (checkError !== undefined) lines.push(`  warning: host check failed: ${checkError}`);
+	if (!check && listed.hosts.length > 0) lines.push("  Run /rex hosts --check to test reachability.");
+	return {
+		level: checkError !== undefined || listed.warnings.length > 0 ? "warning" : "info",
+		message: lines.join("\n"),
+	};
+}
+
+/** A picker label for a tracked pane: its state, listening ports, and host. */
+function openPickerLabel(entry: PaneEntry): string {
+	const name = display(entry.label, MAX_PANE_LABEL_CHARS) || shortBlockId(entry.blockId);
+	const ports = [...new Set(entry.ports.map((port) => port.port))];
+	const state =
+		entry.state === "exited"
+			? entry.lastExit
+				? `exited(${entry.lastExit.exitCode})`
+				: "exited"
+			: "running";
+	const meta = [
+		entry.role === "owned" && entry.workerMode ? `worker:${entry.workerMode}` : entry.role,
+		state,
+		ports.length > 0 ? `ports: ${ports.join(", ")}` : "no ports yet",
+	];
+	if (entry.host !== undefined) meta.push(`host: ${display(entry.host, MAX_HOST_CHARS)}`);
+	return `${name} [${shortBlockId(entry.blockId)}] (${meta.join(", ")})`;
+}
+
+/** Tracked panes with listening ports first, each under a label that maps back to exactly one pane. */
+function buildOpenPickerItems(tracked: readonly PaneEntry[]): PickerItem[] {
+	const ordered = [
+		...tracked.filter((entry) => entry.ports.length > 0),
+		...tracked.filter((entry) => entry.ports.length === 0),
+	];
+	const used = new Set<string>();
+	return ordered.map((entry) => {
+		let label = openPickerLabel(entry);
+		if (used.has(label)) label = `${label} (${display(entry.blockId, 128)})`;
+		used.add(label);
+		return { id: entry.blockId, label, ...(entry.host !== undefined ? { host: entry.host } : {}) };
+	});
+}
+
+/** Forwards a tracked pane's first listening port with `rex forward open`, on the pane's own host. */
+async function openPanePort(
+	entry: PaneEntry,
+	urlOnly: boolean,
+	deps: RexCommandDeps,
+): Promise<RexCommandResult> {
+	const forwards = deps.forwards;
+	if (!forwards) return { level: "error", message: "Port forwarding is not available in this session." };
+	const paneRef = formatPaneRef(
+		display(entry.label, MAX_PANE_LABEL_CHARS) || shortBlockId(entry.blockId),
+		entry.blockId,
+	);
+
+	const notes: string[] = [];
+	let ports = entry.ports;
+	const probed = await deps.rex.queryBlockPorts(entry.blockId, undefined, paneServerScope(entry));
+	if (probed.ok) {
+		ports = probed.ports;
+		deps.registry.recordPorts(entry.blockId, probed.ports, { host: entry.host });
+	} else {
+		notes.push(
+			`Could not refresh listening ports (${display(probed.error, MAX_ERROR_CHARS)}); used the last known ports.`,
+		);
+	}
+	const chosen = ports[0];
+	if (!chosen) {
+		return {
+			level: "warning",
+			message: [`Pane ${paneRef} has no listening ports yet; start its server first.`, ...notes].join("\n"),
+		};
+	}
+	const others = [...new Set(ports.map((port) => port.port))].filter((port) => port !== chosen.port);
+	if (others.length > 0) notes.push(`Also listening: ${others.join(", ")}.`);
+
+	const sessionId =
+		entry.host !== undefined ? entry.sessionId : ((await deps.resolveSessionId()) ?? undefined);
+	const started = await forwards.startOpen({
+		...(entry.host !== undefined ? { host: entry.host } : {}),
+		...(sessionId !== undefined ? { sessionId } : {}),
+		target: `http://${forwardTargetHost(chosen.address)}:${chosen.port}`,
+		...(urlOnly ? { urlOnly: true } : {}),
+		paneBlockId: entry.blockId,
+	});
+	if (!started.ok) {
+		return {
+			level: "error",
+			message: `Failed to forward ${paneRef} port ${chosen.port}: ${display(started.error, MAX_ERROR_CHARS)}`,
+		};
+	}
+	const { forward } = started;
+	const lines = [
+		`Started port forward ${formatManagedForwardSummary(forward)}`,
+		`Forwarding ${paneRef} port ${chosen.port}.`,
+		...notes,
+	];
+	if (forward.url !== undefined && !urlOnly) lines.push("Rex opens the URL unless --url-only is set.");
+	lines.push(`It runs until closed: /rex forward close ${forward.id} (or /rex clean).`);
+	return { level: "info", message: lines.join("\n") };
+}
+
+async function openViaPicker(
+	select: SelectFn,
+	urlOnly: boolean,
+	deps: RexCommandDeps,
+): Promise<RexCommandResult> {
+	const tracked = deps.registry.list();
+	if (tracked.length === 0) {
+		return { level: "info", message: "No tracked panes to open. Pass a URL, file path, or pane target." };
+	}
+	const outcome = await pickItem(select, "Open Rex pane port", buildOpenPickerItems(tracked));
+	if (outcome.failure) return outcome.failure;
+	if (!outcome.item) return CANCELLED;
+	const entry = deps.registry.get(outcome.item.id, { host: outcome.item.host });
+	if (!entry) return { level: "warning", message: "That pane is no longer tracked." };
+	return openPanePort(entry, urlOnly, deps);
+}
+
+async function handleOpen(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
+	const args = tokens.slice(1);
+	const flags = args.filter((arg) => arg.startsWith("-"));
+	const positional = args.filter((arg) => !arg.startsWith("-"));
+	const unknownFlag = flags.find((flag) => flag !== URL_ONLY_FLAG);
+	if (unknownFlag !== undefined) {
+		return {
+			level: "warning",
+			message: `Unknown /rex open option "${display(unknownFlag, 40)}". Usage: ${OPEN_USAGE}`,
+		};
+	}
+	if (positional.length > 1) return { level: "warning", message: `Usage: ${OPEN_USAGE}` };
+	const urlOnly = flags.length > 0;
+	const target = positional[0];
+
+	if (target === undefined) {
+		if (!deps.select) return { level: "warning", message: `Usage: ${OPEN_USAGE}` };
+		return openViaPicker(deps.select, urlOnly, deps);
+	}
+
+	const resolved = deps.registry.resolveTarget(target);
+	if (resolved.ok) return openPanePort(resolved.entry, urlOnly, deps);
+	// An ambiguous pane name is a pane the user meant, never a file to open.
+	if (resolved.reason !== "not_found") return { level: "error", message: resolved.error };
+
+	if (urlOnly) {
+		return {
+			level: "warning",
+			message: "--url-only only applies when forwarding a pane port: /rex open <pane> --url-only.",
+		};
+	}
+	const opened = await deps.rex.openTarget([target]);
+	if (!opened.ok) {
+		if (opened.unsupported) return { level: "error", message: UNSUPPORTED_OPEN_MESSAGE };
+		return {
+			level: "error",
+			message: [
+				`Failed to open ${display(target)}: ${display(opened.error, MAX_ERROR_CHARS)}`,
+				"It is not a tracked pane; /rex panes lists the panes you can forward.",
+			].join("\n"),
+		};
+	}
+	return { level: "info", message: `Asked the Rex client to open ${display(target)}.` };
+}
+
+function formatServerForward(fwd: RexServerForwardInfo, managedId: string | undefined): string {
+	const parts = [`  - ${display(fwd.id, 80)} [${display(fwd.state, 40) || "unknown"}]`];
+	if (fwd.direction) parts.push(display(fwd.direction, 40));
+	if (fwd.listen || fwd.target) {
+		parts.push(`${display(fwd.listen ?? "-", 80)} -> ${display(fwd.target ?? "-", 80)}`);
+	}
+	const meta: string[] = [];
+	if (fwd.sessionId) meta.push(`session: ${display(fwd.sessionId, 80)}`);
+	if (managedId) meta.push(`managed as ${managedId}`);
+	if (meta.length > 0) parts.push(`(${meta.join(", ")})`);
+	return parts.join(" ");
+}
+
+async function listForwardsCommand(deps: RexCommandDeps): Promise<RexCommandResult> {
+	const managed = deps.forwards?.list() ?? [];
+	const queried = await deps.rex.listForwards({ all: true });
+
+	const lines: string[] = [];
+	if (managed.length > 0) {
+		lines.push(`Managed forwards (${managed.length}):`);
+		for (const fwd of managed) lines.push(formatManagedForwardSummary(fwd, "  - "));
+	} else {
+		lines.push("No managed forwards.");
+	}
+	if (queried.ok) {
+		// A forward ID is only unique within its server, so only forwards of the local server can own the IDs listed here.
+		const managedByServerId = new Map(
+			managed.flatMap((fwd) =>
+				fwd.host === undefined ? fwd.serverForwardIds.map((serverId) => [serverId, fwd.id] as const) : [],
+			),
+		);
+		if (queried.forwards.length > 0) {
+			lines.push(`Forwards on the local Rex server (${queried.forwards.length}):`);
+			for (const fwd of queried.forwards) {
+				lines.push(formatServerForward(fwd, managedByServerId.get(fwd.id)));
+			}
+		} else {
+			lines.push("No forwards on the local Rex server.");
+		}
+	} else {
+		lines.push(`Could not list the local Rex server's forwards: ${display(queried.error, MAX_ERROR_CHARS)}`);
+	}
+	return { level: queried.ok ? "info" : "warning", message: lines.join("\n") };
+}
+
+/** Closes one forward by ID: a managed one (by its own ID, or its local server forward ID) or else a server forward. */
+async function closeForwardById(id: string, deps: RexCommandDeps): Promise<RexCommandResult> {
+	const forwards = deps.forwards;
+	const managed = forwards?.list() ?? [];
+	const match =
+		managed.find((fwd) => fwd.id === id) ??
+		managed.find((fwd) => fwd.host === undefined && fwd.serverForwardIds.includes(id));
+	if (forwards && match) {
+		const closed = await forwards.close(match.id);
+		if (!closed.ok) {
+			return {
+				level: "error",
+				message: `Failed to close managed forward ${match.id}: ${display(closed.error, MAX_ERROR_CHARS)}`,
+			};
+		}
+		const lines = [`Closed managed forward ${formatManagedForwardSummary(closed.closed)}.`];
+		if (closed.warning) lines.push(`warning: ${display(closed.warning, MAX_ERROR_CHARS)}`);
+		return { level: closed.warning ? "warning" : "info", message: lines.join("\n") };
+	}
+	const res = await deps.rex.closeForwards({ ids: [id] });
+	if (!res.ok) {
+		return {
+			level: "error",
+			message: `Failed to close forward ${display(id, 80)}: ${display(res.error, MAX_ERROR_CHARS)}`,
+		};
+	}
+	return { level: "info", message: `Closed forward ${display(id, 80)} on the local Rex server.` };
+}
+
+async function closeForwardsCommand(args: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
+	const flags = [...new Set(args.filter((arg) => arg.startsWith("-")))];
+	const ids = args.filter((arg) => !arg.startsWith("-"));
+	const unknownFlag = flags.find((flag) => !FORWARD_CLOSE_FLAGS.some((known) => known === flag));
+	if (unknownFlag !== undefined) {
+		return {
+			level: "warning",
+			message: `Unknown /rex forward close option "${display(unknownFlag, 40)}". Usage: ${FORWARD_CLOSE_USAGE}`,
+		};
+	}
+	if (flags.length + ids.length === 0) {
+		return { level: "warning", message: `Usage: ${FORWARD_CLOSE_USAGE}` };
+	}
+	if (flags.length + ids.length > 1) {
+		return { level: "warning", message: `Pass only one of <id>, --all, or --orphaned. Usage: ${FORWARD_CLOSE_USAGE}` };
+	}
+	if (ids.length === 1) return closeForwardById(ids[0], deps);
+
+	// The local session scopes the server-side sweeps; outside Rex the server's default applies.
+	const sessionId = (deps.rexBlock ? await deps.resolveSessionId() : null) ?? undefined;
+	const scope = sessionId !== undefined ? { sessionId } : {};
+	if (flags[0] === "--orphaned") {
+		const res = await deps.rex.closeForwards({ ...scope, orphaned: true });
+		if (!res.ok) {
+			return { level: "error", message: `Failed to close orphaned forwards: ${display(res.error, MAX_ERROR_CHARS)}` };
+		}
+		return {
+			level: "info",
+			message: `Closed orphaned forwards ${sessionId !== undefined ? "in this Rex session" : "on the local Rex server"}.`,
+		};
+	}
+
+	const closed = (await deps.forwards?.closeAll()) ?? NO_FORWARDS_CLOSED;
+	const lines = [
+		closed.closedCount > 0
+			? `Closed ${closed.closedCount} managed forward${closed.closedCount === 1 ? "" : "s"}.`
+			: "No managed forwards to close.",
+	];
+	for (const warning of closed.warnings) lines.push(`warning: ${display(warning, MAX_ERROR_CHARS)}`);
+	if (sessionId !== undefined) {
+		const swept = await deps.rex.closeForwards({ sessionId, all: true });
+		if (!swept.ok) {
+			lines.push(`Closing every forward in this Rex session failed: ${display(swept.error, MAX_ERROR_CHARS)}`);
+			return { level: "error", message: lines.join("\n") };
+		}
+		lines.push("Closed every forward in this Rex session on the server.");
+	}
+	return { level: closed.warnings.length > 0 ? "warning" : "info", message: lines.join("\n") };
+}
+
+async function handleForward(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
+	const op = (tokens[1] ?? "ls").toLowerCase();
+	const rest = tokens.slice(2);
+	if (op === "ls") {
+		if (rest.length > 0) return { level: "warning", message: `Usage: ${FORWARD_USAGE}` };
+		return listForwardsCommand(deps);
+	}
+	if (op === "close") return closeForwardsCommand(rest, deps);
+	return {
+		level: "warning",
+		message: `Unknown /rex forward subcommand "${display(op, 40)}". Usage: ${FORWARD_USAGE}`,
+	};
+}
+
 export async function runRexCommand(
 	rawArgs: string,
 	deps: RexCommandDeps,
@@ -909,12 +1478,18 @@ export async function runRexCommand(
 			return handleUnwatch(tokens, deps);
 		case "clean":
 			return handleClean(deps);
+		case "hosts":
+			return handleHosts(tokens, deps);
+		case "open":
+			return handleOpen(tokens, deps);
+		case "forward":
+			return handleForward(tokens, deps);
 		case "status":
 			return handleStatus(deps);
 		default:
 			return {
 				level: "warning",
-				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | panes | agents [--all] [--blocked] [--self] | focus <target> | focus [--all] | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
+				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | panes | agents [--all] [--blocked] [--self] | focus <target> | focus [--all] | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
 			};
 	}
 }
