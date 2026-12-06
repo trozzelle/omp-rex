@@ -128,6 +128,40 @@ export type RexCaptureResult =
 
 export type RexSimpleResult = { readonly ok: true } | { readonly ok: false; readonly error: string };
 
+export type RexLayoutDirection = "horizontal" | "vertical";
+export type RexLayoutSide = "before" | "after";
+
+export type RexLayoutBlockNode = {
+	readonly block: {
+		readonly flavor: string;
+		readonly label?: string;
+		readonly options?: Readonly<Record<string, unknown>>;
+	};
+};
+
+export type RexLayoutSplitNode = {
+	readonly split: {
+		readonly direction: RexLayoutDirection;
+		readonly ratio?: number;
+		readonly before: RexLayoutNode;
+		readonly after: RexLayoutNode;
+	};
+};
+
+export type RexLayoutNode = RexLayoutBlockNode | RexLayoutSplitNode;
+
+export type RexZoomResult =
+	| { readonly ok: true; readonly blockId: string; readonly zoomed: boolean }
+	| { readonly ok: false; readonly error: string };
+
+export type RexFloatResult =
+	| { readonly ok: true; readonly layerId: string }
+	| { readonly ok: false; readonly error: string };
+
+export type RexCreateWindowLayoutResult =
+	| { readonly ok: true; readonly windowId: string; readonly blockIds: readonly string[] }
+	| { readonly ok: false; readonly error: string };
+
 export interface RexHomeInfo {
 	readonly label: string;
 	readonly endpoint: string;
@@ -1647,6 +1681,26 @@ const SPAWN_REX_TIMEOUT_MS = 5000;
 const HOSTS_REX_TIMEOUT_MS = 15000;
 const COPY_REX_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_FLOAT_BOUNDS: readonly [number, number, number, number] = [0.15, 0.12, 0.7, 0.7];
+const MAX_REX_WINDOW_LABEL_CHARS = 128;
+
+function isLayoutDirection(value: unknown): value is RexLayoutDirection {
+	return value === "horizontal" || value === "vertical";
+}
+
+/** A split fraction Rex accepts: finite and strictly between 0 and 1. */
+function isOpenUnitRatio(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 && value < 1;
+}
+
+function isValidFloatBounds(value: unknown): value is readonly [number, number, number, number] {
+	return (
+		Array.isArray(value) &&
+		value.length === 4 &&
+		value.every((n) => typeof n === "number" && Number.isFinite(n)) &&
+		value[2] > 0 &&
+		value[3] > 0
+	);
+}
 
 function isSafeOperand(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0 && !CONTROL_CHARS_RE.test(value);
@@ -1773,6 +1827,66 @@ export interface RexClient {
 		},
 		signal?: AbortSignal,
 	): Promise<RexSimpleResult>;
+	zoomBlock(
+		sessionId: string,
+		blockId: string,
+		zoom?: boolean,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexZoomResult>;
+	resizePane(
+		sessionId: string,
+		opts: {
+			readonly direction: RexLayoutDirection;
+			readonly beforeBlockId: string;
+			readonly afterBlockId: string;
+			readonly ratio: number;
+		},
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexSimpleResult>;
+	floatBlock(
+		sessionId: string,
+		blockId: string,
+		bounds?: readonly [number, number, number, number],
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexFloatResult>;
+	moveBlock(
+		sessionId: string,
+		opts: {
+			readonly blockId: string;
+			readonly anchorBlockId: string;
+			readonly direction?: RexLayoutDirection;
+			readonly side?: RexLayoutSide;
+			readonly ratio?: number;
+		},
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexSimpleResult>;
+	swapBlocks(
+		sessionId: string,
+		blockId: string,
+		otherBlockId: string,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexSimpleResult>;
+	detachBlock(
+		sessionId: string,
+		blockId: string,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexSimpleResult>;
+	createWindowLayout(
+		sessionId: string,
+		opts: {
+			readonly windowLabel?: string;
+			readonly focus?: boolean;
+			readonly layout: RexLayoutNode;
+		},
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexCreateWindowLayoutResult>;
 	spawnForward(args: readonly string[], scope?: RexServerScope): RexForwardSpawnResult;
 }
 
@@ -1829,6 +1943,25 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 		const scoped = withServerArgs(["block", "call", "-b", blockId, method], server);
 		if (!scoped.ok) return scoped;
 		const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal);
+		if (!res.ok) return res;
+		const data = parseJsonObject(res.stdout);
+		if (!data) return { ok: false, error: "invalid_rex_json" };
+		return { ok: true, data };
+	}
+
+	async function callSessionApi(
+		method: string,
+		payload: Record<string, unknown>,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+		timeoutMs: number = DEFAULT_REX_TIMEOUT_MS,
+	): Promise<
+		| { readonly ok: true; readonly data: Record<string, unknown> }
+		| { readonly ok: false; readonly error: string }
+	> {
+		const scoped = withServerArgs(["api", "call", method, JSON.stringify(payload)], scope?.server);
+		if (!scoped.ok) return scoped;
+		const res = await runRex(scoped.args, timeoutMs, signal);
 		if (!res.ok) return res;
 		const data = parseJsonObject(res.stdout);
 		if (!data) return { ok: false, error: "invalid_rex_json" };
@@ -2461,6 +2594,211 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				sessionId,
 				label: typeof obj?.label === "string" ? obj.label : (sanitized ?? ""),
 			};
+		},
+
+		async zoomBlock(
+			sessionId: string,
+			blockId: string,
+			zoom?: boolean,
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexZoomResult> {
+			if (!isValidRexBlock(sessionId)) return { ok: false, error: "invalid_rex_session" };
+			if (!isValidRexBlock(blockId)) return { ok: false, error: "invalid_rex_block" };
+			const res = await callSessionApi(
+				"session.zoom_block",
+				{ session_id: sessionId, block_id: blockId, ...(zoom !== undefined ? { zoom } : {}) },
+				signal,
+				scope,
+			);
+			if (!res.ok) return res;
+			const { block_id: zoomedBlock, zoomed } = res.data;
+			if (typeof zoomedBlock !== "string" || typeof zoomed !== "boolean") {
+				return { ok: false, error: "invalid_rex_json" };
+			}
+			return { ok: true, blockId: zoomedBlock, zoomed };
+		},
+
+		async resizePane(
+			sessionId: string,
+			opts: {
+				readonly direction: RexLayoutDirection;
+				readonly beforeBlockId: string;
+				readonly afterBlockId: string;
+				readonly ratio: number;
+			},
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexSimpleResult> {
+			if (!isValidRexBlock(sessionId)) return { ok: false, error: "invalid_rex_session" };
+			if (!isValidRexBlock(opts.beforeBlockId) || !isValidRexBlock(opts.afterBlockId)) {
+				return { ok: false, error: "invalid_rex_block" };
+			}
+			if (
+				opts.beforeBlockId === opts.afterBlockId ||
+				!isLayoutDirection(opts.direction) ||
+				!isOpenUnitRatio(opts.ratio)
+			) {
+				return { ok: false, error: "invalid_layout_args" };
+			}
+			const res = await callSessionApi(
+				"session.resize_pane",
+				{
+					session_id: sessionId,
+					direction: opts.direction,
+					before_block_id: opts.beforeBlockId,
+					after_block_id: opts.afterBlockId,
+					ratio: opts.ratio,
+				},
+				signal,
+				scope,
+			);
+			return res.ok ? { ok: true } : res;
+		},
+
+		async floatBlock(
+			sessionId: string,
+			blockId: string,
+			bounds?: readonly [number, number, number, number],
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexFloatResult> {
+			if (!isValidRexBlock(sessionId)) return { ok: false, error: "invalid_rex_session" };
+			if (!isValidRexBlock(blockId)) return { ok: false, error: "invalid_rex_block" };
+			if (bounds !== undefined && !isValidFloatBounds(bounds)) {
+				return { ok: false, error: "invalid_layout_args" };
+			}
+			const res = await callSessionApi(
+				"session.float_block",
+				{ session_id: sessionId, block_id: blockId, bounds: bounds ?? DEFAULT_FLOAT_BOUNDS },
+				signal,
+				scope,
+			);
+			if (!res.ok) return res;
+			if (typeof res.data.layer_id !== "string") return { ok: false, error: "invalid_rex_json" };
+			return { ok: true, layerId: res.data.layer_id };
+		},
+
+		async moveBlock(
+			sessionId: string,
+			opts: {
+				readonly blockId: string;
+				readonly anchorBlockId: string;
+				readonly direction?: RexLayoutDirection;
+				readonly side?: RexLayoutSide;
+				readonly ratio?: number;
+			},
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexSimpleResult> {
+			if (!isValidRexBlock(sessionId)) return { ok: false, error: "invalid_rex_session" };
+			if (!isValidRexBlock(opts.blockId) || !isValidRexBlock(opts.anchorBlockId)) {
+				return { ok: false, error: "invalid_rex_block" };
+			}
+			if (
+				opts.blockId === opts.anchorBlockId ||
+				(opts.direction !== undefined && !isLayoutDirection(opts.direction)) ||
+				(opts.side !== undefined && opts.side !== "before" && opts.side !== "after") ||
+				(opts.ratio !== undefined && !isOpenUnitRatio(opts.ratio))
+			) {
+				return { ok: false, error: "invalid_layout_args" };
+			}
+			const res = await callSessionApi(
+				"session.move_block",
+				{
+					session_id: sessionId,
+					block_id: opts.blockId,
+					anchor_block_id: opts.anchorBlockId,
+					...(opts.direction !== undefined ? { direction: opts.direction } : {}),
+					...(opts.side !== undefined ? { side: opts.side } : {}),
+					...(opts.ratio !== undefined ? { ratio: opts.ratio } : {}),
+				},
+				signal,
+				scope,
+			);
+			return res.ok ? { ok: true } : res;
+		},
+
+		async swapBlocks(
+			sessionId: string,
+			blockId: string,
+			otherBlockId: string,
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexSimpleResult> {
+			if (!isValidRexBlock(sessionId)) return { ok: false, error: "invalid_rex_session" };
+			if (!isValidRexBlock(blockId) || !isValidRexBlock(otherBlockId)) {
+				return { ok: false, error: "invalid_rex_block" };
+			}
+			if (blockId === otherBlockId) return { ok: false, error: "invalid_layout_args" };
+			const res = await callSessionApi(
+				"session.swap_blocks",
+				{ session_id: sessionId, block_id: blockId, other_block_id: otherBlockId },
+				signal,
+				scope,
+			);
+			return res.ok ? { ok: true } : res;
+		},
+
+		async detachBlock(
+			sessionId: string,
+			blockId: string,
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexSimpleResult> {
+			if (!isValidRexBlock(sessionId)) return { ok: false, error: "invalid_rex_session" };
+			if (!isValidRexBlock(blockId)) return { ok: false, error: "invalid_rex_block" };
+			const res = await callSessionApi(
+				"session.detach_block",
+				{ session_id: sessionId, block_id: blockId },
+				signal,
+				scope,
+			);
+			return res.ok ? { ok: true } : res;
+		},
+
+		async createWindowLayout(
+			sessionId: string,
+			opts: {
+				readonly windowLabel?: string;
+				readonly focus?: boolean;
+				readonly layout: RexLayoutNode;
+			},
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexCreateWindowLayoutResult> {
+			if (!isValidRexBlock(sessionId)) return { ok: false, error: "invalid_rex_session" };
+			if (
+				opts.windowLabel !== undefined &&
+				(opts.windowLabel.length === 0 ||
+					opts.windowLabel.length > MAX_REX_WINDOW_LABEL_CHARS ||
+					CONTROL_CHARS_RE.test(opts.windowLabel))
+			) {
+				return { ok: false, error: "invalid_label" };
+			}
+			const res = await callSessionApi(
+				"session.new_window",
+				{
+					session_id: sessionId,
+					...(opts.windowLabel !== undefined ? { window_label: opts.windowLabel } : {}),
+					...(opts.focus !== undefined ? { focus: opts.focus } : {}),
+					layout: opts.layout,
+				},
+				signal,
+				scope,
+				SPAWN_REX_TIMEOUT_MS,
+			);
+			if (!res.ok) return res;
+			const { window_id: windowId, block_ids: blockIds } = res.data;
+			if (
+				typeof windowId !== "string" ||
+				!Array.isArray(blockIds) ||
+				blockIds.length === 0 ||
+				!blockIds.every((id): id is string => typeof id === "string" && id.length > 0)
+			) {
+				return { ok: false, error: "invalid_rex_json" };
+			}
+			return { ok: true, windowId, blockIds };
 		},
 
 		async copyFiles(opts: RexCopyOptions, signal?: AbortSignal): Promise<RexSimpleResult> {
