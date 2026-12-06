@@ -32,6 +32,9 @@ export type AgentRadarStateFilter = (typeof AGENT_RADAR_STATES)[number];
 
 export const MAX_AGENT_SCAN_BLOCKS = 64;
 
+/** Most child status records one radar entry lists; the rest collapse into `(+N more)`. */
+export const MAX_AGENT_CHILDREN_DISPLAY = 6;
+
 export const SESSION_LIST_CONCURRENCY = 4;
 export const STATUS_PROBE_CONCURRENCY = REX_PROBE_CONCURRENCY;
 
@@ -66,6 +69,10 @@ export interface AgentRadarEntry {
 	readonly workerMode?: WorkerMode;
 	readonly state: NormalizedProgramState;
 	readonly status: RexProgramStatus;
+	/** Child status records (those with an `id`); present only when non-empty. */
+	readonly children?: readonly RexProgramStatus[];
+	/** Set when the block had child records but no root record; `status` is then the most urgent child. */
+	readonly rootless?: true;
 	/** Set when title/message were dropped (see ScanAgentsOptions.redactForeignText). */
 	readonly textRedacted?: true;
 }
@@ -164,6 +171,15 @@ function parseTimestampMs(raw: string | undefined): number | null {
 	return Number.isFinite(parsed) ? parsed : null;
 }
 
+function newestUpdatedAtMs(records: readonly RexProgramStatus[]): number | null {
+	let newest: number | null = null;
+	for (const r of records) {
+		const ts = parseTimestampMs(r.updatedAt);
+		if (ts !== null && (newest === null || ts > newest)) newest = ts;
+	}
+	return newest;
+}
+
 function compareAgentEntries(
 	a: AgentRadarEntry,
 	b: AgentRadarEntry,
@@ -176,8 +192,8 @@ function compareAgentEntries(
 	const bIsCurrent = currentSessionId !== null && b.sessionId === currentSessionId;
 	if (aIsCurrent !== bIsCurrent) return aIsCurrent ? -1 : 1;
 
-	const aTs = parseTimestampMs(a.status.updatedAt);
-	const bTs = parseTimestampMs(b.status.updatedAt);
+	const aTs = newestUpdatedAtMs([a.status, ...(a.children ?? [])]);
+	const bTs = newestUpdatedAtMs([b.status, ...(b.children ?? [])]);
 	if (aTs !== null && bTs !== null) {
 		if (aTs !== bTs) return bTs - aTs;
 	} else if (aTs !== null) {
@@ -187,6 +203,33 @@ function compareAgentEntries(
 	}
 
 	return a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0;
+}
+
+/** The record with the lowest state rank; ties go to the newest valid `updatedAt`, then the earliest. */
+function mostUrgentRecord(records: readonly RexProgramStatus[]): RexProgramStatus {
+	let best = records[0]!;
+	let bestRank = STATE_RANK[normalizeProgramState(best.state)];
+	let bestTs = parseTimestampMs(best.updatedAt);
+	for (let i = 1; i < records.length; i++) {
+		const r = records[i]!;
+		const rank = STATE_RANK[normalizeProgramState(r.state)];
+		const ts = parseTimestampMs(r.updatedAt);
+		const better =
+			rank !== bestRank
+				? rank < bestRank
+				: ts !== null && (bestTs === null || ts > bestTs);
+		if (better) {
+			best = r;
+			bestRank = rank;
+			bestTs = ts;
+		}
+	}
+	return best;
+}
+
+function withoutText(status: RexProgramStatus): RexProgramStatus {
+	const { title: _title, message: _message, ...rest } = status;
+	return rest;
 }
 
 export async function scanAgents(
@@ -344,11 +387,21 @@ export async function scanAgents(
 
 	const agents: AgentRadarEntry[] = [];
 	for (const item of statusResults) {
-		if (!item || !item.res.ok || !item.res.root) continue;
-		const status = item.res.root;
-		const state = normalizeProgramState(status.state);
-		if (stateFilter !== "all" && state !== stateFilter) {
+		if (!item || !item.res.ok) continue;
+		const root = item.res.root;
+		const rawChildren = item.res.children ?? [];
+		if (!root && rawChildren.length === 0) continue;
+		const allRecords = root ? [root, ...rawChildren] : rawChildren;
+		if (
+			stateFilter !== "all" &&
+			!allRecords.some((r) => normalizeProgramState(r.state) === stateFilter)
+		) {
 			continue;
+		}
+		let state: NormalizedProgramState = "unknown";
+		for (const r of allRecords) {
+			const s = normalizeProgramState(r.state);
+			if (STATE_RANK[s] < STATE_RANK[state]) state = s;
 		}
 		const { candidate } = item;
 		// Block ids are only unique within one server: a tracked pane counts only on its own host. The registry is
@@ -358,12 +411,14 @@ export async function scanAgents(
 		const trackedRole: PaneRole | null = tracked ? tracked.role : null;
 		const workerMode = tracked?.workerMode;
 		const isSelf = currentBlockId !== null && candidate.block.blockId === currentBlockId;
-		const redact =
-			options.redactForeignText === true &&
-			trackedRole === null &&
-			!isSelf &&
-			(status.title !== undefined || status.message !== undefined);
-		const { title: _title, message: _message, ...statusWithoutText } = status;
+		const redactText =
+			options.redactForeignText === true && trackedRole === null && !isSelf;
+		const redacted =
+			redactText &&
+			allRecords.some((r) => r.title !== undefined || r.message !== undefined);
+		const shownRoot = root && redactText ? withoutText(root) : root;
+		const shownChildren = redactText ? rawChildren.map(withoutText) : rawChildren;
+		const status = shownRoot ?? mostUrgentRecord(shownChildren);
 
 		agents.push({
 			sessionId: candidate.sessionId,
@@ -375,8 +430,10 @@ export async function scanAgents(
 			trackedRole,
 			...(workerMode !== undefined ? { workerMode } : {}),
 			state,
-			status: redact ? statusWithoutText : status,
-			...(redact ? { textRedacted: true as const } : {}),
+			status,
+			...(shownChildren.length > 0 ? { children: shownChildren } : {}),
+			...(!root ? { rootless: true as const } : {}),
+			...(redacted ? { textRedacted: true as const } : {}),
 		});
 	}
 
@@ -439,8 +496,13 @@ export function formatAgentRadar(
 		lines.push(`Rex agents (${scopeDesc}): ${result.agents.length} found${highlightSuffix}`);
 
 		for (const entry of result.agents) {
+			const rootless = entry.rootless === true;
 			let stateLabel = formatProgramState(entry.status, { upperCase: true });
-			if (entry.status.progress !== undefined && Number.isFinite(entry.status.progress)) {
+			if (
+				!rootless &&
+				entry.status.progress !== undefined &&
+				Number.isFinite(entry.status.progress)
+			) {
 				stateLabel = `${stateLabel} ${entry.status.progress}%`;
 			}
 
@@ -468,9 +530,40 @@ export function formatAgentRadar(
 			if (age) meta.push(age);
 
 			const metaSuffix = meta.length > 0 ? ` (${meta.join(", ")})` : "";
-			const detail = formatStatusDetail(entry.status);
+			// A rootless pane's status is one of its children, which is listed below.
+			const detail = rootless ? "" : formatStatusDetail(entry.status);
 			const detailSuffix = detail ? `: ${detail}` : "";
 			lines.push(`- ${stateLabel} ${app} ${paneRef}${metaSuffix}${detailSuffix}`);
+
+			const children = entry.children ?? [];
+			if (children.length === 0) continue;
+			const shown =
+				children.length <= MAX_AGENT_CHILDREN_DISPLAY
+					? children
+					: children
+							.map((child, index) => ({ child, index }))
+							.sort(
+								(a, b) =>
+									STATE_RANK[normalizeProgramState(a.child.state)] -
+										STATE_RANK[normalizeProgramState(b.child.state)] || a.index - b.index,
+							)
+							.slice(0, MAX_AGENT_CHILDREN_DISPLAY)
+							.map((x) => x.child);
+			for (const child of shown) {
+				let childLabel = formatProgramState(child, { upperCase: true });
+				if (child.progress !== undefined && Number.isFinite(child.progress)) {
+					childLabel = `${childLabel} ${child.progress}%`;
+				}
+				const childId = sanitizeSingleLine(child.id ?? "", 64);
+				const childApp = child.app ? sanitizeSingleLine(child.app, 32) : "";
+				const appSuffix = childApp && childApp !== app ? ` (${childApp})` : "";
+				const childDetail = formatStatusDetail(child);
+				lines.push(
+					`  - ${childLabel} [${childId}]${appSuffix}${childDetail ? `: ${childDetail}` : ""}`,
+				);
+			}
+			const extra = children.length - shown.length;
+			if (extra > 0) lines.push(`  - (+${extra} more)`);
 		}
 	}
 
