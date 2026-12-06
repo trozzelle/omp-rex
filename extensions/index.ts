@@ -170,6 +170,8 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		let resolvingSession: Promise<string | null> | null = null;
 		let reconcileGeneration = 0;
 		let reconcileAbort: AbortController | null = null;
+		/** Aborted when the session is reconciled or shut down, so a long command (a layout's ready checks) never acts on the next session. */
+		let commandAbort = new AbortController();
 		/** Persisted remote panes whose host has not been reconciled yet: every snapshot carries them, so none is forgotten while a host is slow to answer. */
 		let unresolvedRemote: readonly PersistedPaneItemV1[] = [];
 		let workspaceTopology: {
@@ -184,8 +186,12 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		let latestNotify: ((message: string, level: "info" | "warning" | "error") => void) | null =
 			null;
 		let latestUi: OmpExtensionContext["ui"] | null = null;
+		let latestCwd: string | undefined;
 
 		function rememberUi(ctx: OmpExtensionContext | undefined): void {
+			if (typeof ctx?.cwd === "string" && ctx.cwd.length > 0) {
+				latestCwd = ctx.cwd;
+			}
 			if (ctx?.ui?.notify) {
 				latestNotify = ctx.ui.notify;
 			}
@@ -435,6 +441,8 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		async function reconcileSession(ctx: OmpExtensionContext): Promise<void> {
 			const generation = ++reconcileGeneration;
 			reconcileAbort?.abort();
+			commandAbort.abort();
+			commandAbort = new AbortController();
 			const abortController = new AbortController();
 			reconcileAbort = abortController;
 			rememberUi(ctx);
@@ -561,6 +569,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			shutdownAbort.abort();
 			reconcileGeneration++;
 			reconcileAbort?.abort();
+			commandAbort.abort();
 			reconcileAbort = null;
 			rememberUi(ctx);
 			refreshStatusBar();
@@ -645,9 +654,9 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 
 		pi.registerCommand("rex", {
 			description:
-				"Inspect Rex status, manage watched/companion panes, scan running agents, focus panes, list Rex hosts, open URLs and pane ports on the Rex client, manage port forwards, and manage resume trust rules",
+				"Inspect Rex status, manage watched/companion panes, scan running agents, focus panes, list Rex hosts, open URLs and pane ports on the Rex client, manage port forwards, launch project layout presets, and manage resume trust rules",
 			getArgumentCompletions(prefix: string) {
-				return getRexArgumentCompletions(prefix, registry, forwards);
+				return getRexArgumentCompletions(prefix, registry, forwards, latestCwd);
 			},
 			handler: async (rawArgs: string, ctx: OmpExtensionContext) => {
 				rememberUi(ctx);
@@ -664,10 +673,14 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					watcherStatus: () => watcher.status(),
 					resolveSessionId,
 					getSessionClients: (sessionId) => clientCache.refresh(sessionId, shutdownAbort.signal),
+					signal: commandAbort.signal,
 					onRegistryChanged,
 					onSessionBlocksListed: updateSiblingTopology,
 					onBlocksClosed: pruneSiblingTopology,
 					suppressBlockEvents: watcher.suppressBlockEvents,
+					cwd: ctx.cwd ?? latestCwd,
+					subscribeBlockEvents: watcher.subscribeBlockEvents,
+					recordProbedStatus: watcher.recordProbedStatus,
 					nowMs,
 					select,
 					renderOmpLua: (luaOptions) =>

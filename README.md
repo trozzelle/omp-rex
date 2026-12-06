@@ -13,6 +13,7 @@ A Rex terminal multiplexer harness integration for [OMP (`oh-my-pi`)](https://gi
 - **Client-platform awareness:** omp-rex reads which Rex clients are attached to your session (`rex client ls`). When only iOS apps are attached, `rex_pane` `spawn` and `worker` open a `window` instead of a split when you do not pass `placement`; `handoff` refuses to open a floating pane nobody can see when no interactive Rex app is attached (pass `allowDetached: true` to wait for one anyway). The attached clients appear in the injected context and in `/rex status`.
 - **Workspace lifecycle:** Automatically renames your Rex pane (or optionally session) from OMP's session title (`autoRename`), injects compact session topology (`REX_BLOCK`, session label, window count, tracked panes, untracked sibling panes), and persists tracked panes across restarts (`omp-rex:panes`).
 - **Interactive `/rex` pickers:** Run `/rex focus`, `/rex focus --all`, `/rex watch`, `/rex unwatch`, or `/rex open` without a target in the OMP UI to choose a pane from a list (tracked panes, sibling terminals, or agents across all Rex sessions; `/rex open` lists tracked panes, those with listening ports first).
+- **Workspace layout & project presets (`rex_pane` `layout`, `/rex layout`):** Zoom, resize, float, dock, move, swap, and park panes in the Rex layout, and launch a whole multi-pane window (with optional port or output ready checks) from `.omp/omp-rex.json`.
 - **Live status bar and wake cards:** A compact `rex: N panes · …` indicator in OMP's status line shows tracked pane counts and flags blocked, errored, or working panes (`statusBar`); opt-in failure wakes render as collapsible cards that expand to show the pane's output tail.
 - **Rex Command Palette actions (`/rex lua`):** Generates `~/.config/rex/omp.lua`, which combines the trust rule with Command Palette actions to jump to an agent pane, launch `omp` in a new pane, and send a pane's output tail to an `omp` pane.
 - **`omp >= 19.3.0` trust rule helper (`/rex rule`, `/rex lua` & `/rex status`):** Generates and drift-checks a `resume.trust.omp` rule matching `omp`'s native OSC 7577 Program Resume reports (`<abs-omp-path> --restore <session.jsonl>`), with automatic Rex Server `>= 0.1.0-preview.27` `env` keep-rule detection.
@@ -38,7 +39,7 @@ omp -e /path/to/omp-rex
 
 ## Managed Companion Panes (`rex_pane`)
 
-When running inside Rex, `omp-rex` registers a `rex_pane` tool with nine actions (and the `rex_remote` tool described below):
+When running inside Rex, `omp-rex` registers a `rex_pane` tool with ten actions (and the `rex_remote` tool described below):
 
 | Action | Allowed targets | What it does |
 | --- | --- | --- |
@@ -51,6 +52,7 @@ When running inside Rex, `omp-rex` registers a `rex_pane` tool with nine actions
 | `read` | `owned` or `watched` | Captures clean wrapped-and-trimmed output (`rex capture --trim --unwrap`), sliced to the trailing N lines (default `200`, max `2000`), with live process/cwd/ports metadata. `sinceLastRead: true` returns only output added since the pane's read cursor; `pattern` (a JavaScript regex, optional `ignoreCase: true`) returns only matching lines. See Incremental and filtered reads below. |
 | `send` | `owned`, or `watched` with `--writable` | Sends literal `text` (`rex send`) and/or `keys` (`rex send-key`, e.g. `["ctrl+c"]`, `["enter"]`). Refuses read-only watched panes with a hint to run `/rex watch <id> --writable`. |
 | `close` | `owned` only | Closes a companion pane the agent spawned. Never closes watched user panes or the OMP pane itself. |
+| `layout` | Tracked panes, or `self` | Rearranges the Rex layout with `op`: `zoom` (toggle, or force with `zoom: true/false`; `target` defaults to `self`), `resize` (`target`, `anchor`, `direction`, `ratio` `10..90`), `float` (lifts a pane into a floating layer), `dock` (brings a floating or parked pane back beside `anchor`, default `self`; optional `direction`, `side`, `ratio`), `move` (`target` beside `anchor`), `swap` (`target` and `anchor` trade places), `park` (detaches a tracked pane from its window without closing it; it is shown as `parked` until docked or floated), and `presets` (read-only: lists the project presets in `.omp/omp-rex.json`). `target` and `anchor` are tracked panes (or `self`, except for `park`) in the same session on the same host. Presets are never launched by the tool: only you launch one, with `/rex layout`. |
 
 ### Ready waits and fan-in
 
@@ -115,9 +117,53 @@ Run `/rex panes` to see tracked panes and untracked sibling terminal blocks in y
 - **Passive by default:** `omp-rex` starts a single lazy `rex events -s <session> --json` watcher only while at least one pane is tracked. Exits and status failures trigger an immediate UI notification and appear in the agent's next-turn context.
 - **Opt-in active wake (`--wake` / `wakeOnFail`):** When enabled on a pane, a non-zero `child_exited` or `program_status` transition to `failed` captures the last 40 lines and wakes the agent with a follow-up turn (rate-limited by `wakeCooldownMs`).
 
+## Workspace Layout and Project Presets (`/rex layout`)
+
+`rex_pane` `layout` rearranges panes you already track (see the table above). A **project preset** is a named, multi-pane window described in `.omp/omp-rex.json` in your project directory. Presets run commands from your repository, so only you launch them: `/rex layout` is a slash command and `rex_pane` can only list presets (`op: "presets"`), never start one.
+
+```json
+{
+  "version": 1,
+  "presets": {
+    "dev": {
+      "description": "API server, frontend, and test watcher",
+      "windowLabel": "Dev Stack",
+      "focus": true,
+      "layout": {
+        "split": {
+          "direction": "horizontal",
+          "ratio": 0.5,
+          "before": {
+            "pane": {
+              "label": "api",
+              "command": ["bun", "run", "api"],
+              "cwd": "services/api",
+              "ready": { "port": 3000, "timeoutSeconds": 60 }
+            }
+          },
+          "after": {
+            "split": {
+              "direction": "vertical",
+              "before": { "pane": { "label": "web", "command": ["bun", "run", "web"], "ready": { "pattern": "ready in", "ignoreCase": true } } },
+              "after": { "pane": { "label": "tests", "command": ["bun", "test", "--watch"], "wakeOnFail": true } }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+- **Layout:** a tree of `split` (`direction`, optional `ratio` `0.1..0.9`, `before`, `after`) and `pane` nodes, at most 8 levels deep, 16 panes, and 32 presets. Panes are created in `before`-then-`after` order in one Rex window, so the window appears whole or not at all.
+- **Panes:** `label` (required), optional `command` (an argv array, never a shell string), `cwd` (relative to the project directory), `shell` (`login` default, `interactive`, or `none`, which needs a `command`), `keepOpen` (default `true`), `wakeOnFail`, and `ready`. Every pane is tracked as an owned companion pane.
+- **The file:** `.omp/omp-rex.json` is read only as a regular file of at most 256 KiB, and is refused when it or the `.omp` directory is a symlink. A preset's `windowLabel` must be plain text: control characters are rejected rather than cleaned.
+- **Ready checks:** `ready` takes either a `port` (waits until it listens) or a `pattern` (waits until the pane prints a matching line; `ignoreCase` optional), never both, and waits up to `timeoutSeconds` (default 60). Checks run side by side. A pane that is not ready in time, exits, or closes is reported and stays open and tracked; the command result is then a warning.
+- **Commands:** `/rex layout` opens a picker over the presets in the OMP UI (without the UI it lists them), `/rex layout list` lists them, and `/rex layout <name>` launches one. Names match exactly first, then without case when that is unambiguous. Tab completion offers `list` and the preset names. Switching or ending the OMP session cancels a launch that is still running: its ready checks stop (panes already created stay open), and a window Rex finishes creating afterwards is not tracked in the new session.
+
 ## Commands
 
-All `/rex` commands notify the UI only and are never written to the conversation transcript. Tab completion is supported for subcommands, flags, tracked and watched panes, and managed forward IDs.
+All `/rex` commands notify the UI only and are never written to the conversation transcript. Tab completion is supported for subcommands, flags, tracked and watched panes, managed forward IDs, and layout preset names.
 
 | Command | What it does |
 | --- | --- |
@@ -131,6 +177,7 @@ All `/rex` commands notify the UI only and are never written to the conversation
 | `/rex hosts [--check]` | Lists the Rex home server and the hosts configured on it; `--check` also tests whether each host is reachable. |
 | `/rex open [<target>] [--url-only]` | With a tracked pane (label, short ID, or block ID) it forwards the pane's first listening port on the pane's own host and opens the local URL on your Rex client as a managed forward; `--url-only` only prints the URL. Any other target is a URL or file path for the Rex client to open (`rex open`; needs Rex CLI `>= 0.1.0-preview.27`). With no target in the OMP UI it opens a picker over tracked panes, those with listening ports first. |
 | `/rex forward [ls\|close [<id>\|--all\|--orphaned]]` | `ls` (the default) lists managed forwards and the local Rex server's forwards. `close <id>` closes a managed forward (by its `fwd-N` ID or any of its local server forward IDs), or else a server forward; `close --all` closes every managed forward and every forward in this Rex session; `close --orphaned` closes this session's orphaned server forwards. |
+| `/rex layout [list\|<preset>]` | Launches a project layout preset from `.omp/omp-rex.json` (`<preset>`), lists the presets (`list`), or with no argument opens a picker in the OMP UI. The panes of a launched preset open in one new Rex window, are tracked as companion panes, and their `ready` checks are reported; a check that fails makes the result a warning without closing anything. See [Workspace Layout and Project Presets](#workspace-layout-and-project-presets-rex-layout). |
 | `/rex rule [full\|minimal] [--write] [--env\|--no-env]` | Prints or atomically writes (`0600`) `~/.config/rex/omp-resume.lua` for `omp >= 19.3.0`. Automatically includes `PI_CODING_AGENT_DIR` / `OMP_PROFILE` env keep rules on Rex Server `>= 0.1.0-preview.27` (or override with `--env` / `--no-env`). |
 | `/rex lua [full\|minimal] [--write] [--env\|--no-env] [--no-actions]` | Prints or atomically writes (`0600`) `~/.config/rex/omp.lua`: the same trust rule as `/rex rule` plus the Rex Command Palette actions below (`--no-actions` emits the rule only). Env keep-rule detection works like `/rex rule`. |
 

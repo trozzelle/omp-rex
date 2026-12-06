@@ -1,14 +1,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import { createPaneRegistry, type PaneRegistry } from "../src/pane-registry.ts";
 import { getRexArgumentCompletions, runRexCommand, type RexCommandResult } from "../src/rex-commands.ts";
+import type { BlockEventListener, BlockStreamEvent } from "../src/pane-watcher.ts";
+import { formatPresetsList, loadProjectPresets, type LayoutPreset } from "../src/rex-layout.ts";
 import type { ForwardManager, ManagedForward, StartForwardOpenOptions } from "../src/rex-forwards.ts";
 import { writeOmpLuaFile } from "../src/rex-lua.ts";
 import { createRexClient, type ProcessExecResult } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter, type MemoryRexProcessAdapter } from "./adapters.ts";
+import { flushAsync } from "./helpers.ts";
 
 describe("/rex commands", () => {
 	test("watch, panes, unwatch, and clean manage registry and watcher cleanly", async () => {
@@ -598,6 +601,7 @@ describe("/rex commands", () => {
 			"hosts",
 			"open",
 			"forward",
+			"layout",
 		]);
 
 		const agentsFlags = getRexArgumentCompletions("agents ");
@@ -3143,5 +3147,523 @@ describe("/rex commands when a block ID is shared across Rex hosts", () => {
 		expect(remoteRes.message).toContain("Closed 1 owned companion pane");
 		expect(none).toEqual([]);
 		expect(changed).toBe(1);
+	});
+});
+
+describe("/rex layout", () => {
+	const SESSION = "session:s1";
+	const dirs: string[] = [];
+	afterEach(() => {
+		for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	/** A project directory; `content` is written to `.omp/omp-rex.json` verbatim (objects are stringified). */
+	function project(content?: unknown): string {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-layout-cmd-"));
+		dirs.push(dir);
+		if (content !== undefined) {
+			fs.mkdirSync(path.join(dir, ".omp"));
+			fs.writeFileSync(
+				path.join(dir, ".omp", "omp-rex.json"),
+				typeof content === "string" ? content : JSON.stringify(content),
+			);
+		}
+		return dir;
+	}
+
+	const pane = (label: string, extra: Record<string, unknown> = {}) => ({ pane: { label, ...extra } });
+	const split = (before: unknown, after: unknown) => ({ split: { direction: "horizontal", before, after } });
+
+	const DEV_FILE = {
+		version: 1,
+		presets: {
+			dev: {
+				description: "API server and logs",
+				windowLabel: "Dev Stack",
+				layout: split(pane("api", { command: ["bun", "run", "api"], ready: { port: 3000, timeoutSeconds: 45 } }), pane("logs")),
+			},
+			shell: { layout: pane("shell") },
+		},
+	};
+
+	const RUNNING = { ok: true, foreground: { pid: 1, name: "node" }, lastExit: null };
+
+	interface FakeTimer {
+		readonly fn: () => void;
+		readonly delayMs: number;
+		cleared: boolean;
+	}
+
+	function setup(
+		options: {
+			readonly create?: unknown;
+			/** Holds Rex's reply to the window creation until this settles. */
+			readonly createGate?: Promise<void>;
+			readonly ports?: (blockId: string) => ReadonlyArray<{ address: string; port: number; protocol: string }>;
+			readonly capture?: (blockId: string) => string;
+			readonly blockIds?: readonly string[];
+		} = {},
+	) {
+		const created: Array<{
+			sessionId: string;
+			opts: { windowLabel?: string; focus?: boolean; layout: unknown };
+			signal?: AbortSignal;
+		}> = [];
+		const timers: FakeTimer[] = [];
+		const suppressed: string[] = [];
+		const subscribed: string[] = [];
+		const listeners = new Map<string, BlockEventListener>();
+		const closedBlocks: string[][] = [];
+		const registry = createPaneRegistry("block:self");
+		let registryChanges = 0;
+		const base = createRexClient({ processPort: createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout: "" }) }) });
+		const rex = {
+			...base,
+			createWindowLayout: async (
+				sessionId: string,
+				opts: { windowLabel?: string; focus?: boolean; layout: unknown },
+				signal?: AbortSignal,
+			) => {
+				created.push({ sessionId, opts, signal });
+				if (options.createGate) await options.createGate;
+				return options.create ?? { ok: true, windowId: "window:w1", blockIds: options.blockIds ?? ["block:b1", "block:b2"] };
+			},
+			queryBlockPorts: async (blockId: string) => ({ ok: true, ports: options.ports?.(blockId) ?? [] }),
+			captureBlock: async (blockId: string) => ({ ok: true, text: options.capture?.(blockId) ?? "" }),
+			queryBlockProcess: async () => RUNNING,
+			waitBlock: async () => ({ ok: true, outcome: "timed_out" }),
+			queryBlockProgramStatus: async () => ({ ok: true, root: null }),
+		} as unknown as ReturnType<typeof createRexClient>;
+		const deps = {
+			...baseDeps(rex, registry),
+			onRegistryChanged: () => {
+				registryChanges++;
+			},
+			onBlocksClosed: (blockIds: readonly string[]) => {
+				closedBlocks.push([...blockIds]);
+			},
+			setTimer: (fn: () => void, delayMs: number) => {
+				timers.push({ fn, delayMs, cleared: false });
+				return timers.length - 1;
+			},
+			clearTimer: (handle: unknown) => {
+				const timer = timers[handle as number];
+				if (timer) timer.cleared = true;
+			},
+			suppressBlockEvents: (blockId: string) => {
+				suppressed.push(blockId);
+				return () => {};
+			},
+			subscribeBlockEvents: (blockId: string, listener: BlockEventListener) => {
+				subscribed.push(blockId);
+				listeners.set(blockId, listener);
+				return () => {
+					listeners.delete(blockId);
+				};
+			},
+		};
+		return {
+			deps,
+			registry,
+			created,
+			timers,
+			suppressed,
+			subscribed,
+			closedBlocks,
+			registryChanges: () => registryChanges,
+			emit(blockId: string, event: BlockStreamEvent) {
+				listeners.get(blockId)?.(event);
+			},
+			fire(delayMs: number) {
+				const timer = timers.find((t) => !t.cleared && t.delayMs === delayMs);
+				if (!timer) throw new Error(`no pending ${delayMs}ms timer`);
+				timer.cleared = true;
+				timer.fn();
+			},
+		};
+	}
+
+	test("lists presets for `list` and, without a picker, for a bare /rex layout", async () => {
+		const dir = project(DEV_FILE);
+		const { deps } = setup();
+		const file = path.join(dir, ".omp", "omp-rex.json");
+		const expected = formatPresetsList((loadProjectPresets(dir) as { presets: readonly LayoutPreset[] }).presets, file);
+		expect(expected).toContain("- dev (2 panes: api, logs; 1 ready check) — API server and logs");
+
+		expect(await runRexCommand("layout list", { ...deps, cwd: dir })).toEqual({ level: "info", message: expected });
+		expect(await runRexCommand("layout LIST", { ...deps, cwd: dir })).toEqual({ level: "info", message: expected });
+		expect(await runRexCommand("layout", { ...deps, cwd: dir })).toEqual({ level: "info", message: expected });
+	});
+
+	test("lists even outside a Rex pane and launches nothing", async () => {
+		const dir = project(DEV_FILE);
+		const { deps, created } = setup();
+		const res = await runRexCommand("layout list", { ...deps, cwd: dir, rexBlock: null });
+		expect(res.level).toBe("info");
+		expect(created).toEqual([]);
+	});
+
+	test("more than one argument gets the usage line", async () => {
+		const dir = project(DEV_FILE);
+		const { deps, created } = setup();
+		expect(await runRexCommand("layout dev shell", { ...deps, cwd: dir })).toEqual({
+			level: "warning",
+			message: "Usage: /rex layout [list | <preset>]",
+		});
+		expect(created).toEqual([]);
+	});
+
+	test("a missing presets file, and a file with no presets, say where presets belong", async () => {
+		const empty = project();
+		const { deps } = setup();
+		const missing = await runRexCommand("layout dev", { ...deps, cwd: empty });
+		expect(missing).toEqual({
+			level: "info",
+			message: `No project layout presets found at ${path.join(empty, ".omp", "omp-rex.json")}.`,
+		});
+		expect(await runRexCommand("layout list", { ...deps, cwd: empty })).toEqual(missing);
+
+		const none = project({ version: 1, presets: {} });
+		expect(await runRexCommand("layout", { ...deps, cwd: none })).toEqual({
+			level: "info",
+			message: `No project layout presets found at ${path.join(none, ".omp", "omp-rex.json")}.`,
+		});
+	});
+
+	test("an invalid presets file is an error naming the file and the broken rule", async () => {
+		const bad = project("{ not json");
+		const { deps, created } = setup();
+		const res = await runRexCommand("layout dev", { ...deps, cwd: bad });
+		expect(res.level).toBe("error");
+		expect(res.message).toStartWith(`Failed to load ${path.join(bad, ".omp", "omp-rex.json")}: `);
+		expect(res.message).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+
+		const badRule = project({ version: 1, presets: { dev: { layout: pane("api", { shell: "none" }) } } });
+		const second = await runRexCommand("layout list", { ...deps, cwd: badRule });
+		expect(second.level).toBe("error");
+		expect(second.message).toContain("dev");
+		expect(created).toEqual([]);
+	});
+
+	test("an unknown preset lists the available names and launches nothing", async () => {
+		const dir = project(DEV_FILE);
+		const { deps, created } = setup();
+		const res = await runRexCommand("layout nope", { ...deps, cwd: dir });
+		expect(res.level).toBe("warning");
+		expect(res.message).toContain('No layout preset named "nope"');
+		expect(res.message).toContain("dev, shell");
+		expect(created).toEqual([]);
+	});
+
+	test("a preset name matches exactly first, then without case when that is unambiguous", async () => {
+		const dir = project({
+			version: 1,
+			presets: { Dev: { layout: pane("upper") }, dev: { layout: pane("lower") }, Solo: { layout: pane("solo") } },
+		});
+		const { deps, created } = setup({ blockIds: ["block:b1"] });
+		await runRexCommand("layout dev", { ...deps, cwd: dir });
+		await runRexCommand("layout Dev", { ...deps, cwd: dir });
+		await runRexCommand("layout solo", { ...deps, cwd: dir });
+		const labels = created.map((c) => (c.opts.layout as { block: { label: string } }).block.label);
+		expect(labels).toEqual(["lower", "upper", "solo"]);
+
+		const ambiguous = await runRexCommand("layout DEV", { ...deps, cwd: dir });
+		expect(ambiguous.level).toBe("warning");
+		expect(ambiguous.message).toContain("Dev, dev, Solo");
+		expect(created).toHaveLength(3);
+	});
+
+	test("launching a preset creates the window, tracks its panes, and reports a ready pane", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup({ ports: (id) => (id === "block:b1" ? [{ address: "127.0.0.1", port: 3000, protocol: "tcp" }] : []) });
+		const res = await runRexCommand("layout dev", { ...h.deps, cwd: dir });
+
+		expect(res.level).toBe("info");
+		expect(res.message).toContain('Launched layout preset "dev" in Rex window "Dev Stack" (window:w1) with 2 panes:');
+		expect(res.message).toContain("ready (port 3000 is listening)");
+		expect(h.created).toHaveLength(1);
+		expect(h.created[0]!.sessionId).toBe(SESSION);
+		expect(h.created[0]!.opts).toMatchObject({ windowLabel: "Dev Stack", focus: false });
+		expect(h.registry.list().map((p) => [p.blockId, p.label, p.role, p.placement])).toEqual([
+			["block:b1", "api", "owned", "window"],
+			["block:b2", "logs", "owned", "window"],
+		]);
+		expect(h.registryChanges()).toBeGreaterThan(0);
+		// Only the pane with a ready check is watched while it waits, through the command's own watcher hooks.
+		expect(h.suppressed).toEqual(["block:b1"]);
+		expect(h.subscribed).toContain("block:b1");
+		expect(h.subscribed).not.toContain("block:b2");
+	});
+
+	test("a ready check that times out makes the result a warning but keeps the panes", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const pending = runRexCommand("layout dev", { ...h.deps, cwd: dir });
+		await flushAsync();
+		h.fire(45_000);
+		const res = await pending;
+
+		expect(res.level).toBe("warning");
+		expect(res.message).toContain("\"api\" [b1]: timed_out (not ready after 45s: nothing listening on port 3000)");
+		expect(h.registry.list()).toHaveLength(2);
+		expect(h.timers.filter((t) => !t.cleared)).toEqual([]);
+	});
+
+	test("a pattern ready check reads the pane output through the injected Rex client", async () => {
+		const dir = project({
+			version: 1,
+			presets: { web: { layout: pane("web", { ready: { pattern: "compiled", timeoutSeconds: 30 } }) } },
+		});
+		const h = setup({ blockIds: ["block:w1"], capture: () => "starting\ncompiled successfully in 3s" });
+		const res = await runRexCommand("layout web", { ...h.deps, cwd: dir });
+		expect(res.level).toBe("info");
+		expect(res.message).toContain('ready (matched /compiled/: "compiled successfully in 3s")');
+	});
+
+	test("a failed window creation is an error and tracks nothing", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup({ create: { ok: false, error: "session\u001b[31m is gone" } });
+		const res = await runRexCommand("layout dev", { ...h.deps, cwd: dir });
+		expect(res.level).toBe("error");
+		expect(res.message).toStartWith("Failed to launch layout preset dev: ");
+		expect(res.message).toContain("session");
+		expect(res.message).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+		expect(h.registry.list()).toEqual([]);
+	});
+
+	test("launching needs a Rex pane, a resolvable session, and a client that can lay out windows", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		expect(await runRexCommand("layout dev", { ...h.deps, cwd: dir, rexBlock: null })).toEqual({
+			level: "warning",
+			message: "Not running inside a Rex pane (REX_BLOCK unset).",
+		});
+		expect(await runRexCommand("layout dev", { ...h.deps, cwd: dir, resolveSessionId: async () => null })).toEqual({
+			level: "error",
+			message: "Could not resolve current Rex session.",
+		});
+		const { createWindowLayout: _unused, ...withoutLayout } = h.deps.rex as unknown as Record<string, unknown>;
+		expect(
+			await runRexCommand("layout dev", {
+				...h.deps,
+				cwd: dir,
+				rex: withoutLayout as unknown as typeof h.deps.rex,
+			}),
+		).toEqual({ level: "error", message: "Rex layout creation is unavailable." });
+		expect(h.created).toEqual([]);
+	});
+
+	test("a bare /rex layout offers a picker of presets and launches the chosen one", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup({ blockIds: ["block:b1"] });
+		const picker = recordingSelect((options) => options.find((o) => o.startsWith("shell")));
+		const res = await runRexCommand("layout", { ...h.deps, cwd: dir, select: picker.select });
+
+		expect(picker.calls).toHaveLength(1);
+		expect(picker.calls[0]!.title).toBe("Launch layout preset");
+		expect(picker.calls[0]!.options).toEqual([
+			"dev (2 panes: api, logs) — API server and logs",
+			"shell (1 pane: shell)",
+		]);
+		expect(res.level).toBe("info");
+		expect(res.message).toContain('Launched layout preset "shell"');
+		expect(h.created).toHaveLength(1);
+	});
+
+	test("cancelling the picker, or answering with an unknown label, launches nothing", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const cancelled = recordingSelect(() => undefined);
+		expect(await runRexCommand("layout", { ...h.deps, cwd: dir, select: cancelled.select })).toEqual({
+			level: "info",
+			message: "Cancelled.",
+		});
+		const unknown = recordingSelect(() => "not an offered label");
+		expect((await runRexCommand("layout", { ...h.deps, cwd: dir, select: unknown.select })).message).toBe("Cancelled.");
+		const failing = async () => {
+			throw new Error("ui closed");
+		};
+		expect(await runRexCommand("layout", { ...h.deps, cwd: dir, select: failing })).toEqual({
+			level: "error",
+			message: "Interactive picker failed: ui closed",
+		});
+		expect(h.created).toEqual([]);
+	});
+
+	test("an explicit preset skips the picker, and `list` never opens it", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup({ blockIds: ["block:b1"] });
+		const picker = recordingSelect(() => undefined);
+		await runRexCommand("layout shell", { ...h.deps, cwd: dir, select: picker.select });
+		const listed = await runRexCommand("layout list", { ...h.deps, cwd: dir, select: picker.select });
+		expect(listed.message).toContain("Layout presets in");
+		expect(picker.calls).toEqual([]);
+		expect(h.created).toHaveLength(1);
+	});
+
+	test("the working directory defaults to the process's", async () => {
+		const { deps } = setup();
+		const res = await runRexCommand("layout list", deps);
+		const expected = path.join(process.cwd(), ".omp", "omp-rex.json");
+		expect(res.message).toContain(expected);
+	});
+
+	test("completions offer the subcommand, `list`, and the project's preset names", () => {
+		const dir = project(DEV_FILE);
+		expect(getRexArgumentCompletions("la")?.map((c) => c.value)).toEqual(["layout"]);
+		expect(getRexArgumentCompletions("layout ", undefined, undefined, dir)).toEqual([
+			{ value: "layout list", label: "list" },
+			{ value: "layout dev", label: "dev" },
+			{ value: "layout shell", label: "shell" },
+		]);
+		expect(getRexArgumentCompletions("layout d", undefined, undefined, dir)).toEqual([
+			{ value: "layout dev", label: "dev" },
+		]);
+		expect(getRexArgumentCompletions("layout L", undefined, undefined, dir)?.map((c) => c.label)).toEqual(["list"]);
+		expect(getRexArgumentCompletions("layout zzz", undefined, undefined, dir)).toBeNull();
+		expect(getRexArgumentCompletions("layout dev ", undefined, undefined, dir)).toBeNull();
+	});
+
+	test("completions still offer `list` without a project directory, or when the presets file is missing or broken", () => {
+		const listOnly = [{ value: "layout list", label: "list" }];
+		expect(getRexArgumentCompletions("layout ")).toEqual(listOnly);
+		expect(getRexArgumentCompletions("layout ", undefined, undefined, project())).toEqual(listOnly);
+		expect(getRexArgumentCompletions("layout ", undefined, undefined, project("{ nope"))).toEqual(listOnly);
+	});
+
+	test("/rex help names the layout subcommand", async () => {
+		const { deps } = setup();
+		const res = await runRexCommand("bogus", deps);
+		expect(res.message).toContain("layout [list | <preset>]");
+	});
+
+	test("a bare /rex layout outside a Rex pane says so without ever opening the picker", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const picker = recordingSelect((options) => options[0]);
+		expect(await runRexCommand("layout", { ...h.deps, cwd: dir, rexBlock: null, select: picker.select })).toEqual({
+			level: "warning",
+			message: "Not running inside a Rex pane (REX_BLOCK unset).",
+		});
+		expect(picker.calls).toEqual([]);
+		expect(h.created).toEqual([]);
+
+		// Listing needs no Rex pane, with or without a picker.
+		const listed = await runRexCommand("layout list", { ...h.deps, cwd: dir, rexBlock: null, select: picker.select });
+		expect(listed.message).toContain("Layout presets in");
+		expect(picker.calls).toEqual([]);
+	});
+
+	test("the session's abort signal reaches the Rex window creation", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup({ blockIds: ["block:b1"] });
+		const controller = new AbortController();
+		await runRexCommand("layout shell", { ...h.deps, cwd: dir, signal: controller.signal });
+		expect(h.created).toHaveLength(1);
+		expect(h.created[0]!.signal).toBe(controller.signal);
+	});
+
+	test("a launch whose session already ended creates nothing", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const controller = new AbortController();
+		controller.abort();
+		expect(await runRexCommand("layout dev", { ...h.deps, cwd: dir, signal: controller.signal })).toEqual({
+			level: "warning",
+			message: "Layout launch cancelled.",
+		});
+		expect(h.created).toEqual([]);
+		expect(h.registry.list()).toEqual([]);
+	});
+
+	test("a session that ends while the picker is open launches nothing", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const controller = new AbortController();
+		const picker = recordingSelect((options) => {
+			controller.abort();
+			return options.find((o) => o.startsWith("shell"));
+		});
+		let lookups = 0;
+		const resolveSessionId = async () => {
+			lookups++;
+			return "session:s1";
+		};
+		const res = await runRexCommand("layout", {
+			...h.deps,
+			cwd: dir,
+			select: picker.select,
+			resolveSessionId,
+			signal: controller.signal,
+		});
+		expect(res).toEqual({ level: "warning", message: "Layout launch cancelled." });
+		expect(picker.calls).toHaveLength(1);
+		// The Rex session is not even looked up for a launch that is already over.
+		expect(lookups).toBe(0);
+		expect(h.created).toEqual([]);
+	});
+
+	test("a session that ends while the Rex session is being resolved launches nothing, and is not reported as a missing session", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const controller = new AbortController();
+		const resolveSessionId = async () => {
+			controller.abort();
+			return null;
+		};
+		const res = await runRexCommand("layout dev", {
+			...h.deps,
+			cwd: dir,
+			resolveSessionId,
+			signal: controller.signal,
+		});
+		expect(res).toEqual({ level: "warning", message: "Layout launch cancelled." });
+		expect(h.created).toEqual([]);
+	});
+
+	test("a session that ends while Rex creates the window tracks none of its panes", async () => {
+		const dir = project(DEV_FILE);
+		const gate = Promise.withResolvers<void>();
+		const h = setup({ createGate: gate.promise });
+		const controller = new AbortController();
+		const pending = runRexCommand("layout dev", { ...h.deps, cwd: dir, signal: controller.signal });
+		await flushAsync();
+		expect(h.created).toHaveLength(1);
+
+		controller.abort();
+		gate.resolve();
+		expect(await pending).toEqual({ level: "warning", message: "Layout launch cancelled." });
+		expect(h.registry.list()).toEqual([]);
+		expect(h.registryChanges()).toBe(0);
+	});
+
+	test("a session that ends during a ready check ends the wait at once and clears its timer", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const controller = new AbortController();
+		const pending = runRexCommand("layout dev", { ...h.deps, cwd: dir, signal: controller.signal });
+		await flushAsync();
+		expect(h.timers.some((t) => !t.cleared && t.delayMs === 45_000)).toBe(true);
+
+		controller.abort();
+		const res = await pending;
+		expect(res.level).toBe("warning");
+		expect(res.message).toContain('"api" [b1]: aborted');
+		expect(h.timers.filter((t) => !t.cleared)).toEqual([]);
+		expect(h.subscribed.length).toBeGreaterThan(0);
+	});
+
+	test("a pane that closes during its ready check is reported to the caller as a closed block", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const pending = runRexCommand("layout dev", { ...h.deps, cwd: dir });
+		await flushAsync();
+		h.emit("block:b1", { kind: "block_closed", blockId: "block:b1" });
+		const res = await pending;
+
+		expect(res.level).toBe("warning");
+		expect(res.message).toContain('"api" [b1]: closed (pane closed before it was ready)');
+		expect(h.closedBlocks).toEqual([["block:b1"]]);
+		expect(h.registry.list().map((p) => p.blockId)).toEqual(["block:b2"]);
 	});
 });

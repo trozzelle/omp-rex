@@ -2,6 +2,7 @@ import type { AgentRadarEntry } from "./rex-agents.ts";
 import { describeTerminalProgress, paneKey, shortBlockId, type PaneEntry, type PaneRole } from "./pane-registry.ts";
 import type { WatcherStatus } from "./pane-watcher.ts";
 import { formatProgramState, formatStatusDetail, normalizeProgramState } from "./program-status.ts";
+import type { LayoutPreset } from "./rex-layout.ts";
 import type { RexBlockInfo } from "./rex.ts";
 import { sanitizeSingleLine } from "./text.ts";
 
@@ -341,4 +342,23 @@ export function buildUnwatchPickerItems(watched: readonly PaneEntry[]): PickerIt
 	return dedupeByPane(watched)
 		.filter((entry) => entry.role === "watched")
 		.map((entry) => watchedPaneItem(entry, unique));
+}
+
+const MAX_PICKER_PRESET_PANES = 8;
+
+/** One picker item per project layout preset, e.g. `dev (3 panes: api, web, tests) — API server`; the id is the preset name. */
+export function buildLayoutPresetPickerItems(presets: readonly LayoutPreset[]): PickerItem[] {
+	const unique = createLabelAllocator();
+	return presets.map((preset) => {
+		const name = sanitizeSingleLine(preset.name, MAX_LABEL_CHARS);
+		const shown = preset.paneLabels
+			.slice(0, MAX_PICKER_PRESET_PANES)
+			.map((label) => sanitizeSingleLine(label, MAX_LABEL_CHARS));
+		const hidden = preset.paneLabels.length - shown.length;
+		if (hidden > 0) shown.push(`+${hidden} more`);
+		const description = preset.description ? sanitizeSingleLine(preset.description, MAX_REASON_CHARS) : "";
+		const noun = preset.paneCount === 1 ? "pane" : "panes";
+		const label = `${name} (${preset.paneCount} ${noun}: ${shown.join(", ")})${description ? ` — ${description}` : ""}`;
+		return { id: preset.name, label: unique(label, name) };
+	});
 }

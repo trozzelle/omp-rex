@@ -117,6 +117,8 @@ export interface PaneEntry {
 	readonly title?: string;
 	/** The pane's active OSC 9;4 progress report; null or absent when none. In-memory only; never persisted. */
 	readonly progress?: ActiveTerminalProgress | null;
+	/** Whether the pane is detached from its window layout (parked). In-memory only; never persisted. */
+	readonly parked?: boolean;
 }
 
 export interface PersistedPaneItemV1 {
@@ -227,6 +229,8 @@ export interface PaneRegistry {
 	recordTitle(blockId: string, title: string, scope?: PaneHostScope): boolean;
 	/** Stores the active OSC 9;4 progress; a `remove` report clears it. Returns whether it changed. */
 	recordProgress(blockId: string, report: RexTerminalProgress, scope?: PaneHostScope): boolean;
+	/** Marks the pane parked (detached from its layout) or docked. Returns whether it changed. */
+	recordParked(blockId: string, parked: boolean, scope?: PaneHostScope): boolean;
 	recordBell(blockId: string, at: number, scope?: PaneHostScope): PaneEventRecord | null;
 	/** Null when the sanitized notification has neither title nor body. */
 	recordNotification(
@@ -319,9 +323,10 @@ export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
 			? `, title=${JSON.stringify(sanitizeSingleLine(entry.title, MAX_SUMMARY_TITLE_CHARS))}`
 			: "";
 	const progressTag = entry.progress ? `, progress=${describeTerminalProgress(entry.progress)}` : "";
+	const parkedTag = entry.parked === true ? ", parked" : "";
 	const hostTag =
 		entry.host !== undefined ? `, host=${sanitizeSingleLine(entry.host, MAX_HOST_DISPLAY_CHARS)}` : "";
-	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${roleTag}, ${mode}${wake}, ${state}${statusTag}${titleTag}${progressTag}${ports}${hostTag})`;
+	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${roleTag}, ${mode}${wake}, ${state}${statusTag}${titleTag}${progressTag}${parkedTag}${ports}${hostTag})`;
 }
 
 export function getUntrackedSiblingTerminals(
@@ -631,6 +636,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				...(prev?.readCursor ? { readCursor: prev.readCursor } : {}),
 				...(prev?.title ? { title: prev.title } : {}),
 				...(prev?.progress ? { progress: prev.progress } : {}),
+				...(prev?.parked ? { parked: true } : {}),
 			};
 			entries.set(paneKey(entry.blockId, entry.host), entry);
 			return entry;
@@ -703,8 +709,9 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				kind: "exited",
 				summary: `${prev.label} [${shortBlockId(blockId)}] exited with code ${exit.exitCode}${detail}`,
 			};
+			const { parked: _parked, ...rest } = prev;
 			replace(prev, {
-				...prev,
+				...rest,
 				state: "exited",
 				lastExit: exit,
 				programStatus: null,
@@ -719,13 +726,15 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			if (!prev) return;
 			if (prev.state === "exited") {
 				// A late progress/status report can land after the exit was recorded; the exit still clears it.
-				if (prev.progress != null || prev.programStatus != null) {
-					replace(prev, { ...prev, programStatus: null, progress: null });
+				if (prev.progress != null || prev.programStatus != null || prev.parked !== undefined) {
+					const { parked: _parked, ...rest } = prev;
+					replace(prev, { ...rest, programStatus: null, progress: null });
 				}
 				return;
 			}
+			const { parked: _parked, ...rest } = prev;
 			replace(prev, {
-				...prev,
+				...rest,
 				state: "exited",
 				lastExit: exit,
 				programStatus: null,
@@ -831,6 +840,14 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			};
 			if (prev.progress?.state === next.state && prev.progress.progress === next.progress) return false;
 			replace(prev, { ...prev, progress: next });
+			return true;
+		},
+
+		recordParked(blockId: string, parked: boolean, scope?: PaneHostScope): boolean {
+			const prev = find(blockId, scope);
+			if (!prev || Boolean(prev.parked) === parked) return false;
+			const { parked: _previous, ...rest } = prev;
+			replace(prev, parked ? { ...rest, parked: true } : rest);
 			return true;
 		},
 

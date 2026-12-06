@@ -25,6 +25,7 @@ import {
 	writeRexLuaFileAtomic,
 	withServerArgs,
 	writeRexRuleFile,
+	type RexLayoutNode,
 } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
 import { blockEventLine, sessionEventLine } from "./helpers.ts";
@@ -1571,5 +1572,437 @@ describe("listClients", () => {
 		expect(
 			await createRexClient({ processPort: okProc(JSON.stringify({ clients: null })) }).listClients(),
 		).toEqual({ ok: true, clients: [] });
+	});
+});
+
+describe("Rex layout API", () => {
+	const scope = { server: "studio" };
+
+	test("zoomBlock sends the zoom payload and parses the result", async () => {
+		const proc = okProc(JSON.stringify({ block_id: "b1", zoomed: true, revision: 4 }));
+		const res = await createRexClient({ processPort: proc }).zoomBlock("s1", "b1");
+		expect(res).toEqual({ ok: true, blockId: "b1", zoomed: true });
+		expect(proc.calls[0]?.args.slice(0, 3)).toEqual(["api", "call", "session.zoom_block"]);
+		expect(JSON.parse(proc.calls[0]!.args[3]!)).toEqual({ session_id: "s1", block_id: "b1" });
+	});
+
+	test("zoomBlock forwards an explicit zoom value, including false", async () => {
+		for (const zoom of [true, false]) {
+			const proc = okProc(JSON.stringify({ block_id: "b1", zoomed: zoom }));
+			const res = await createRexClient({ processPort: proc }).zoomBlock("s1", "b1", zoom);
+			expect(res).toEqual({ ok: true, blockId: "b1", zoomed: zoom });
+			expect(JSON.parse(proc.calls[0]!.args[3]!)).toEqual({
+				session_id: "s1",
+				block_id: "b1",
+				zoom,
+			});
+		}
+	});
+
+	test("zoomBlock rejects malformed replies", async () => {
+		for (const stdout of [
+			"not json",
+			"{}",
+			JSON.stringify({ block_id: "b1" }),
+			JSON.stringify({ zoomed: true }),
+			JSON.stringify({ block_id: 1, zoomed: true }),
+			JSON.stringify({ block_id: "b1", zoomed: "yes" }),
+			JSON.stringify({ block_id: "", zoomed: true }),
+			JSON.stringify({ block_id: "-b1", zoomed: true }),
+			JSON.stringify({ block_id: "b 1", zoomed: true }),
+			JSON.stringify({ block_id: "b\n1", zoomed: true }),
+			JSON.stringify({ block_id: "b".repeat(129), zoomed: true }),
+		]) {
+			const res = await createRexClient({ processPort: okProc(stdout) }).zoomBlock("s1", "b1");
+			expect([stdout, res]).toEqual([stdout, { ok: false, error: "invalid_rex_json" }]);
+		}
+	});
+
+	test("resizePane sends snake_case payload", async () => {
+		const proc = okProc();
+		const res = await createRexClient({ processPort: proc }).resizePane("s1", {
+			direction: "vertical",
+			beforeBlockId: "b1",
+			afterBlockId: "b2",
+			ratio: 0.3,
+		});
+		expect(res).toEqual({ ok: true });
+		expect(proc.calls[0]?.args.slice(0, 3)).toEqual(["api", "call", "session.resize_pane"]);
+		expect(JSON.parse(proc.calls[0]!.args[3]!)).toEqual({
+			session_id: "s1",
+			direction: "vertical",
+			before_block_id: "b1",
+			after_block_id: "b2",
+			ratio: 0.3,
+		});
+	});
+
+	test("resizePane validates arguments without running rex", async () => {
+		const proc = okProc();
+		const client = createRexClient({ processPort: proc });
+		const ok = { direction: "horizontal", beforeBlockId: "b1", afterBlockId: "b2", ratio: 0.5 } as const;
+		expect(await client.resizePane("bad id", ok)).toEqual({ ok: false, error: "invalid_rex_session" });
+		expect(await client.resizePane("s1", { ...ok, beforeBlockId: "-x" })).toEqual({
+			ok: false,
+			error: "invalid_rex_block",
+		});
+		expect(await client.resizePane("s1", { ...ok, afterBlockId: "" })).toEqual({
+			ok: false,
+			error: "invalid_rex_block",
+		});
+		expect(await client.resizePane("s1", { ...ok, afterBlockId: "b1" })).toEqual({
+			ok: false,
+			error: "invalid_layout_args",
+		});
+		expect(await client.resizePane("s1", { ...ok, direction: "diagonal" as never })).toEqual({
+			ok: false,
+			error: "invalid_layout_args",
+		});
+		for (const ratio of [0, 1, -0.2, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(await client.resizePane("s1", { ...ok, ratio })).toEqual({
+				ok: false,
+				error: "invalid_layout_args",
+			});
+		}
+		expect(proc.calls).toHaveLength(0);
+	});
+
+	test("floatBlock defaults bounds and parses layer_id", async () => {
+		const proc = okProc(JSON.stringify({ layer_id: "layer:1" }));
+		const res = await createRexClient({ processPort: proc }).floatBlock("s1", "b1");
+		expect(res).toEqual({ ok: true, layerId: "layer:1" });
+		expect(proc.calls[0]?.args.slice(0, 3)).toEqual(["api", "call", "session.float_block"]);
+		expect(JSON.parse(proc.calls[0]!.args[3]!)).toEqual({
+			session_id: "s1",
+			block_id: "b1",
+			bounds: [0.15, 0.12, 0.7, 0.7],
+		});
+	});
+
+	test("floatBlock forwards explicit bounds and validates them", async () => {
+		const proc = okProc(JSON.stringify({ layer_id: "layer:2" }));
+		const client = createRexClient({ processPort: proc });
+		expect(await client.floatBlock("s1", "b1", [0.1, 0.2, 0.5, 0.6])).toEqual({
+			ok: true,
+			layerId: "layer:2",
+		});
+		expect(JSON.parse(proc.calls[0]!.args[3]!).bounds).toEqual([0.1, 0.2, 0.5, 0.6]);
+
+		const bad: unknown[] = [
+			[0.1, 0.2, 0, 0.5],
+			[0.1, 0.2, 0.5, -1],
+			[0.1, 0.2, Number.NaN, 0.5],
+			[Number.POSITIVE_INFINITY, 0.2, 0.5, 0.5],
+			[0.1, 0.2, 0.5],
+			[0.1, 0.2, 0.5, 0.5, 0.5],
+			"0.1,0.2,0.5,0.5",
+		];
+		for (const bounds of bad) {
+			expect(await client.floatBlock("s1", "b1", bounds as never)).toEqual({
+				ok: false,
+				error: "invalid_layout_args",
+			});
+		}
+		expect(await client.floatBlock("", "b1")).toEqual({ ok: false, error: "invalid_rex_session" });
+		expect(await client.floatBlock("s1", "-b")).toEqual({ ok: false, error: "invalid_rex_block" });
+		expect(proc.calls).toHaveLength(1);
+	});
+
+	test("floatBlock rejects replies without a layer_id", async () => {
+		for (const stdout of ["not json", "{}", JSON.stringify({ layer_id: 3 }), JSON.stringify({ layer_id: "" })]) {
+			expect(
+				await createRexClient({ processPort: okProc(stdout) }).floatBlock("s1", "b1"),
+			).toEqual({ ok: false, error: "invalid_rex_json" });
+		}
+	});
+
+	test("moveBlock sends only the options it was given", async () => {
+		const minimal = okProc();
+		expect(
+			await createRexClient({ processPort: minimal }).moveBlock("s1", {
+				blockId: "b1",
+				anchorBlockId: "b2",
+			}),
+		).toEqual({ ok: true });
+		expect(minimal.calls[0]?.args.slice(0, 3)).toEqual(["api", "call", "session.move_block"]);
+		expect(JSON.parse(minimal.calls[0]!.args[3]!)).toEqual({
+			session_id: "s1",
+			block_id: "b1",
+			anchor_block_id: "b2",
+		});
+
+		const full = okProc();
+		await createRexClient({ processPort: full }).moveBlock("s1", {
+			blockId: "b1",
+			anchorBlockId: "b2",
+			direction: "vertical",
+			side: "before",
+			ratio: 0.25,
+		});
+		expect(JSON.parse(full.calls[0]!.args[3]!)).toEqual({
+			session_id: "s1",
+			block_id: "b1",
+			anchor_block_id: "b2",
+			direction: "vertical",
+			side: "before",
+			ratio: 0.25,
+		});
+	});
+
+	test("moveBlock validates arguments without running rex", async () => {
+		const proc = okProc();
+		const client = createRexClient({ processPort: proc });
+		const base = { blockId: "b1", anchorBlockId: "b2" };
+		expect(await client.moveBlock("-s", base)).toEqual({ ok: false, error: "invalid_rex_session" });
+		expect(await client.moveBlock("s1", { ...base, blockId: "" })).toEqual({
+			ok: false,
+			error: "invalid_rex_block",
+		});
+		expect(await client.moveBlock("s1", { ...base, anchorBlockId: "a b" })).toEqual({
+			ok: false,
+			error: "invalid_rex_block",
+		});
+		expect(await client.moveBlock("s1", { ...base, anchorBlockId: "b1" })).toEqual({
+			ok: false,
+			error: "invalid_layout_args",
+		});
+		expect(await client.moveBlock("s1", { ...base, direction: "up" as never })).toEqual({
+			ok: false,
+			error: "invalid_layout_args",
+		});
+		expect(await client.moveBlock("s1", { ...base, side: "left" as never })).toEqual({
+			ok: false,
+			error: "invalid_layout_args",
+		});
+		for (const ratio of [0, 1, 2, Number.NaN]) {
+			expect(await client.moveBlock("s1", { ...base, ratio })).toEqual({
+				ok: false,
+				error: "invalid_layout_args",
+			});
+		}
+		expect(proc.calls).toHaveLength(0);
+	});
+
+	test("swapBlocks and detachBlock send snake_case payloads and validate IDs", async () => {
+		const swap = okProc();
+		const client = createRexClient({ processPort: swap });
+		expect(await client.swapBlocks("s1", "b1", "b2")).toEqual({ ok: true });
+		expect(swap.calls[0]?.args.slice(0, 3)).toEqual(["api", "call", "session.swap_blocks"]);
+		expect(JSON.parse(swap.calls[0]!.args[3]!)).toEqual({
+			session_id: "s1",
+			block_id: "b1",
+			other_block_id: "b2",
+		});
+		expect(await client.swapBlocks("s1", "b1", "b1")).toEqual({
+			ok: false,
+			error: "invalid_layout_args",
+		});
+		expect(await client.swapBlocks("s1", "b1", "-x")).toEqual({ ok: false, error: "invalid_rex_block" });
+		expect(await client.swapBlocks("", "b1", "b2")).toEqual({ ok: false, error: "invalid_rex_session" });
+		expect(swap.calls).toHaveLength(1);
+
+		const detach = okProc();
+		const dclient = createRexClient({ processPort: detach });
+		expect(await dclient.detachBlock("s1", "b1")).toEqual({ ok: true });
+		expect(detach.calls[0]?.args.slice(0, 3)).toEqual(["api", "call", "session.detach_block"]);
+		expect(JSON.parse(detach.calls[0]!.args[3]!)).toEqual({ session_id: "s1", block_id: "b1" });
+		expect(await dclient.detachBlock("s1", "")).toEqual({ ok: false, error: "invalid_rex_block" });
+		expect(await dclient.detachBlock("bad id", "b1")).toEqual({
+			ok: false,
+			error: "invalid_rex_session",
+		});
+		expect(detach.calls).toHaveLength(1);
+	});
+
+	const layout: RexLayoutNode = {
+		split: {
+			direction: "horizontal",
+			ratio: 0.6,
+			before: { block: { flavor: "com.superlogical.terminal.shell", label: "api" } },
+			after: {
+				block: { flavor: "com.superlogical.terminal.shell", options: { cwd: "/repo" } },
+			},
+		},
+	};
+
+	test("createWindowLayout sends the layout with the spawn timeout and parses block ids", async () => {
+		const proc = okProc(JSON.stringify({ window_id: "w1", block_ids: ["b1", "b2"], revision: 9 }));
+		const res = await createRexClient({ processPort: proc }).createWindowLayout("s1", {
+			windowLabel: "dev",
+			focus: false,
+			layout,
+		});
+		expect(res).toEqual({ ok: true, windowId: "w1", blockIds: ["b1", "b2"] });
+		expect(proc.calls[0]?.args.slice(0, 3)).toEqual(["api", "call", "session.new_window"]);
+		expect(proc.calls[0]?.timeoutMs).toBe(5000);
+		expect(JSON.parse(proc.calls[0]!.args[3]!)).toEqual({
+			session_id: "s1",
+			window_label: "dev",
+			focus: false,
+			layout,
+		});
+	});
+
+	test("createWindowLayout omits optional fields that were not given", async () => {
+		const proc = okProc(JSON.stringify({ window_id: "w1", block_ids: ["b1"] }));
+		await createRexClient({ processPort: proc }).createWindowLayout("s1", {
+			layout: { block: { flavor: "com.superlogical.terminal.shell" } },
+		});
+		expect(JSON.parse(proc.calls[0]!.args[3]!)).toEqual({
+			session_id: "s1",
+			layout: { block: { flavor: "com.superlogical.terminal.shell" } },
+		});
+	});
+
+	test("createWindowLayout validates the session and window label", async () => {
+		const proc = okProc();
+		const client = createRexClient({ processPort: proc });
+		expect(await client.createWindowLayout("-s", { layout })).toEqual({
+			ok: false,
+			error: "invalid_rex_session",
+		});
+		for (const windowLabel of ["", "a\nb", "a\u0000b", "x".repeat(129)]) {
+			expect(await client.createWindowLayout("s1", { windowLabel, layout })).toEqual({
+				ok: false,
+				error: "invalid_label",
+			});
+		}
+		expect(proc.calls).toHaveLength(0);
+
+		const edge = okProc(JSON.stringify({ window_id: "w1", block_ids: ["b1"] }));
+		const res = await createRexClient({ processPort: edge }).createWindowLayout("s1", {
+			windowLabel: "x".repeat(128),
+			layout,
+		});
+		expect(res.ok).toBe(true);
+	});
+
+	test("createWindowLayout rejects malformed replies", async () => {
+		for (const reply of [
+			"not json",
+			"{}",
+			{ window_id: "w1" },
+			{ window_id: "w1", block_ids: [] },
+			{ window_id: "w1", block_ids: null },
+			{ window_id: "w1", block_ids: ["b1", null] },
+			{ window_id: "w1", block_ids: ["b1", ""] },
+			{ window_id: "w1", block_ids: ["b1", 2] },
+			{ window_id: 7, block_ids: ["b1"] },
+			{ window_id: "", block_ids: ["b1"] },
+			{ window_id: "-w1", block_ids: ["b1"] },
+			{ window_id: "w 1", block_ids: ["b1"] },
+			{ window_id: "w1\nx", block_ids: ["b1"] },
+			{ window_id: "w1", block_ids: ["b1", "-b2"] },
+			{ window_id: "w1", block_ids: ["b 2"] },
+			{ window_id: "w1", block_ids: ["b1\u0000"] },
+			{ window_id: "w1", block_ids: ["b".repeat(129)] },
+			{ block_ids: ["b1"] },
+		]) {
+			const stdout = typeof reply === "string" ? reply : JSON.stringify(reply);
+			const res = await createRexClient({ processPort: okProc(stdout) }).createWindowLayout("s1", {
+				layout,
+			});
+			expect([stdout, res]).toEqual([stdout, { ok: false, error: "invalid_rex_json" }]);
+		}
+	});
+
+	test("createWindowLayout accepts the ID shapes Rex really hands out", async () => {
+		const stdout = JSON.stringify({
+			window_id: "window:01a2-win001",
+			block_ids: ["block:01a23398-93af-7eb1-ab9c-538faaaecde3", "block:01a2-b00002"],
+		});
+		expect(await createRexClient({ processPort: okProc(stdout) }).createWindowLayout("s1", { layout })).toEqual({
+			ok: true,
+			windowId: "window:01a2-win001",
+			blockIds: ["block:01a23398-93af-7eb1-ab9c-538faaaecde3", "block:01a2-b00002"],
+		});
+	});
+
+	test("every layout method prepends -S <server> when scoped and refuses invalid hosts", async () => {
+		const cases: Array<{
+			name: string;
+			stdout: string;
+			run: (c: ReturnType<typeof createRexClient>, s?: { server: string }) => Promise<unknown>;
+		}> = [
+			{
+				name: "zoomBlock",
+				stdout: JSON.stringify({ block_id: "b1", zoomed: true }),
+				run: (c, s) => c.zoomBlock("s1", "b1", undefined, undefined, s),
+			},
+			{
+				name: "resizePane",
+				stdout: "{}",
+				run: (c, s) =>
+					c.resizePane(
+						"s1",
+						{ direction: "horizontal", beforeBlockId: "b1", afterBlockId: "b2", ratio: 0.5 },
+						undefined,
+						s,
+					),
+			},
+			{
+				name: "floatBlock",
+				stdout: JSON.stringify({ layer_id: "l1" }),
+				run: (c, s) => c.floatBlock("s1", "b1", undefined, undefined, s),
+			},
+			{
+				name: "moveBlock",
+				stdout: "{}",
+				run: (c, s) => c.moveBlock("s1", { blockId: "b1", anchorBlockId: "b2" }, undefined, s),
+			},
+			{ name: "swapBlocks", stdout: "{}", run: (c, s) => c.swapBlocks("s1", "b1", "b2", undefined, s) },
+			{ name: "detachBlock", stdout: "{}", run: (c, s) => c.detachBlock("s1", "b1", undefined, s) },
+			{
+				name: "createWindowLayout",
+				stdout: JSON.stringify({ window_id: "w1", block_ids: ["b1"] }),
+				run: (c, s) => c.createWindowLayout("s1", { layout }, undefined, s),
+			},
+		];
+		for (const tc of cases) {
+			const scoped = okProc(tc.stdout);
+			await tc.run(createRexClient({ processPort: scoped }), scope);
+			expect([tc.name, scoped.calls[0]?.args.slice(0, 4)]).toEqual([
+				tc.name,
+				["-S", "studio", "api", "call"],
+			]);
+
+			const local = okProc(tc.stdout);
+			await tc.run(createRexClient({ processPort: local }));
+			expect([tc.name, local.calls[0]?.args.slice(0, 2)]).toEqual([tc.name, ["api", "call"]]);
+
+			const refused = okProc(tc.stdout);
+			expect([tc.name, await tc.run(createRexClient({ processPort: refused }), { server: "-evil" })]).toEqual(
+				[tc.name, { ok: false, error: "invalid_rex_host" }],
+			);
+			expect(refused.calls).toHaveLength(0);
+		}
+	});
+
+	test("rex failures surface as errors for every layout method", async () => {
+		const failing = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: false, error: "block_not_found" }),
+		});
+		const client = createRexClient({ processPort: failing });
+		const expected = { ok: false, error: "block_not_found" } as const;
+		expect(await client.zoomBlock("s1", "b1")).toEqual(expected);
+		expect(
+			await client.resizePane("s1", {
+				direction: "horizontal",
+				beforeBlockId: "b1",
+				afterBlockId: "b2",
+				ratio: 0.5,
+			}),
+		).toEqual(expected);
+		expect(await client.floatBlock("s1", "b1")).toEqual(expected);
+		expect(await client.moveBlock("s1", { blockId: "b1", anchorBlockId: "b2" })).toEqual(expected);
+		expect(await client.swapBlocks("s1", "b1", "b2")).toEqual(expected);
+		expect(await client.detachBlock("s1", "b1")).toEqual(expected);
+		expect(await client.createWindowLayout("s1", { layout })).toEqual(expected);
+	});
+
+	test("simple layout methods report non-JSON rex output as invalid_rex_json", async () => {
+		const client = createRexClient({ processPort: okProc("not json") });
+		expect(await client.swapBlocks("s1", "b1", "b2")).toEqual({ ok: false, error: "invalid_rex_json" });
+		expect(await client.detachBlock("s1", "b1")).toEqual({ ok: false, error: "invalid_rex_json" });
 	});
 });

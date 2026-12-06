@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { PaneEntry } from "../src/pane-registry.ts";
 import type { AgentRadarEntry } from "../src/rex-agents.ts";
+import type { LayoutPreset } from "../src/rex-layout.ts";
 import {
 	buildFocusPickerItems,
+	buildLayoutPresetPickerItems,
 	buildServerFocusPickerItems,
 	buildUnwatchPickerItems,
 	buildWatchPickerItems,
@@ -557,6 +559,57 @@ describe("buildUnwatchPickerItems", () => {
 			{ id: "block:dup111", label: "logs [dup111] (watched, ro)" },
 			{ id: "block:dup111", label: "far-logs [dup111] (watched, ro, host: gpu-box)", host: "gpu-box" },
 		]);
+	});
+});
+
+describe("buildLayoutPresetPickerItems", () => {
+	function preset(name: string, paneLabels: string[], extra: Partial<LayoutPreset> = {}): LayoutPreset {
+		return {
+			name,
+			focus: false,
+			layout: { kind: "pane", pane: { label: paneLabels[0] ?? "x", cwd: "/work", shell: "login", keepOpen: true, wakeOnFail: false } },
+			paneCount: paneLabels.length,
+			paneLabels,
+			readyCount: 0,
+			...extra,
+		};
+	}
+
+	test("names the preset, its panes and its description, and maps each item back to its preset name", () => {
+		const items = buildLayoutPresetPickerItems([
+			preset("dev", ["api", "web", "tests"], { description: "API server, frontend, and test watcher" }),
+			preset("solo", ["shell"]),
+		]);
+		expect(items).toEqual([
+			{ id: "dev", label: "dev (3 panes: api, web, tests) — API server, frontend, and test watcher" },
+			{ id: "solo", label: "solo (1 pane: shell)" },
+		]);
+	});
+
+	test("returns nothing for no presets", () => {
+		expect(buildLayoutPresetPickerItems([])).toEqual([]);
+	});
+
+	test("hand-built presets cannot put control characters or runaway text in a label", () => {
+		const [item] = buildLayoutPresetPickerItems([
+			preset("ev\u001b[31mil", ["a\r\nb", "c\u200bd"], { description: `line1\nline2\u0007${"x".repeat(500)}` }),
+		]);
+		expect(item!.label).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+		expect(item!.label).toContain("(2 panes: a b, cd)");
+		expect(item!.label.length).toBeLessThan(300);
+	});
+
+	test("a preset with many panes lists the first few and counts the rest", () => {
+		const labels = Array.from({ length: 12 }, (_, i) => `p${i + 1}`);
+		const [item] = buildLayoutPresetPickerItems([preset("big", labels)]);
+		expect(item!.label).toBe("big (12 panes: p1, p2, p3, p4, p5, p6, p7, p8, +4 more)");
+	});
+
+	test("labels that sanitize to the same text stay unique so a choice maps to one preset", () => {
+		const items = buildLayoutPresetPickerItems([preset("dev\u200b", ["a"]), preset("dev\u200c", ["a"])]);
+		expect(items).toHaveLength(2);
+		expect(new Set(items.map((i) => i.label)).size).toBe(2);
+		expect(items.map((i) => i.id)).toEqual(["dev\u200b", "dev\u200c"]);
 	});
 });
 

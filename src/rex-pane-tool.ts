@@ -72,13 +72,27 @@ import {
 } from "./rex-agents.ts";
 import type { SessionClientSummary } from "./rex-clients.ts";
 import {
+	LAYOUT_DIRECTIONS,
+	LAYOUT_OPS,
+	LAYOUT_SIDES,
+	formatPresetsList,
+	isValidLayoutDirection,
+	isValidLayoutOp,
+	isValidLayoutSide,
+	loadProjectPresets,
+	type LayoutOp,
+} from "./rex-layout.ts";
+import {
 	asRecord,
 	isValidRexBlock,
 	isValidRexHost,
 	resolveOmpBinPath,
+	sameRexHost,
 	supportsSpawnEnv,
 	type RexBlockInfo,
 	type RexClient,
+	type RexLayoutDirection,
+	type RexLayoutSide,
 	type RexProgramStatus,
 	type RexSessionSummary,
 } from "./rex.ts";
@@ -91,7 +105,7 @@ const VALID_SHELL_MODES: ReadonlySet<string> = new Set(SHELL_MODES);
 const VALID_WAIT_FOR_MODES: ReadonlySet<string> = new Set(WAIT_FOR_MODES);
 const VALID_RETURN_WHEN_MODES: ReadonlySet<string> = new Set(RETURN_WHEN_MODES);
 
-const REX_PANE_ACTIONS = ["spawn", "list", "read", "send", "close", "handoff", "wait", "agents", "worker"] as const;
+const REX_PANE_ACTIONS = ["spawn", "list", "read", "send", "close", "handoff", "wait", "agents", "worker", "layout"] as const;
 type RexPaneAction = (typeof REX_PANE_ACTIONS)[number];
 const VALID_ACTIONS: ReadonlySet<string> = new Set(REX_PANE_ACTIONS);
 /** Actions that take `host`/`session` themselves (handoff rejects them); every other action follows a tracked pane to its host. */
@@ -141,6 +155,16 @@ export interface RexPaneToolParams {
 	/** For handoff: skip the check that an interactive Rex app client is attached to the session. */
 	readonly allowDetached?: boolean;
 	readonly session?: string;
+	/** For layout: the arrangement to perform. */
+	readonly op?: LayoutOp;
+	/** For layout resize/dock/move/swap: the pane the target is arranged against (dock defaults to "self" for a local target). */
+	readonly anchor?: string;
+	/** For layout resize/dock/move: the split direction. */
+	readonly direction?: RexLayoutDirection;
+	/** For layout dock/move: which side of the anchor the target lands on. */
+	readonly side?: RexLayoutSide;
+	/** For layout zoom: force zoom on or off (omit to toggle). */
+	readonly zoom?: boolean;
 }
 
 export interface RexPaneToolResult {
@@ -185,7 +209,8 @@ export interface RexPaneToolDeps {
 		| "queryBlockProgramStatus"
 		| "queryServerStatus"
 		| "createSession"
-	>;
+	> &
+		Partial<Pick<RexClient, "zoomBlock" | "resizePane" | "floatBlock" | "moveBlock" | "swapBlocks" | "detachBlock">>;
 	readonly registry: PaneRegistry;
 	readonly config: OmpRexConfig;
 	readonly rexBlock: string;
@@ -1100,6 +1125,303 @@ async function handleClose(
 	}
 }
 
+/** Parameters only `layout` takes; every other action rejects them. */
+const LAYOUT_ONLY_PARAMS = ["op", "anchor", "direction", "side", "zoom"] as const;
+/** Pane-targeting parameters a layout op may take; one it does not take is rejected rather than ignored. */
+const LAYOUT_PANE_PARAMS = ["target", "anchor", "direction", "side", "ratio", "zoom"] as const;
+const LAYOUT_PLACEMENT_PARAMS = ["target", "anchor", "direction", "side", "ratio"] as const;
+const LAYOUT_OP_PARAMS: Readonly<Record<LayoutOp, readonly string[]>> = {
+	zoom: ["target", "zoom"],
+	resize: ["target", "anchor", "direction", "ratio"],
+	float: ["target"],
+	dock: LAYOUT_PLACEMENT_PARAMS,
+	move: LAYOUT_PLACEMENT_PARAMS,
+	swap: ["target", "anchor"],
+	park: ["target"],
+	presets: [],
+};
+const DEFAULT_LAYOUT_RATIO_PERCENT = 50;
+
+/** A pane a layout op acts on: this OMP pane, or a tracked one, with where it lives. */
+interface LayoutBlock {
+	readonly blockId: string;
+	readonly label: string;
+	readonly isSelf: boolean;
+	readonly host: string | undefined;
+	readonly sessionId: string;
+}
+
+type LayoutBlockResolution =
+	| { readonly ok: true; readonly block: LayoutBlock }
+	| { readonly ok: false; readonly result: RexPaneToolResult };
+
+/** The local Rex session, resolved only when a local pane needs it. */
+type LocalSessionResolver = () => Promise<SessionResolution>;
+
+/**
+ * The pane a layout op names: "self" (or REX_BLOCK) when `allowSelf`, otherwise a tracked pane. An untracked
+ * sibling pane never resolves, so the agent can only rearrange panes it owns or the user chose to watch.
+ */
+async function resolveLayoutBlock(
+	deps: Pick<RexPaneToolDeps, "registry" | "rexBlock">,
+	op: LayoutOp,
+	rawValue: unknown,
+	opts: { readonly fieldName: string; readonly allowSelf: boolean; readonly localSession: LocalSessionResolver },
+): Promise<LayoutBlockResolution> {
+	const { fieldName, allowSelf, localSession } = opts;
+	const fail = (message: string): LayoutBlockResolution => ({ ok: false, result: errorResult(message) });
+	if (typeof rawValue !== "string" || rawValue.trim().length === 0) {
+		return fail(
+			`layout ${op} requires ${fieldName}: a tracked pane (block ID, short ID, or label)${allowSelf ? ' or "self"' : ""}.`,
+		);
+	}
+	const trimmed = rawValue.trim();
+	if (trimmed.toLowerCase() === "self" || trimmed === deps.rexBlock) {
+		if (!allowSelf) {
+			return fail(`Cannot ${op} the current OMP pane (self); pass a tracked pane as ${fieldName}.`);
+		}
+		const session = await localSession();
+		if (!session.ok) return session;
+		return {
+			ok: true,
+			block: { blockId: deps.rexBlock, label: "self", isSelf: true, host: undefined, sessionId: session.sessionId },
+		};
+	}
+	const resolved = deps.registry.resolveTarget(trimmed);
+	if (!resolved.ok) return fail(resolved.error);
+	const { entry } = resolved;
+	let sessionId: string;
+	if (entry.host !== undefined) {
+		if (entry.sessionId === undefined) {
+			return fail(
+				`Pane ${formatPaneRef(entry.label, entry.blockId)} on host ${display(entry.host)} has no recorded Rex session, so its layout cannot be changed.`,
+			);
+		}
+		sessionId = entry.sessionId;
+	} else {
+		const session = await localSession();
+		if (!session.ok) return session;
+		sessionId = session.sessionId;
+	}
+	return {
+		ok: true,
+		block: { blockId: entry.blockId, label: entry.label, isSelf: false, host: entry.host, sessionId },
+	};
+}
+
+/** An error unless both panes are in one Rex host and session, and are two different panes. */
+function checkSameLayoutPlace(op: LayoutOp, target: LayoutBlock, anchor: LayoutBlock): RexPaneToolResult | undefined {
+	if (!sameRexHost(target.host, anchor.host) || target.sessionId !== anchor.sessionId) {
+		return errorResult(`layout ${op} needs target and anchor in the same Rex host and session.`);
+	}
+	if (target.blockId === anchor.blockId) {
+		return errorResult(`layout ${op} needs target and anchor to be different panes.`);
+	}
+	return undefined;
+}
+
+function layoutBlockRef(block: LayoutBlock): string {
+	return formatPaneRef(block.label, block.blockId);
+}
+
+function layoutDetails(op: LayoutOp, block: LayoutBlock, extra: Record<string, unknown> = {}): Record<string, unknown> {
+	return { action: "layout", op, blockId: block.blockId, label: block.label, ...paneLocation(block.host, block.sessionId), ...extra };
+}
+
+/** Records a tracked pane as parked or docked; this OMP pane is not tracked, so it has no such state. */
+function recordLayoutParked(deps: Pick<RexPaneToolDeps, "registry" | "onRegistryChanged">, block: LayoutBlock, parked: boolean): void {
+	if (block.isSelf) return;
+	if (deps.registry.recordParked(block.blockId, parked, { host: block.host })) deps.onRegistryChanged();
+}
+
+function handleLayoutPresets(ctx?: RexPaneToolContext): RexPaneToolResult {
+	const loaded = loadProjectPresets(ctx?.cwd || process.cwd());
+	const where = display(loaded.path, MAX_CWD_DISPLAY_CHARS);
+	if (!loaded.ok) {
+		return errorResult(`Cannot load layout presets from ${where}: ${display(loaded.error)}`);
+	}
+	if (!loaded.found || loaded.presets.length === 0) {
+		return okResult(`No project layout presets found at ${where}.`, {
+			action: "layout",
+			op: "presets",
+			found: loaded.found,
+			presets: [],
+		});
+	}
+	return okResult(formatPresetsList(loaded.presets, loaded.path), {
+		action: "layout",
+		op: "presets",
+		found: true,
+		presets: loaded.presets.map((p) => ({
+			name: p.name,
+			description: p.description,
+			paneCount: p.paneCount,
+			paneLabels: [...p.paneLabels],
+			readyCount: p.readyCount,
+		})),
+	});
+}
+
+async function handleLayout(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	signal?: AbortSignal,
+	ctx?: RexPaneToolContext,
+): Promise<RexPaneToolResult> {
+	if (!isValidLayoutOp(raw.op)) {
+		return errorResult(`layout requires op: one of ${LAYOUT_OPS.join(", ")}.`);
+	}
+	const op = raw.op;
+	const misplaced = LAYOUT_PANE_PARAMS.filter((key) => raw[key] !== undefined && !LAYOUT_OP_PARAMS[op].includes(key));
+	if (misplaced.length > 0) {
+		return errorResult(`layout ${op} does not accept ${misplaced.join(", ")}.`);
+	}
+	if (op === "presets") return handleLayoutPresets(ctx);
+
+	if (!isOptionalBoolean(raw.zoom)) return errorResult("layout zoom must be a boolean.");
+	if (raw.direction !== undefined && !isValidLayoutDirection(raw.direction)) {
+		return errorResult(`layout direction must be one of: ${LAYOUT_DIRECTIONS.join(", ")}.`);
+	}
+	if (raw.side !== undefined && !isValidLayoutSide(raw.side)) {
+		return errorResult(`layout side must be one of: ${LAYOUT_SIDES.join(", ")}.`);
+	}
+	if (!isOptionalFiniteNumber(raw.ratio)) {
+		return errorResult("layout ratio must be a finite number between 10 and 90.");
+	}
+	const direction = raw.direction;
+	const side = raw.side;
+	const ratioPercent = raw.ratio !== undefined ? clampInt(raw.ratio, 10, 90) : undefined;
+
+	let localSession: Promise<SessionResolution> | undefined;
+	const resolveLocalSession: LocalSessionResolver = () =>
+		(localSession ??= resolveSessionOrError(deps, `layout ${op}`, signal));
+	const resolve = (value: unknown, fieldName: string, allowSelf = true) =>
+		resolveLayoutBlock(deps, op, value, { fieldName, allowSelf, localSession: resolveLocalSession });
+	const unsupported = (): RexPaneToolResult => errorResult(`This Rex client does not support layout ${op}.`);
+	const failed = (block: LayoutBlock, error: string): RexPaneToolResult =>
+		errorResult(`Failed to ${op} pane ${layoutBlockRef(block)}: ${display(error)}`);
+
+	/** The target and anchor of a two-pane op; with `defaultSelfAnchor`, a local target's missing anchor is this OMP pane. */
+	const resolvePair = async (
+		defaultSelfAnchor: boolean,
+	): Promise<
+		| { readonly ok: true; readonly target: LayoutBlock; readonly anchor: LayoutBlock }
+		| { readonly ok: false; readonly result: RexPaneToolResult }
+	> => {
+		const target = await resolve(raw.target, "target");
+		if (!target.ok) return target;
+		let anchorValue = raw.anchor;
+		if (anchorValue === undefined && defaultSelfAnchor) {
+			if (target.block.host !== undefined) {
+				return {
+					ok: false,
+					result: errorResult(`layout ${op} requires anchor for a pane on a remote host: a pane of the same Rex session.`),
+				};
+			}
+			anchorValue = "self";
+		}
+		const anchor = await resolve(anchorValue, "anchor");
+		if (!anchor.ok) return anchor;
+		const mismatch = checkSameLayoutPlace(op, target.block, anchor.block);
+		if (mismatch) return { ok: false, result: mismatch };
+		return { ok: true, target: target.block, anchor: anchor.block };
+	};
+
+	switch (op) {
+		case "zoom": {
+			if (!deps.rex.zoomBlock) return unsupported();
+			const target = await resolve(raw.target ?? "self", "target");
+			if (!target.ok) return target.result;
+			const block = target.block;
+			const res = await deps.rex.zoomBlock(block.sessionId, block.blockId, raw.zoom, signal, paneServerScope(block));
+			if (!res.ok) return failed(block, res.error);
+			return okResult(`${res.zoomed ? "Zoomed" : "Unzoomed"} ${layoutBlockRef(block)}.`, layoutDetails(op, block, { zoomed: res.zoomed }));
+		}
+		case "resize": {
+			if (!deps.rex.resizePane) return unsupported();
+			if (direction === undefined) return errorResult("layout resize requires direction (horizontal or vertical).");
+			if (ratioPercent === undefined) {
+				return errorResult("layout resize requires ratio: the target's size percentage (10-90).");
+			}
+			const pair = await resolvePair(false);
+			if (!pair.ok) return pair.result;
+			const { target, anchor } = pair;
+			const res = await deps.rex.resizePane(
+				target.sessionId,
+				{
+					direction,
+					beforeBlockId: target.blockId,
+					afterBlockId: anchor.blockId,
+					ratio: ratioPercent / 100,
+				},
+				signal,
+				paneServerScope(target),
+			);
+			if (!res.ok) return failed(target, res.error);
+			return okResult(
+				`Resized ${layoutBlockRef(target)} to ${ratioPercent}% against ${layoutBlockRef(anchor)} (${direction}).`,
+				layoutDetails(op, target, { anchorBlockId: anchor.blockId, direction, ratio: ratioPercent }),
+			);
+		}
+		case "float": {
+			if (!deps.rex.floatBlock) return unsupported();
+			const target = await resolve(raw.target, "target");
+			if (!target.ok) return target.result;
+			const block = target.block;
+			const res = await deps.rex.floatBlock(block.sessionId, block.blockId, undefined, signal, paneServerScope(block));
+			if (!res.ok) return failed(block, res.error);
+			recordLayoutParked(deps, block, false);
+			return okResult(`Floated ${layoutBlockRef(block)}.`, layoutDetails(op, block));
+		}
+		case "dock":
+		case "move": {
+			if (!deps.rex.moveBlock) return unsupported();
+			const pair = await resolvePair(op === "dock");
+			if (!pair.ok) return pair.result;
+			const { target, anchor } = pair;
+			const placement = { direction: direction ?? "horizontal", side: side ?? "after" };
+			const percent = ratioPercent ?? DEFAULT_LAYOUT_RATIO_PERCENT;
+			const res = await deps.rex.moveBlock(
+				target.sessionId,
+				{ blockId: target.blockId, anchorBlockId: anchor.blockId, ...placement, ratio: percent / 100 },
+				signal,
+				paneServerScope(target),
+			);
+			if (!res.ok) return failed(target, res.error);
+			recordLayoutParked(deps, target, false);
+			return okResult(
+				`${op === "dock" ? "Docked" : "Moved"} ${layoutBlockRef(target)} ${placement.side} ${layoutBlockRef(anchor)} (${placement.direction}, ${percent}%).`,
+				layoutDetails(op, target, { anchorBlockId: anchor.blockId, ...placement, ratio: percent }),
+			);
+		}
+		case "swap": {
+			if (!deps.rex.swapBlocks) return unsupported();
+			const pair = await resolvePair(false);
+			if (!pair.ok) return pair.result;
+			const { target, anchor } = pair;
+			const res = await deps.rex.swapBlocks(target.sessionId, target.blockId, anchor.blockId, signal, paneServerScope(target));
+			if (!res.ok) return failed(target, res.error);
+			return okResult(
+				`Swapped ${layoutBlockRef(target)} with ${layoutBlockRef(anchor)}.`,
+				layoutDetails(op, target, { anchorBlockId: anchor.blockId }),
+			);
+		}
+		case "park": {
+			if (!deps.rex.detachBlock) return unsupported();
+			const target = await resolve(raw.target, "target", false);
+			if (!target.ok) return target.result;
+			const block = target.block;
+			const res = await deps.rex.detachBlock(block.sessionId, block.blockId, signal, paneServerScope(block));
+			if (!res.ok) return failed(block, res.error);
+			recordLayoutParked(deps, block, true);
+			return okResult(
+				`Parked ${layoutBlockRef(block)}: detached from the window layout and still running. Use layout dock or float to bring it back.`,
+				layoutDetails(op, block),
+			);
+		}
+	}
+}
+
 async function handleHandoff(
 	raw: Record<string, unknown>,
 	deps: RexPaneToolDeps,
@@ -1560,7 +1882,7 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 		name: "rex_pane",
 		label: "Rex Pane",
 		description:
-			"Manage visible companion Rex terminal panes owned by this OMP session (or on a configured remote Rex host), scan active Rex agents, spawn visible omp workers, and read user-watched Rex panes. Supports spawn/list/read/send/close, blocking floating handoff, wait (exit, status, listening port, or output pattern; one pane or a fan-in over several), incremental or regex-filtered read, agents radar, and visible omp worker orchestration. Pass host to spawn, worker, or agents to work on a remote host; its panes are then read, sent to, waited on, and closed like local ones.",
+			"Manage visible companion Rex terminal panes owned by this OMP session (or on a configured remote Rex host), scan active Rex agents, spawn visible omp workers, and read user-watched Rex panes. Supports spawn/list/read/send/close, blocking floating handoff, wait (exit, status, listening port, or output pattern; one pane or a fan-in over several), incremental or regex-filtered read, agents radar, and visible omp worker orchestration. Pass host to spawn, worker, or agents to work on a remote host; its panes are then read, sent to, waited on, and closed like local ones. The layout action arranges tracked panes and this OMP pane (zoom, resize, float, dock, move, swap, park) and lists the project's layout presets (presets; a user launches one with /rex layout <name>).",
 		parameters: {
 			type: "object",
 			properties: {
@@ -1768,6 +2090,30 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 					description:
 						"With host. For spawn/worker: the Rex session ID or label on that host to place the pane in (default: its first session, or a new 'omp-remote' session if it has none). For agents with scope 'session': the session to scan.",
 				},
+				op: {
+					type: "string",
+					enum: [...LAYOUT_OPS],
+					description:
+						"For layout: zoom (target defaults to self; zoom true/false, omit to toggle), resize (target, anchor, direction, ratio), float (target), dock (target; anchor defaults to self, required for a remote pane; optional direction, side, ratio), move (target, anchor; optional direction, side, ratio), swap (target, anchor), park (a tracked target, never self: detaches it from the layout), or presets (list the project's .omp/omp-rex.json presets). Targets and anchors are tracked panes or 'self'; two-pane ops need both in the same Rex host and session.",
+				},
+				anchor: {
+					type: "string",
+					description: "For layout resize/dock/move/swap: the pane the target is arranged against (block ID, short ID, label, or 'self').",
+				},
+				direction: {
+					type: "string",
+					enum: [...LAYOUT_DIRECTIONS],
+					description: "For layout resize (required), dock, and move: split direction (default horizontal for dock/move).",
+				},
+				side: {
+					type: "string",
+					enum: [...LAYOUT_SIDES],
+					description: "For layout dock/move: which side of the anchor the target lands on (default after).",
+				},
+				zoom: {
+					type: "boolean",
+					description: "For layout zoom: true zooms, false unzooms; omit to toggle.",
+				},
 			},
 			required: ["action"],
 		},
@@ -1804,6 +2150,14 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				}
 			}
 
+			if (typeof raw.action === "string" && VALID_ACTIONS.has(raw.action) && raw.action !== "layout") {
+				const misplaced = LAYOUT_ONLY_PARAMS.filter((key) => raw[key] !== undefined);
+				if (misplaced.length > 0) {
+					const verb = misplaced.length === 1 ? "it applies" : "they apply";
+					return errorResult(`${raw.action} does not accept ${misplaced.join(", ")}; ${verb} only to layout.`);
+				}
+			}
+
 			switch (raw.action) {
 				case "spawn":
 					return handleSpawn(raw, deps, timers, signal, ctx);
@@ -1823,9 +2177,11 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 					return handleAgents(raw, deps, nowMs, signal);
 				case "worker":
 					return handleWorker(raw, deps, timers, signal, ctx);
+				case "layout":
+					return handleLayout(raw, deps, signal, ctx);
 				default:
 					return errorResult(
-						`Unknown rex_pane action "${String(raw.action)}". Expected spawn, list, read, send, close, handoff, wait, agents, or worker.`,
+						`Unknown rex_pane action "${String(raw.action)}". Expected spawn, list, read, send, close, handoff, wait, agents, worker, or layout.`,
 					);
 			}
 		},

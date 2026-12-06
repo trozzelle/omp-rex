@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import { createPaneRegistry, type PaneRegistry } from "../src/pane-registry.ts";
 import { IDLE_SETTLE_MS } from "../src/pane-wait-primitives.ts";
@@ -4263,5 +4266,790 @@ describe("rex_pane agents with child status records", () => {
 		expect(byLabel.get("rootless")?.rootless).toBe(true);
 		expect(byLabel.get("plain")).not.toHaveProperty("children");
 		expect(byLabel.get("plain")).not.toHaveProperty("rootless");
+	});
+});
+
+const LAYOUT_PEER = "block:01a2-gpu003";
+const LAYOUT_OTHER_SESSION = "block:01a2-gpu004";
+const LAYOUT_OTHER_HOST = "block:01a2-box001";
+const LAYOUT_UNTRACKED = "block:01a2-unt001";
+
+type LayoutToolParams = Parameters<RexPaneToolDefinition["execute"]>[1];
+
+interface LayoutApiCall {
+	/** The host `-S` routed the call to; undefined for the local server. */
+	readonly host: string | undefined;
+	readonly method: string;
+	readonly payload: Record<string, unknown>;
+}
+
+/**
+ * The tool over an in-memory Rex that records `session.*` API calls. Tracked: two local owned panes
+ * (alpha, beta), a local watched pane (logs), and remote panes on gpu-box (gpu-job and gpu-peer in
+ * session:r1, gpu-far in session:r2) and on other-box (far-box).
+ */
+function createLayoutHarness(options: { readonly failMethod?: string } = {}) {
+	const apiCalls: LayoutApiCall[] = [];
+	let changed = 0;
+	let sessionLookups = 0;
+	const proc = createMemoryRexProcessAdapter({
+		exec: (_bin, args) => {
+			const host = args[0] === "-S" ? args[1] : undefined;
+			const rest = host !== undefined ? args.slice(2) : args;
+			if (rest[0] === "api" && rest[1] === "call") {
+				const method = rest[2] ?? "";
+				const payload = JSON.parse(rest[3] ?? "{}") as Record<string, unknown>;
+				apiCalls.push({ host, method, payload });
+				if (method === options.failMethod) return { ok: false, error: "rex exploded" };
+				if (method === "session.zoom_block") {
+					return { ok: true, stdout: JSON.stringify({ block_id: payload.block_id, zoomed: payload.zoom ?? true }) };
+				}
+				if (method === "session.float_block") {
+					return { ok: true, stdout: JSON.stringify({ layer_id: "layer:1", revision: 2 }) };
+				}
+				return { ok: true, stdout: JSON.stringify({ revision: 2 }) };
+			}
+			return { ok: true, stdout: "" };
+		},
+	});
+	const registry = createPaneRegistry("block:self");
+	registry.addOwned({ blockId: ALPHA, label: "alpha", placement: "split-right", createdAt: 1 });
+	registry.addOwned({ blockId: BETA, label: "beta", placement: "split-below", createdAt: 2 });
+	registry.upsertWatched({ blockId: WATCHED, label: "logs", writable: false, createdAt: 3 });
+	registry.addOwned({
+		blockId: GPU_JOB,
+		label: "gpu-job",
+		placement: "window",
+		host: "gpu-box",
+		sessionId: "session:r1",
+		createdAt: 4,
+	});
+	registry.addOwned({
+		blockId: LAYOUT_PEER,
+		label: "gpu-peer",
+		placement: "window",
+		host: "gpu-box",
+		sessionId: "session:r1",
+		createdAt: 5,
+	});
+	registry.addOwned({
+		blockId: LAYOUT_OTHER_SESSION,
+		label: "gpu-far",
+		placement: "window",
+		host: "gpu-box",
+		sessionId: "session:r2",
+		createdAt: 6,
+	});
+	registry.addOwned({
+		blockId: LAYOUT_OTHER_HOST,
+		label: "far-box",
+		placement: "window",
+		host: "other-box",
+		sessionId: "session:r9",
+		createdAt: 7,
+	});
+	const tool = createRexPaneTool({
+		rex: createRexClient({ processPort: proc }),
+		registry,
+		config: DEFAULT_CONFIG,
+		rexBlock: "block:self",
+		subscribeBlockEvents: noEventTap,
+		recordProbedStatus: noProbeSink,
+		resolveSessionId: async () => {
+			sessionLookups++;
+			return "session:s1";
+		},
+		onRegistryChanged: () => {
+			changed++;
+		},
+	});
+	return {
+		tool,
+		registry,
+		proc,
+		apiCalls,
+		changed: () => changed,
+		sessionLookups: () => sessionLookups,
+		run: (params: Record<string, unknown>, ctx?: { readonly cwd?: string }) =>
+			tool.execute("layout", { action: "layout", ...params } as unknown as LayoutToolParams, undefined, undefined, ctx),
+	};
+}
+
+type LayoutHarness = ReturnType<typeof createLayoutHarness>;
+
+async function expectLayoutError(h: LayoutHarness, params: Record<string, unknown>, message: string | RegExp) {
+	const callsBefore = h.apiCalls.length;
+	const res = await h.run(params);
+	expect(res.isError).toBe(true);
+	expect(res.content[0].text).toMatch(message);
+	expect(h.apiCalls.length).toBe(callsBefore);
+	return res;
+}
+
+describe("rex_pane layout: parameter validation", () => {
+	test("requires a known op", async () => {
+		const h = createLayoutHarness();
+		await expectLayoutError(h, {}, /requires op.*zoom.*presets/);
+		await expectLayoutError(h, { op: "explode" }, /requires op/);
+		await expectLayoutError(h, { op: 3 }, /requires op/);
+	});
+
+	test("layout-only parameters are rejected on every other action", async () => {
+		const h = createLayoutHarness();
+		for (const [key, value] of [
+			["op", "zoom"],
+			["anchor", "alpha"],
+			["direction", "horizontal"],
+			["side", "after"],
+			["zoom", true],
+		] as const) {
+			const res = await h.tool.execute("c", { action: "list", [key]: value } as unknown as LayoutToolParams);
+			expect(res.isError).toBe(true);
+			expect(res.content[0].text).toContain(`list does not accept ${key}`);
+			expect(res.content[0].text).toContain("only to layout");
+		}
+		const res = await h.tool.execute("c", {
+			action: "read",
+			target: "alpha",
+			op: "zoom",
+			zoom: false,
+		} as unknown as LayoutToolParams);
+		expect(res.isError).toBe(true);
+		expect(res.content[0].text).toContain("read does not accept op, zoom");
+	});
+
+	test("host and session are rejected: tracked panes route to their own host", async () => {
+		const h = createLayoutHarness();
+		await expectLayoutError(h, { op: "zoom", host: "gpu-box" }, /layout does not accept host/);
+		await expectLayoutError(h, { op: "presets", session: "main" }, /layout does not accept session/);
+	});
+
+	test("parameters of another op are rejected instead of silently ignored", async () => {
+		const h = createLayoutHarness();
+		await expectLayoutError(h, { op: "zoom", target: "alpha", anchor: "beta" }, /zoom does not accept anchor/);
+		await expectLayoutError(h, { op: "zoom", ratio: 50 }, /zoom does not accept ratio/);
+		await expectLayoutError(h, { op: "float", target: "alpha", zoom: true }, /float does not accept zoom/);
+		await expectLayoutError(h, { op: "float", target: "alpha", direction: "vertical" }, /float does not accept direction/);
+		await expectLayoutError(
+			h,
+			{ op: "resize", target: "alpha", anchor: "beta", direction: "horizontal", ratio: 40, side: "after" },
+			/resize does not accept side/,
+		);
+		await expectLayoutError(h, { op: "swap", target: "alpha", anchor: "beta", ratio: 40 }, /swap does not accept ratio/);
+		await expectLayoutError(h, { op: "swap", target: "alpha", anchor: "beta", side: "after" }, /swap does not accept side/);
+		await expectLayoutError(h, { op: "park", target: "alpha", anchor: "beta" }, /park does not accept anchor/);
+		await expectLayoutError(h, { op: "dock", target: "alpha", zoom: true }, /dock does not accept zoom/);
+		await expectLayoutError(h, { op: "move", target: "alpha", anchor: "beta", zoom: false }, /move does not accept zoom/);
+	});
+
+	test("typed parameters are validated", async () => {
+		const h = createLayoutHarness();
+		await expectLayoutError(h, { op: "zoom", zoom: "yes" }, /zoom must be a boolean/);
+		await expectLayoutError(
+			h,
+			{ op: "dock", target: "alpha", direction: "diagonal" },
+			/direction must be one of: horizontal, vertical/,
+		);
+		await expectLayoutError(h, { op: "dock", target: "alpha", side: "middle" }, /side must be one of: before, after/);
+		await expectLayoutError(h, { op: "dock", target: "alpha", ratio: "half" }, /ratio must be a finite number/);
+		await expectLayoutError(h, { op: "dock", target: "alpha", ratio: Number.NaN }, /ratio must be a finite number/);
+		await expectLayoutError(h, { op: "float", target: 7 }, /target/);
+		await expectLayoutError(h, { op: "float", target: "  " }, /target/);
+		await expectLayoutError(h, { op: "float" }, /requires target/);
+		await expectLayoutError(h, { op: "swap", target: "alpha", anchor: 3 }, /anchor/);
+	});
+
+	test("a Rex client without the layout methods reports it instead of throwing", async () => {
+		const h = createLayoutHarness();
+		const bare = createRexPaneTool({
+			rex: {} as never,
+			registry: h.registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		});
+		const res = await bare.execute("c", { action: "layout", op: "zoom" } as unknown as LayoutToolParams);
+		expect(res.isError).toBe(true);
+		expect(res.content[0].text).toMatch(/does not support layout zoom/);
+	});
+});
+
+describe("rex_pane layout: target resolution", () => {
+	test("self works by name in any case and by REX_BLOCK, in the local session", async () => {
+		const h = createLayoutHarness();
+		for (const self of ["self", "SELF", " Self ", "block:self"]) {
+			const res = await h.run({ op: "zoom", target: self });
+			expect(res.isError).toBeFalsy();
+		}
+		expect(h.apiCalls).toHaveLength(4);
+		expect(h.apiCalls.every((c) => c.host === undefined && c.payload.block_id === "block:self")).toBe(true);
+		expect(h.apiCalls.every((c) => c.payload.session_id === "session:s1")).toBe(true);
+	});
+
+	test("an untracked sibling pane is never manipulated, by any op", async () => {
+		const h = createLayoutHarness();
+		for (const params of [
+			{ op: "zoom", target: LAYOUT_UNTRACKED },
+			{ op: "float", target: LAYOUT_UNTRACKED },
+			{ op: "dock", target: LAYOUT_UNTRACKED },
+			{ op: "park", target: LAYOUT_UNTRACKED },
+			{ op: "move", target: "alpha", anchor: LAYOUT_UNTRACKED },
+			{ op: "swap", target: LAYOUT_UNTRACKED, anchor: "alpha" },
+			{ op: "resize", target: "alpha", anchor: LAYOUT_UNTRACKED, direction: "horizontal", ratio: 50 },
+		]) {
+			await expectLayoutError(h, params, /not tracked/);
+		}
+	});
+
+	test("tracked panes resolve by label, full block ID, and short ID, owned or watched", async () => {
+		const h = createLayoutHarness();
+		for (const target of ["alpha", ALPHA, "alp001", "logs"]) {
+			const res = await h.run({ op: "float", target });
+			expect(res.isError).toBeFalsy();
+		}
+		expect(h.apiCalls.map((c) => c.payload.block_id)).toEqual([ALPHA, ALPHA, ALPHA, WATCHED]);
+	});
+
+	test("a remote pane without a recorded session is refused", async () => {
+		const h = createLayoutHarness();
+		h.registry.upsertWatched({ blockId: "block:01a2-nos001", label: "nosession", writable: false, createdAt: 9, host: "gpu-box" });
+		const res = await h.run({ op: "float", target: "nosession" });
+		expect(res.isError).toBe(true);
+		expect(res.content[0].text).toMatch(/nosession.*no recorded Rex session|no recorded Rex session.*nosession/);
+		expect(h.apiCalls).toHaveLength(0);
+	});
+
+	test("a local session that cannot be resolved fails local ops but not remote ones", async () => {
+		const h = createLayoutHarness();
+		const tool = createRexPaneTool({
+			rex: createRexClient({ processPort: h.proc }),
+			registry: h.registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
+			resolveSessionId: async () => null,
+			onRegistryChanged: () => {},
+		});
+		const local = await tool.execute("c", { action: "layout", op: "float", target: "alpha" } as unknown as LayoutToolParams);
+		expect(local.isError).toBe(true);
+		expect(local.content[0].text).toContain("Unable to resolve current Rex session");
+		const remote = await tool.execute("c", { action: "layout", op: "float", target: "gpu-job" } as unknown as LayoutToolParams);
+		expect(remote.isError).toBeFalsy();
+	});
+});
+
+describe("rex_pane layout zoom", () => {
+	test("defaults to self and toggles when zoom is omitted", async () => {
+		const h = createLayoutHarness();
+		const res = await h.run({ op: "zoom" });
+		expect(res.isError).toBeFalsy();
+		expect(h.apiCalls).toEqual([
+			{ host: undefined, method: "session.zoom_block", payload: { session_id: "session:s1", block_id: "block:self" } },
+		]);
+		expect(res.content[0].text).toMatch(/Zoomed/);
+		expect(res.details).toMatchObject({ action: "layout", op: "zoom", blockId: "block:self", zoomed: true });
+	});
+
+	test("zoom true and false are passed through and reported", async () => {
+		const h = createLayoutHarness();
+		const on = await h.run({ op: "zoom", target: "alpha", zoom: true });
+		expect(on.details).toMatchObject({ zoomed: true });
+		const off = await h.run({ op: "zoom", target: "alpha", zoom: false });
+		expect(off.details).toMatchObject({ zoomed: false });
+		expect(off.content[0].text).toMatch(/Unzoomed/);
+		expect(h.apiCalls.map((c) => c.payload)).toEqual([
+			{ session_id: "session:s1", block_id: ALPHA, zoom: true },
+			{ session_id: "session:s1", block_id: ALPHA, zoom: false },
+		]);
+	});
+
+	test("a remote pane is zoomed through its host in its own session, without resolving the local session", async () => {
+		const h = createLayoutHarness();
+		const res = await h.run({ op: "zoom", target: "gpu-job" });
+		expect(res.isError).toBeFalsy();
+		expect(h.apiCalls).toEqual([
+			{ host: "gpu-box", method: "session.zoom_block", payload: { session_id: "session:r1", block_id: GPU_JOB } },
+		]);
+		expect(h.sessionLookups()).toBe(0);
+	});
+
+	test("a Rex failure is reported as an error", async () => {
+		const h = createLayoutHarness({ failMethod: "session.zoom_block" });
+		const res = await h.run({ op: "zoom" });
+		expect(res.isError).toBe(true);
+		expect(res.content[0].text).toContain("rex exploded");
+	});
+});
+
+describe("rex_pane layout resize", () => {
+	test("resizes the target against the anchor with ratio as a fraction", async () => {
+		const h = createLayoutHarness();
+		const res = await h.run({ op: "resize", target: "alpha", anchor: "beta", direction: "vertical", ratio: 30 });
+		expect(res.isError).toBeFalsy();
+		expect(h.apiCalls).toEqual([
+			{
+				host: undefined,
+				method: "session.resize_pane",
+				payload: {
+					session_id: "session:s1",
+					direction: "vertical",
+					before_block_id: ALPHA,
+					after_block_id: BETA,
+					ratio: 0.3,
+				},
+			},
+		]);
+		expect(res.details).toMatchObject({ action: "layout", op: "resize", blockId: ALPHA, anchorBlockId: BETA, ratio: 30 });
+	});
+
+	test("ratio is clamped to 10..90", async () => {
+		const h = createLayoutHarness();
+		await h.run({ op: "resize", target: "alpha", anchor: "beta", direction: "horizontal", ratio: 5 });
+		await h.run({ op: "resize", target: "alpha", anchor: "beta", direction: "horizontal", ratio: 400 });
+		expect(h.apiCalls.map((c) => c.payload.ratio)).toEqual([0.1, 0.9]);
+	});
+
+	test("self can be either side", async () => {
+		const h = createLayoutHarness();
+		await h.run({ op: "resize", target: "self", anchor: "alpha", direction: "horizontal", ratio: 50 });
+		await h.run({ op: "resize", target: "alpha", anchor: "self", direction: "horizontal", ratio: 50 });
+		expect(h.apiCalls.map((c) => [c.payload.before_block_id, c.payload.after_block_id])).toEqual([
+			["block:self", ALPHA],
+			[ALPHA, "block:self"],
+		]);
+	});
+
+	test("two remote panes of one session resize through their host", async () => {
+		const h = createLayoutHarness();
+		const res = await h.run({ op: "resize", target: "gpu-job", anchor: "gpu-peer", direction: "horizontal", ratio: 60 });
+		expect(res.isError).toBeFalsy();
+		expect(h.apiCalls).toMatchObject([
+			{ host: "gpu-box", payload: { session_id: "session:r1", before_block_id: GPU_JOB, after_block_id: LAYOUT_PEER } },
+		]);
+		expect(h.sessionLookups()).toBe(0);
+	});
+
+	test("requires target, anchor, direction, and ratio", async () => {
+		const h = createLayoutHarness();
+		await expectLayoutError(h, { op: "resize", anchor: "beta", direction: "horizontal", ratio: 50 }, /requires target/);
+		await expectLayoutError(h, { op: "resize", target: "alpha", direction: "horizontal", ratio: 50 }, /requires anchor/);
+		await expectLayoutError(h, { op: "resize", target: "alpha", anchor: "beta", ratio: 50 }, /requires direction/);
+		await expectLayoutError(h, { op: "resize", target: "alpha", anchor: "beta", direction: "horizontal" }, /requires ratio/);
+	});
+
+	test("panes on different hosts or in different sessions, or the same pane twice, are refused", async () => {
+		const h = createLayoutHarness();
+		const base = { op: "resize", direction: "horizontal", ratio: 50 };
+		await expectLayoutError(h, { ...base, target: "alpha", anchor: "gpu-job" }, /same Rex host and session/);
+		await expectLayoutError(h, { ...base, target: "gpu-job", anchor: "far-box" }, /same Rex host and session/);
+		await expectLayoutError(h, { ...base, target: "gpu-job", anchor: "gpu-far" }, /same Rex host and session/);
+		await expectLayoutError(h, { ...base, target: "self", anchor: "gpu-job" }, /same Rex host and session/);
+		await expectLayoutError(h, { ...base, target: "alpha", anchor: "alpha" }, /different panes/);
+		await expectLayoutError(h, { ...base, target: "alpha", anchor: ALPHA }, /different panes/);
+		await expectLayoutError(h, { ...base, target: "self", anchor: "block:self" }, /different panes/);
+	});
+});
+
+describe("rex_pane layout float", () => {
+	test("floats a tracked pane or self", async () => {
+		const h = createLayoutHarness();
+		const own = await h.run({ op: "float", target: "self" });
+		const tracked = await h.run({ op: "float", target: "alpha" });
+		expect(own.isError).toBeFalsy();
+		expect(tracked.isError).toBeFalsy();
+		expect(h.apiCalls).toMatchObject([
+			{ method: "session.float_block", payload: { session_id: "session:s1", block_id: "block:self" } },
+			{ method: "session.float_block", payload: { session_id: "session:s1", block_id: ALPHA } },
+		]);
+		expect(tracked.details).toMatchObject({ action: "layout", op: "float", blockId: ALPHA });
+	});
+
+	test("a remote pane floats through its host", async () => {
+		const h = createLayoutHarness();
+		await h.run({ op: "float", target: "gpu-job" });
+		expect(h.apiCalls).toMatchObject([
+			{ host: "gpu-box", method: "session.float_block", payload: { session_id: "session:r1", block_id: GPU_JOB } },
+		]);
+	});
+
+	test("floating a parked pane unparks it and tells the registry owner", async () => {
+		const h = createLayoutHarness();
+		await h.run({ op: "park", target: "alpha" });
+		const changedAfterPark = h.changed();
+		await h.run({ op: "float", target: "alpha" });
+		expect(h.registry.get(ALPHA)?.parked).toBeUndefined();
+		expect(h.changed()).toBe(changedAfterPark + 1);
+	});
+
+	test("floating an unparked pane, and self, leaves the registry untouched", async () => {
+		const h = createLayoutHarness();
+		await h.run({ op: "float", target: "alpha" });
+		await h.run({ op: "float", target: "self" });
+		expect(h.changed()).toBe(0);
+	});
+
+	test("a Rex failure keeps the pane parked", async () => {
+		const h = createLayoutHarness({ failMethod: "session.float_block" });
+		await h.run({ op: "park", target: "alpha" });
+		const res = await h.run({ op: "float", target: "alpha" });
+		expect(res.isError).toBe(true);
+		expect(h.registry.get(ALPHA)?.parked).toBe(true);
+	});
+});
+
+describe("rex_pane layout dock and move", () => {
+	test("dock of a local pane anchors to self with horizontal, after, 50% by default", async () => {
+		const h = createLayoutHarness();
+		const res = await h.run({ op: "dock", target: "alpha" });
+		expect(res.isError).toBeFalsy();
+		expect(h.apiCalls).toEqual([
+			{
+				host: undefined,
+				method: "session.move_block",
+				payload: {
+					session_id: "session:s1",
+					block_id: ALPHA,
+					anchor_block_id: "block:self",
+					direction: "horizontal",
+					side: "after",
+					ratio: 0.5,
+				},
+			},
+		]);
+		expect(res.details).toMatchObject({
+			action: "layout",
+			op: "dock",
+			blockId: ALPHA,
+			anchorBlockId: "block:self",
+			direction: "horizontal",
+			side: "after",
+			ratio: 50,
+		});
+	});
+
+	test("dock accepts an explicit anchor, direction, side, and ratio", async () => {
+		const h = createLayoutHarness();
+		const res = await h.run({ op: "dock", target: "alpha", anchor: "beta", direction: "vertical", side: "before", ratio: 25 });
+		expect(h.apiCalls[0].payload).toEqual({
+			session_id: "session:s1",
+			block_id: ALPHA,
+			anchor_block_id: BETA,
+			direction: "vertical",
+			side: "before",
+			ratio: 0.25,
+		});
+		expect(res.details).toMatchObject({
+			action: "layout",
+			op: "dock",
+			blockId: ALPHA,
+			anchorBlockId: BETA,
+			direction: "vertical",
+			side: "before",
+			ratio: 25,
+		});
+	});
+
+	test("dock of self needs an anchor, as self cannot dock to itself", async () => {
+		const h = createLayoutHarness();
+		await expectLayoutError(h, { op: "dock", target: "self" }, /different panes/);
+		const res = await h.run({ op: "dock", target: "self", anchor: "alpha" });
+		expect(res.isError).toBeFalsy();
+		expect(h.apiCalls[0].payload).toMatchObject({ block_id: "block:self", anchor_block_id: ALPHA });
+	});
+
+	test("dock of a remote pane requires an anchor, which must be in the same host and session", async () => {
+		const h = createLayoutHarness();
+		await expectLayoutError(h, { op: "dock", target: "gpu-job" }, /remote.*requires anchor|requires anchor.*remote/);
+		await expectLayoutError(h, { op: "dock", target: "gpu-job", anchor: "self" }, /same Rex host and session/);
+		await expectLayoutError(h, { op: "dock", target: "gpu-job", anchor: "gpu-far" }, /same Rex host and session/);
+		const res = await h.run({ op: "dock", target: "gpu-job", anchor: "gpu-peer", side: "before" });
+		expect(res.isError).toBeFalsy();
+		expect(h.apiCalls).toEqual([
+			{
+				host: "gpu-box",
+				method: "session.move_block",
+				payload: {
+					session_id: "session:r1",
+					block_id: GPU_JOB,
+					anchor_block_id: LAYOUT_PEER,
+					direction: "horizontal",
+					side: "before",
+					ratio: 0.5,
+				},
+			},
+		]);
+	});
+
+	test("dock unparks a parked pane and notifies once; docking an unparked pane does not notify", async () => {
+		const h = createLayoutHarness();
+		await h.run({ op: "park", target: "alpha" });
+		expect(h.registry.get(ALPHA)?.parked).toBe(true);
+		const changedAfterPark = h.changed();
+		await h.run({ op: "dock", target: "alpha" });
+		expect(h.registry.get(ALPHA)?.parked).toBeUndefined();
+		expect(h.changed()).toBe(changedAfterPark + 1);
+		await h.run({ op: "dock", target: "alpha" });
+		expect(h.changed()).toBe(changedAfterPark + 1);
+	});
+
+	test("dock unparks a remote pane in its own host's registry scope", async () => {
+		const h = createLayoutHarness();
+		await h.run({ op: "park", target: "gpu-job" });
+		expect(h.registry.get(GPU_JOB, { host: "gpu-box" })?.parked).toBe(true);
+		await h.run({ op: "dock", target: "gpu-job", anchor: "gpu-peer" });
+		expect(h.registry.get(GPU_JOB, { host: "gpu-box" })?.parked).toBeUndefined();
+	});
+
+	test("a failed dock keeps the pane parked", async () => {
+		const h = createLayoutHarness({ failMethod: "session.move_block" });
+		await h.run({ op: "park", target: "alpha" });
+		const res = await h.run({ op: "dock", target: "alpha" });
+		expect(res.isError).toBe(true);
+		expect(res.content[0].text).toContain("rex exploded");
+		expect(h.registry.get(ALPHA)?.parked).toBe(true);
+	});
+
+	test("move needs a target and anchor, and sends direction, side, and ratio", async () => {
+		const h = createLayoutHarness();
+		await expectLayoutError(h, { op: "move", target: "alpha" }, /requires anchor/);
+		await expectLayoutError(h, { op: "move", anchor: "alpha" }, /requires target/);
+		const res = await h.run({ op: "move", target: "alpha", anchor: "beta", direction: "vertical", ratio: 70 });
+		expect(res.isError).toBeFalsy();
+		expect(h.apiCalls).toEqual([
+			{
+				host: undefined,
+				method: "session.move_block",
+				payload: {
+					session_id: "session:s1",
+					block_id: ALPHA,
+					anchor_block_id: BETA,
+					direction: "vertical",
+					side: "after",
+					ratio: 0.7,
+				},
+			},
+		]);
+		expect(res.details).toMatchObject({
+			action: "layout",
+			op: "move",
+			blockId: ALPHA,
+			anchorBlockId: BETA,
+			direction: "vertical",
+			side: "after",
+			ratio: 70,
+		});
+	});
+
+	test("move refuses cross-host, cross-session, and same-pane pairs", async () => {
+		const h = createLayoutHarness();
+		await expectLayoutError(h, { op: "move", target: "alpha", anchor: "gpu-job" }, /same Rex host and session/);
+		await expectLayoutError(h, { op: "move", target: "gpu-job", anchor: "gpu-far" }, /same Rex host and session/);
+		await expectLayoutError(h, { op: "move", target: "gpu-job", anchor: "far-box" }, /same Rex host and session/);
+		await expectLayoutError(h, { op: "move", target: "alpha", anchor: "alpha" }, /different panes/);
+	});
+
+	test("move can relocate self next to a tracked pane, and unparks a tracked target", async () => {
+		const h = createLayoutHarness();
+		await h.run({ op: "move", target: "self", anchor: "alpha" });
+		expect(h.apiCalls[0].payload).toMatchObject({ block_id: "block:self", anchor_block_id: ALPHA });
+		expect(h.changed()).toBe(0);
+
+		await h.run({ op: "park", target: "alpha" });
+		await h.run({ op: "move", target: "alpha", anchor: "beta" });
+		expect(h.registry.get(ALPHA)?.parked).toBeUndefined();
+	});
+});
+
+describe("rex_pane layout swap", () => {
+	test("swaps two panes of the same session", async () => {
+		const h = createLayoutHarness();
+		const res = await h.run({ op: "swap", target: "alpha", anchor: "self" });
+		expect(res.isError).toBeFalsy();
+		expect(h.apiCalls).toEqual([
+			{
+				host: undefined,
+				method: "session.swap_blocks",
+				payload: { session_id: "session:s1", block_id: ALPHA, other_block_id: "block:self" },
+			},
+		]);
+		expect(res.details).toMatchObject({ action: "layout", op: "swap", blockId: ALPHA, anchorBlockId: "block:self" });
+	});
+
+	test("swaps remote panes through their host", async () => {
+		const h = createLayoutHarness();
+		await h.run({ op: "swap", target: "gpu-job", anchor: "gpu-peer" });
+		expect(h.apiCalls).toMatchObject([
+			{ host: "gpu-box", method: "session.swap_blocks", payload: { session_id: "session:r1", block_id: GPU_JOB, other_block_id: LAYOUT_PEER } },
+		]);
+	});
+
+	test("requires both panes and refuses mismatched or identical pairs", async () => {
+		const h = createLayoutHarness();
+		await expectLayoutError(h, { op: "swap", target: "alpha" }, /requires anchor/);
+		await expectLayoutError(h, { op: "swap", target: "alpha", anchor: "gpu-job" }, /same Rex host and session/);
+		await expectLayoutError(h, { op: "swap", target: "gpu-job", anchor: "gpu-far" }, /same Rex host and session/);
+		await expectLayoutError(h, { op: "swap", target: "gpu-job", anchor: "gpu-job" }, /different panes/);
+		await expectLayoutError(h, { op: "swap", target: "self", anchor: "self" }, /different panes/);
+	});
+});
+
+describe("rex_pane layout park", () => {
+	test("detaches a tracked pane and marks it parked, visible in list", async () => {
+		const h = createLayoutHarness();
+		const res = await h.run({ op: "park", target: "alpha" });
+		expect(res.isError).toBeFalsy();
+		expect(h.apiCalls).toEqual([
+			{ host: undefined, method: "session.detach_block", payload: { session_id: "session:s1", block_id: ALPHA } },
+		]);
+		expect(h.registry.get(ALPHA)?.parked).toBe(true);
+		expect(h.changed()).toBe(1);
+		expect(res.details).toMatchObject({ action: "layout", op: "park", blockId: ALPHA });
+
+		const listed = await h.tool.execute("c", { action: "list" } as unknown as LayoutToolParams);
+		expect(listed.content[0].text).toMatch(/alpha.*, parked/);
+	});
+
+	test("refuses to park the current OMP pane, however it is named", async () => {
+		const h = createLayoutHarness();
+		for (const target of ["self", "Self", "block:self"]) {
+			await expectLayoutError(h, { op: "park", target }, /Cannot park the current OMP pane/);
+		}
+		expect(h.changed()).toBe(0);
+	});
+
+	test("parks a remote pane through its host, marked in that host's scope", async () => {
+		const h = createLayoutHarness();
+		await h.run({ op: "park", target: "gpu-job" });
+		expect(h.apiCalls).toEqual([
+			{ host: "gpu-box", method: "session.detach_block", payload: { session_id: "session:r1", block_id: GPU_JOB } },
+		]);
+		expect(h.registry.get(GPU_JOB, { host: "gpu-box" })?.parked).toBe(true);
+		expect(h.registry.get(ALPHA)?.parked).toBeUndefined();
+	});
+
+	test("parking an already parked pane does not notify again; a Rex failure parks nothing", async () => {
+		const h = createLayoutHarness();
+		await h.run({ op: "park", target: "alpha" });
+		await h.run({ op: "park", target: "alpha" });
+		expect(h.changed()).toBe(1);
+
+		const failing = createLayoutHarness({ failMethod: "session.detach_block" });
+		const res = await failing.run({ op: "park", target: "beta" });
+		expect(res.isError).toBe(true);
+		expect(failing.registry.get(BETA)?.parked).toBeUndefined();
+		expect(failing.changed()).toBe(0);
+	});
+
+	test("requires a target", async () => {
+		const h = createLayoutHarness();
+		await expectLayoutError(h, { op: "park" }, /requires target/);
+	});
+});
+
+describe("rex_pane layout presets", () => {
+	function withProject<T>(files: Record<string, string>, run: (dir: string) => Promise<T>): Promise<T> {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-layout-"));
+		for (const [rel, content] of Object.entries(files)) {
+			const file = path.join(dir, rel);
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.writeFileSync(file, content);
+		}
+		return run(dir).finally(() => fs.rmSync(dir, { recursive: true, force: true }));
+	}
+
+	const PRESET_FILE = JSON.stringify({
+		version: 1,
+		presets: {
+			dev: {
+				description: "API and web",
+				layout: {
+					split: {
+						direction: "horizontal",
+						before: { pane: { label: "api", command: ["bun", "run", "api"], ready: { port: 3000 } } },
+						after: { pane: { label: "web", command: ["bun", "run", "web"] } },
+					},
+				},
+			},
+			solo: { layout: { pane: { label: "shell" } } },
+		},
+	});
+
+	test("lists the project's presets without running anything", async () => {
+		await withProject({ ".omp/omp-rex.json": PRESET_FILE }, async (dir) => {
+			const h = createLayoutHarness();
+			const res = await h.run({ op: "presets" }, { cwd: dir });
+			expect(res.isError).toBeFalsy();
+			const text = res.content[0].text;
+			expect(text).toContain("dev (2 panes: api, web; 1 ready check) — API and web");
+			expect(text).toContain("solo (1 pane: shell)");
+			expect(text).toContain("/rex layout <name>");
+			expect(res.details).toEqual({
+				action: "layout",
+				op: "presets",
+				found: true,
+				presets: [
+					{ name: "dev", description: "API and web", paneCount: 2, paneLabels: ["api", "web"], readyCount: 1 },
+					{ name: "solo", description: undefined, paneCount: 1, paneLabels: ["shell"], readyCount: 0 },
+				],
+			});
+			expect(h.proc.calls).toHaveLength(0);
+			expect(h.sessionLookups()).toBe(0);
+		});
+	});
+
+	test("a project without a presets file has none, which is not an error", async () => {
+		await withProject({}, async (dir) => {
+			const h = createLayoutHarness();
+			const res = await h.run({ op: "presets" }, { cwd: dir });
+			expect(res.isError).toBeFalsy();
+			expect(res.content[0].text).toContain("No project layout presets found");
+			expect(res.content[0].text).toContain(path.join(dir, ".omp", "omp-rex.json"));
+			expect(res.details).toEqual({ action: "layout", op: "presets", found: false, presets: [] });
+		});
+	});
+
+	test("a presets file defining no presets is reported as none, found", async () => {
+		await withProject({ ".omp/omp-rex.json": JSON.stringify({ version: 1, presets: {} }) }, async (dir) => {
+			const h = createLayoutHarness();
+			const res = await h.run({ op: "presets" }, { cwd: dir });
+			expect(res.isError).toBeFalsy();
+			expect(res.content[0].text).toContain("No project layout presets found");
+			expect(res.details).toEqual({ action: "layout", op: "presets", found: true, presets: [] });
+		});
+	});
+
+	test("an invalid presets file is an error naming the file and the broken rule", async () => {
+		await withProject({ ".omp/omp-rex.json": "{ not json" }, async (dir) => {
+			const h = createLayoutHarness();
+			const res = await h.run({ op: "presets" }, { cwd: dir });
+			expect(res.isError).toBe(true);
+			expect(res.content[0].text).toContain(path.join(dir, ".omp", "omp-rex.json"));
+		});
+		const bad = JSON.stringify({ version: 1, presets: { dev: { layout: { pane: { label: "x", shell: "zsh" } } } } });
+		await withProject({ ".omp/omp-rex.json": bad }, async (dir) => {
+			const h = createLayoutHarness();
+			const res = await h.run({ op: "presets" }, { cwd: dir });
+			expect(res.isError).toBe(true);
+			expect(res.content[0].text).toContain("shell must be");
+		});
+	});
+
+	test("rejects every pane-targeting parameter", async () => {
+		const h = createLayoutHarness();
+		for (const extra of [
+			{ target: "alpha" },
+			{ anchor: "beta" },
+			{ direction: "horizontal" },
+			{ side: "after" },
+			{ ratio: 50 },
+			{ zoom: true },
+		]) {
+			const [key] = Object.keys(extra);
+			await expectLayoutError(h, { op: "presets", ...extra }, new RegExp(`presets does not accept ${key}`));
+		}
 	});
 });

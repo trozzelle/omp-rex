@@ -1762,3 +1762,94 @@ describe("PaneRegistry terminal state", () => {
 		expect(summary()).not.toContain("progress=");
 	});
 });
+
+describe("PaneRegistry parked state", () => {
+	function setup(): PaneRegistry {
+		const reg = createPaneRegistry("block:self");
+		reg.addOwned({ blockId: "block:o1", label: "dev", placement: "split-right", createdAt: 1 });
+		return reg;
+	}
+
+	test("recordParked sets and clears the flag and reports whether it changed", () => {
+		const reg = setup();
+		expect(reg.get("block:o1")?.parked).toBeUndefined();
+		expect(reg.recordParked("block:o1", true)).toBe(true);
+		expect(reg.get("block:o1")?.parked).toBe(true);
+		expect(reg.recordParked("block:o1", true)).toBe(false);
+		expect(reg.recordParked("block:o1", false)).toBe(true);
+		expect(reg.get("block:o1")?.parked).toBeFalsy();
+		expect("parked" in (reg.get("block:o1") ?? {})).toBe(false);
+		// Clearing an un-parked pane is not a change.
+		expect(reg.recordParked("block:o1", false)).toBe(false);
+		expect(reg.get("block:o1")?.unreadEvents).toEqual([]);
+	});
+
+	test("recordParked ignores untracked panes", () => {
+		const reg = setup();
+		expect(reg.recordParked("block:missing", true)).toBe(false);
+		expect(reg.recordParked("block:missing", false)).toBe(false);
+	});
+
+	test("recordParked only touches the pane on the given host", () => {
+		const reg = createPaneRegistry("block:self");
+		const remote: PaneHostScope = { host: "gpu-box" };
+		reg.addOwned({ blockId: "block:dup", label: "local", placement: "split-right", createdAt: 1 });
+		reg.addOwned({
+			blockId: "block:dup",
+			label: "remote",
+			placement: "window",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			createdAt: 2,
+		});
+		expect(reg.recordParked("block:dup", true, remote)).toBe(true);
+		expect(reg.get("block:dup", remote)?.parked).toBe(true);
+		expect(reg.get("block:dup", {})?.parked).toBeUndefined();
+		expect(reg.recordParked("block:dup", true)).toBe(true);
+		expect(reg.recordParked("block:dup", false, remote)).toBe(true);
+		expect(reg.get("block:dup", remote)?.parked).toBeFalsy();
+		expect(reg.get("block:dup", {})?.parked).toBe(true);
+	});
+
+	test("parked survives a re-watch of watched and owned panes", () => {
+		const reg = createPaneRegistry("block:self");
+		reg.upsertWatched({ blockId: "block:w1", label: "watch", createdAt: 1 });
+		reg.recordParked("block:w1", true);
+		expect(reg.upsertWatched({ blockId: "block:w1", label: "watch", createdAt: 2 }).parked).toBe(true);
+		expect(reg.get("block:w1")?.parked).toBe(true);
+
+		reg.addOwned({ blockId: "block:o1", label: "dev", placement: "window", createdAt: 1 });
+		reg.recordParked("block:o1", true);
+		expect(reg.upsertWatched({ blockId: "block:o1", label: "dev", createdAt: 2 }).parked).toBe(true);
+	});
+
+	test("a pane that exits is no longer parked", () => {
+		const reg = setup();
+		reg.recordParked("block:o1", true);
+		reg.recordExit("block:o1", { exitCode: 0, at: 5 });
+		expect(reg.get("block:o1")?.parked).toBeFalsy();
+
+		reg.upsertWatched({ blockId: "block:w2", label: "w2", createdAt: 1 });
+		reg.recordParked("block:w2", true);
+		reg.hydrateExit("block:w2", { exitCode: 1, at: 6 });
+		expect(reg.get("block:w2")?.parked).toBeFalsy();
+		expect(reg.get("block:w2")?.state).toBe("exited");
+	});
+
+	test("parked is runtime-only and never persisted", () => {
+		const reg = setup();
+		reg.recordParked("block:o1", true);
+		const persisted = reg.toPersistedEntry("session:s1");
+		expect(JSON.stringify(persisted)).not.toContain("parked");
+		expect(Object.keys(persisted.panes[0] ?? {})).not.toContain("parked");
+	});
+
+	test("formatPaneSummary tags a parked pane and nothing else", () => {
+		const reg = setup();
+		expect(formatPaneSummary(reg.get("block:o1")!)).not.toContain("parked");
+		reg.recordParked("block:o1", true);
+		expect(formatPaneSummary(reg.get("block:o1")!)).toContain(", parked");
+		reg.recordParked("block:o1", false);
+		expect(formatPaneSummary(reg.get("block:o1")!)).not.toContain("parked");
+	});
+});
