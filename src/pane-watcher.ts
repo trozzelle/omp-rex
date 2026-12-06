@@ -79,7 +79,7 @@ export interface SuppressBlockEventsOptions {
  * should re-read state. A block that vanished in the gap gets a synthetic `block_closed`.
  */
 export type BlockStreamEvent =
-	| Exclude<RexSessionEvent, { readonly kind: "other" }>
+	| Exclude<RexSessionEvent, { readonly kind: "other" | "clients_changed" }>
 	| { readonly kind: "stream_resumed"; readonly blockId: string };
 
 export type BlockEventListener = (event: BlockStreamEvent) => void;
@@ -479,7 +479,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		// Receiving a valid session event indicates healthy stream; reset backoff.
 		slot.backoffMs = INITIAL_BACKOFF_MS;
 
-		if (parsed.kind === "other") return;
+		if (parsed.kind === "other" || parsed.kind === "clients_changed") return;
 		// A stream only speaks for the blocks of its own host and session, and for the pane of that host.
 		const { blockId } = parsed;
 		const where: PaneHostScope = { host: slot.host };

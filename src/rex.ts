@@ -5,7 +5,16 @@ import os from "node:os";
 import path from "node:path";
 import { OMP_FLAG_SPECS, getOmpFlagSpec, type FlagValuesArity } from "./cli-flags.ts";
 import { clampInt, type PaneSpawnPlacement } from "./config.ts";
+import { parseClientList, type RexClientListResult } from "./rex-clients.ts";
 import { sanitizeSingleLine } from "./text.ts";
+
+export type {
+	RexClientInfo,
+	RexClientKind,
+	RexClientListResult,
+	RexClientPlatform,
+	RexConnectedClient,
+} from "./rex-clients.ts";
 
 export const MAC_APP_REX_BIN =
 	"/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
@@ -295,10 +304,22 @@ export interface RexProgramStatus {
 	readonly owner?: RexProgramStatusOwner;
 }
 
-/** Only the root record (absent or empty `id`) is returned; child records are not consumed. */
+/** `root` is the record with an absent or empty `id`; `children` are the records with an `id`, in server order. */
 export type RexBlockProgramStatusResult =
-	| { readonly ok: true; readonly root: RexProgramStatus | null }
+	| {
+			readonly ok: true;
+			readonly root: RexProgramStatus | null;
+			readonly children?: readonly RexProgramStatus[];
+	  }
 	| { readonly ok: false; readonly error: string };
+
+export type RexTerminalProgressState = "set" | "indeterminate" | "pause" | "error" | "remove";
+
+export interface RexTerminalProgress {
+	readonly state: RexTerminalProgressState;
+	/** Percentage in 0..100; only set when the terminal reported a valid one. */
+	readonly progress?: number;
+}
 
 export type RexSessionEvent =
 	| { readonly kind: "block_closed"; readonly blockId: string }
@@ -331,6 +352,33 @@ export type RexSessionEvent =
 			readonly blockId: string;
 			readonly ports: readonly RexListeningPort[];
 	  }
+	| {
+			readonly kind: "pwd_changed";
+			readonly blockId: string;
+			/** The raw reported value; run it through `normalizeTerminalPwd` before use. */
+			readonly pwd: string;
+			readonly owner?: RexProgramStatusOwner;
+	  }
+	| {
+			readonly kind: "title_changed";
+			readonly blockId: string;
+			readonly title: string;
+			readonly owner?: RexProgramStatusOwner;
+	  }
+	| {
+			readonly kind: "progress_report";
+			readonly blockId: string;
+			readonly progress: RexTerminalProgress;
+	  }
+	| { readonly kind: "bell"; readonly blockId: string }
+	| {
+			readonly kind: "desktop_notification";
+			readonly blockId: string;
+			readonly title: string;
+			readonly body: string;
+	  }
+	/** A client attached to, detached from, or changed connection state on the session. */
+	| { readonly kind: "clients_changed" }
 	| { readonly kind: "other" };
 
 export interface RexEventStreamHandle {
@@ -1307,6 +1355,16 @@ export function parseListeningPorts(raw: unknown): RexListeningPort[] {
 	return ports;
 }
 
+function parseProgramStatusOwner(raw: unknown): RexProgramStatusOwner | undefined {
+	const rec = asRecord(raw);
+	return rec &&
+		typeof rec.pid === "number" &&
+		Number.isFinite(rec.pid) &&
+		typeof rec.name === "string"
+		? { pid: rec.pid, name: rec.name }
+		: undefined;
+}
+
 export function parseProgramStatus(raw: unknown): RexProgramStatus | null {
 	const rec = asRecord(raw);
 	if (!rec || typeof rec.state !== "string") return null;
@@ -1338,14 +1396,7 @@ export function parseProgramStatus(raw: unknown): RexProgramStatus | null {
 			: typeof rec.updatedAt === "string" && rec.updatedAt.length > 0
 				? rec.updatedAt
 				: undefined;
-	const ownerRec = asRecord(rec.owner);
-	const owner: RexProgramStatusOwner | undefined =
-		ownerRec &&
-		typeof ownerRec.pid === "number" &&
-		Number.isFinite(ownerRec.pid) &&
-		typeof ownerRec.name === "string"
-			? { pid: ownerRec.pid, name: ownerRec.name }
-			: undefined;
+	const owner = parseProgramStatusOwner(rec.owner);
 	return {
 		state: rec.state,
 		...(id !== undefined ? { id } : {}),
@@ -1380,12 +1431,50 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
 	}
 }
 
+const TERMINAL_PROGRESS_STATES: readonly RexTerminalProgressState[] = [
+	"set",
+	"indeterminate",
+	"pause",
+	"error",
+	"remove",
+];
+
+const CLIENT_LIFECYCLE_EVENTS: readonly unknown[] = [
+	"client_attached",
+	"client_detached",
+	"client_connected",
+	"client_disconnected",
+	"client_connection_changed",
+];
+
+/**
+ * A working directory reported by the terminal (OSC 7 `file://` URL or a plain path) as a filesystem
+ * path, or null when it is empty, carries control characters, or is not a decodable file URL.
+ */
+export function normalizeTerminalPwd(raw: string): string | null {
+	if (raw.length === 0 || CONTROL_CHARS_RE.test(raw)) return null;
+	if (!/^file:\/\//i.test(raw)) return raw;
+	let decoded: string;
+	try {
+		const url = new URL(raw);
+		if (url.protocol !== "file:") return null;
+		decoded = decodeURIComponent(url.pathname);
+	} catch {
+		return null;
+	}
+	if (/^\/[A-Za-z]:(?:\/|$)/.test(decoded)) decoded = decoded.slice(1);
+	return decoded.length === 0 || CONTROL_CHARS_RE.test(decoded) ? null : decoded;
+}
+
 export function parseSessionEventLine(line: string): RexSessionEvent | null {
 	const outer = parseJsonObject(line);
-	if (!outer || outer.type !== "session_event") return null;
+	if (!outer) return null;
+	if (CLIENT_LIFECYCLE_EVENTS.includes(outer.type)) return { kind: "clients_changed" };
+	if (outer.type !== "session_event") return null;
 	const sessionPayload = asRecord(outer.payload);
 	const innerRec = asRecord(sessionPayload?.event);
 	if (!innerRec) return null;
+	if (CLIENT_LIFECYCLE_EVENTS.includes(innerRec.type)) return { kind: "clients_changed" };
 
 	if (innerRec.type === "block_closed") {
 		const payload = asRecord(innerRec.payload);
@@ -1440,6 +1529,55 @@ export function parseSessionEventLine(line: string): RexSessionEvent | null {
 				blockId,
 				ports: parseListeningPorts(payload.ports),
 			};
+		case "pwd_changed": {
+			if (typeof payload.pwd !== "string") return { kind: "other" };
+			const owner = parseProgramStatusOwner(payload.owner);
+			return {
+				kind: "pwd_changed",
+				blockId,
+				pwd: payload.pwd,
+				...(owner !== undefined ? { owner } : {}),
+			};
+		}
+		case "title_changed": {
+			if (typeof payload.title !== "string") return { kind: "other" };
+			const owner = parseProgramStatusOwner(payload.owner);
+			return {
+				kind: "title_changed",
+				blockId,
+				title: payload.title,
+				...(owner !== undefined ? { owner } : {}),
+			};
+		}
+		case "progress_report": {
+			const state = TERMINAL_PROGRESS_STATES.find((s) => s === payload.state);
+			if (state === undefined) return { kind: "other" };
+			const progress =
+				typeof payload.progress === "number" &&
+				Number.isFinite(payload.progress) &&
+				payload.progress >= 0 &&
+				payload.progress <= 100
+					? payload.progress
+					: undefined;
+			return {
+				kind: "progress_report",
+				blockId,
+				progress: { state, ...(progress !== undefined ? { progress } : {}) },
+			};
+		}
+		case "bell":
+			return { kind: "bell", blockId };
+		case "desktop_notification": {
+			if (typeof payload.title !== "string" && typeof payload.body !== "string") {
+				return { kind: "other" };
+			}
+			return {
+				kind: "desktop_notification",
+				blockId,
+				title: typeof payload.title === "string" ? payload.title : "",
+				body: typeof payload.body === "string" ? payload.body : "",
+			};
+		}
 		default:
 			return { kind: "other" };
 	}
@@ -1616,6 +1754,10 @@ export interface RexClient {
 		},
 		signal?: AbortSignal,
 	): Promise<RexForwardListResult>;
+	listClients(
+		opts?: { readonly sessionId?: string; readonly server?: string },
+		signal?: AbortSignal,
+	): Promise<RexClientListResult>;
 	closeForwards(
 		opts: {
 			readonly server?: string;
@@ -2190,14 +2332,14 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				return { ok: false, error: "invalid_program_status_response" };
 			}
 			let root: RexProgramStatus | null = null;
+			const children: RexProgramStatus[] = [];
 			for (const entry of obj.records) {
 				const parsed = parseProgramStatus(entry);
-				if (parsed && !parsed.id) {
-					root = parsed;
-					break;
-				}
+				if (!parsed) continue;
+				if (parsed.id) children.push(parsed);
+				else root ??= parsed;
 			}
-			return { ok: true, root };
+			return { ok: true, root, children };
 		},
 
 		subscribeSessionEvents(sessionId: string, scope?: RexServerScope): RexEventStreamHandle {
@@ -2410,6 +2552,24 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				});
 			}
 			return { ok: true, forwards };
+		},
+
+		async listClients(
+			opts: { readonly sessionId?: string; readonly server?: string } = {},
+			signal?: AbortSignal,
+		): Promise<RexClientListResult> {
+			if (opts.sessionId !== undefined && !isValidRexBlock(opts.sessionId)) {
+				return { ok: false, error: "invalid_rex_session" };
+			}
+			const scoped = withServerArgs(
+				["client", "ls", ...(opts.sessionId !== undefined ? ["-s", opts.sessionId] : []), "--json"],
+				opts.server,
+			);
+			if (!scoped.ok) return scoped;
+			const res = await runRex(scoped.args, DEFAULT_REX_TIMEOUT_MS, signal);
+			if (!res.ok) return { ok: false, error: res.error };
+			const clients = parseClientList(parseJsonObject(res.stdout));
+			return clients ? { ok: true, clients } : { ok: false, error: "invalid_rex_json" };
 		},
 
 		async closeForwards(

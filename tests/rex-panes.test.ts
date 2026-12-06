@@ -1026,6 +1026,16 @@ describe("RexClient pane and event operations", () => {
 				updatedAt: "2026-12-02T15:05:00Z",
 				owner: { pid: 99, name: "omp" },
 			},
+			children: [
+				{
+					state: "working",
+					id: "worker-1",
+					app: "omp",
+					kind: "subagent",
+					title: "Worker 1",
+					progress: 40,
+				},
+			],
 		});
 		expect(proc.calls[0].args).toEqual([
 			"api",
@@ -1038,12 +1048,14 @@ describe("RexClient pane and event operations", () => {
 		expect(await rex.queryBlockProgramStatus("session:s1", "block:b1")).toEqual({
 			ok: true,
 			root: null,
+			children: [],
 		});
 
 		mode = "childOnly";
 		expect(await rex.queryBlockProgramStatus("session:s1", "block:b1")).toEqual({
 			ok: true,
 			root: null,
+			children: [{ state: "working", id: "worker-1" }],
 		});
 
 		mode = "malformed";

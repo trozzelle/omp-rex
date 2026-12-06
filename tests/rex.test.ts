@@ -10,9 +10,11 @@ import {
 	isValidRexBlock,
 	isValidRexHost,
 	normalizeRexHost,
+	normalizeTerminalPwd,
 	parseListeningPorts,
 	parseResumeRecords,
 	parseRexConfigCheck,
+	parseSessionEventLine,
 	resolveOmpBinPath,
 	OMP_TRUST_ENV_VARS,
 	resolveOmpSessionsDir,
@@ -24,6 +26,7 @@ import {
 	writeRexRuleFile,
 } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
+import { blockEventLine, sessionEventLine } from "./helpers.ts";
 
 const tmpDirs: string[] = [];
 function mkTmpDir(): string {
@@ -1255,5 +1258,307 @@ describe("forwards", () => {
 			error: "invalid_rex_host",
 		});
 		expect(proc.eventStreams).toHaveLength(2);
+	});
+});
+
+describe("parseSessionEventLine terminal events", () => {
+	test("pwd_changed carries the raw pwd and the optional owner", () => {
+		expect(parseSessionEventLine(blockEventLine("b1", "pwd_changed", { pwd: "file:///tmp/x" }))).toEqual({
+			kind: "pwd_changed",
+			blockId: "b1",
+			pwd: "file:///tmp/x",
+		});
+		expect(
+			parseSessionEventLine(
+				blockEventLine("b1", "pwd_changed", { pwd: "/srv", owner: { pid: 7, name: "zsh" } }),
+			),
+		).toEqual({ kind: "pwd_changed", blockId: "b1", pwd: "/srv", owner: { pid: 7, name: "zsh" } });
+	});
+
+	test("pwd_changed and title_changed without a string value are ignored", () => {
+		expect(parseSessionEventLine(blockEventLine("b1", "pwd_changed", { pwd: 3 }))).toEqual({ kind: "other" });
+		expect(parseSessionEventLine(blockEventLine("b1", "pwd_changed", {}))).toEqual({ kind: "other" });
+		expect(parseSessionEventLine(blockEventLine("b1", "title_changed", { title: null }))).toEqual({
+			kind: "other",
+		});
+	});
+
+	test("title_changed carries the title and owner, and keeps an empty title (it clears)", () => {
+		expect(
+			parseSessionEventLine(
+				blockEventLine("b1", "title_changed", { title: "vim", owner: { pid: 9, name: "vim" } }),
+			),
+		).toEqual({ kind: "title_changed", blockId: "b1", title: "vim", owner: { pid: 9, name: "vim" } });
+		expect(parseSessionEventLine(blockEventLine("b1", "title_changed", { title: "" }))).toEqual({
+			kind: "title_changed",
+			blockId: "b1",
+			title: "",
+		});
+	});
+
+	test("a malformed owner is dropped rather than failing the event", () => {
+		expect(
+			parseSessionEventLine(
+				blockEventLine("b1", "title_changed", { title: "t", owner: { pid: "x", name: 1 } }),
+			),
+		).toEqual({ kind: "title_changed", blockId: "b1", title: "t" });
+	});
+
+	test("progress_report accepts every known state and only in-range finite percentages", () => {
+		for (const state of ["set", "indeterminate", "pause", "error", "remove"] as const) {
+			expect(parseSessionEventLine(blockEventLine("b1", "progress_report", { state }))).toEqual({
+				kind: "progress_report",
+				blockId: "b1",
+				progress: { state },
+			});
+		}
+		const withPct = (progress: unknown) =>
+			parseSessionEventLine(blockEventLine("b1", "progress_report", { state: "set", progress }));
+		expect(withPct(42)).toEqual({
+			kind: "progress_report",
+			blockId: "b1",
+			progress: { state: "set", progress: 42 },
+		});
+		expect(withPct(0)).toMatchObject({ progress: { progress: 0 } });
+		expect(withPct(100)).toMatchObject({ progress: { progress: 100 } });
+		for (const bad of [-1, 101, "50", null, Number.NaN]) {
+			expect(withPct(bad)).toEqual({ kind: "progress_report", blockId: "b1", progress: { state: "set" } });
+		}
+	});
+
+	test("progress_report with an unknown or missing state is ignored", () => {
+		expect(parseSessionEventLine(blockEventLine("b1", "progress_report", { state: "weird" }))).toEqual({
+			kind: "other",
+		});
+		expect(parseSessionEventLine(blockEventLine("b1", "progress_report", { progress: 5 }))).toEqual({
+			kind: "other",
+		});
+	});
+
+	test("bell needs no payload", () => {
+		expect(parseSessionEventLine(blockEventLine("b1", "bell", {}))).toEqual({ kind: "bell", blockId: "b1" });
+	});
+
+	test("desktop_notification defaults the missing side and rejects when neither is a string", () => {
+		expect(
+			parseSessionEventLine(blockEventLine("b1", "desktop_notification", { title: "T", body: "B" })),
+		).toEqual({ kind: "desktop_notification", blockId: "b1", title: "T", body: "B" });
+		expect(parseSessionEventLine(blockEventLine("b1", "desktop_notification", { title: "T" }))).toEqual({
+			kind: "desktop_notification",
+			blockId: "b1",
+			title: "T",
+			body: "",
+		});
+		expect(parseSessionEventLine(blockEventLine("b1", "desktop_notification", { body: "B" }))).toEqual({
+			kind: "desktop_notification",
+			blockId: "b1",
+			title: "",
+			body: "B",
+		});
+		expect(parseSessionEventLine(blockEventLine("b1", "desktop_notification", { title: 1, body: 2 }))).toEqual({
+			kind: "other",
+		});
+		expect(parseSessionEventLine(blockEventLine("b1", "desktop_notification", {}))).toEqual({ kind: "other" });
+	});
+
+	test("events from other creators never become terminal events", () => {
+		const line = sessionEventLine({
+			type: "block_event",
+			payload: { creator_name: "com.example.other", block_id: "b1", name: "bell", payload: {} },
+		});
+		expect(parseSessionEventLine(line)).toEqual({ kind: "other" });
+	});
+});
+
+describe("parseSessionEventLine client lifecycle events", () => {
+	const names = [
+		"client_attached",
+		"client_detached",
+		"client_connected",
+		"client_disconnected",
+		"client_connection_changed",
+	];
+
+	test("each lifecycle event inside a session_event means the client list changed", () => {
+		for (const type of names) {
+			expect(parseSessionEventLine(sessionEventLine({ type, payload: { client_id: "c1" } }))).toEqual({
+				kind: "clients_changed",
+			});
+		}
+	});
+
+	test("each lifecycle event delivered at the top level means the client list changed", () => {
+		for (const type of names) {
+			expect(parseSessionEventLine(JSON.stringify({ type, payload: { client_id: "c1" } }))).toEqual({
+				kind: "clients_changed",
+			});
+		}
+	});
+
+	test("unrelated top-level types and lookalike names stay ignored", () => {
+		expect(parseSessionEventLine(JSON.stringify({ type: "client_unknown", payload: {} }))).toBeNull();
+		expect(parseSessionEventLine(sessionEventLine({ type: "client_attached_x", payload: {} }))).toEqual({
+			kind: "other",
+		});
+	});
+});
+
+describe("normalizeTerminalPwd", () => {
+	test("plain absolute paths pass through unchanged", () => {
+		expect(normalizeTerminalPwd("/Users/ada/src")).toBe("/Users/ada/src");
+		expect(normalizeTerminalPwd("C:\\Users\\ada")).toBe("C:\\Users\\ada");
+		expect(normalizeTerminalPwd("relative dir/with space")).toBe("relative dir/with space");
+	});
+
+	test("file URLs are decoded to filesystem paths", () => {
+		expect(normalizeTerminalPwd("file:///Users/ada/src")).toBe("/Users/ada/src");
+		expect(normalizeTerminalPwd("file://studio.local/Users/ada/My%20Project")).toBe(
+			"/Users/ada/My Project",
+		);
+		expect(normalizeTerminalPwd("file:///tmp/caf%C3%A9")).toBe("/tmp/café");
+		expect(normalizeTerminalPwd("file:///tmp/100%25")).toBe("/tmp/100%");
+	});
+
+	test("Windows drive file URLs lose the leading slash", () => {
+		expect(normalizeTerminalPwd("file:///C:/Users/ada")).toBe("C:/Users/ada");
+		expect(normalizeTerminalPwd("file:///c:/Users/My%20Dir")).toBe("c:/Users/My Dir");
+	});
+
+	test("empty, control-character, and bad-escape values are rejected", () => {
+		expect(normalizeTerminalPwd("")).toBeNull();
+		expect(normalizeTerminalPwd("/tmp/a\nb")).toBeNull();
+		expect(normalizeTerminalPwd("/tmp/a\u001b[31m")).toBeNull();
+		expect(normalizeTerminalPwd("/tmp/a\u0085b")).toBeNull();
+		expect(normalizeTerminalPwd("/tmp/a\u007fb")).toBeNull();
+		expect(normalizeTerminalPwd("file:///tmp/a%0Ab")).toBeNull();
+		expect(normalizeTerminalPwd("file:///tmp/a%1bb")).toBeNull();
+		expect(normalizeTerminalPwd("file:///tmp/%E0%A4%A")).toBeNull();
+		expect(normalizeTerminalPwd("file://host/")).toBe("/");
+	});
+
+	test("a malformed file URL is rejected", () => {
+		expect(normalizeTerminalPwd("file://[bad")).toBeNull();
+	});
+});
+
+describe("queryBlockProgramStatus records", () => {
+	const query = (records: unknown) =>
+		createRexClient({ processPort: okProc(JSON.stringify({ records })) }).queryBlockProgramStatus("s1", "b1");
+
+	test("returns the root and every child record in server order", async () => {
+		const res = await query([
+			{ id: "", state: "working", title: "root" },
+			{ id: "lint", state: "done", app: "eslint" },
+			{ id: "test", state: "blocked", title: "needs input" },
+		]);
+		expect(res).toEqual({
+			ok: true,
+			root: { state: "working", title: "root" },
+			children: [
+				{ state: "done", id: "lint", app: "eslint" },
+				{ state: "blocked", id: "test", title: "needs input" },
+			],
+		});
+	});
+
+	test("a pane with only child records has no root", async () => {
+		const res = await query([{ id: "c1", state: "working" }]);
+		expect(res).toEqual({ ok: true, root: null, children: [{ state: "working", id: "c1" }] });
+	});
+
+	test("a pane with only a root has no children", async () => {
+		expect(await query([{ state: "idle" }])).toEqual({ ok: true, root: { state: "idle" }, children: [] });
+		expect(await query([])).toEqual({ ok: true, root: null, children: [] });
+	});
+
+	test("unparseable records are skipped and the first root wins", async () => {
+		const res = await query([
+			"junk",
+			{ id: "c1" },
+			{ state: "working", title: "first" },
+			{ state: "error", title: "second" },
+			{ id: "c2", state: "done" },
+		]);
+		expect(res).toEqual({
+			ok: true,
+			root: { state: "working", title: "first" },
+			children: [{ state: "done", id: "c2" }],
+		});
+	});
+});
+
+describe("listClients", () => {
+	const payload = JSON.stringify({
+		clients: [
+			{
+				client_id: "c1",
+				session_ids: ["s1"],
+				info: { kind: "app", platform: "macos", label: "Ada" },
+			},
+		],
+	});
+
+	test("lists clients for one session, optionally scoped to a server", async () => {
+		const proc = okProc(payload);
+		const client = createRexClient({ processPort: proc });
+		const local = await client.listClients({ sessionId: "s1" });
+		expect(local).toEqual({
+			ok: true,
+			clients: [
+				{
+					clientId: "c1",
+					connectionState: "connected",
+					sessionIds: ["s1"],
+					info: { kind: "app", platform: "macos", label: "Ada" },
+				},
+			],
+		});
+		await client.listClients({ sessionId: "s1", server: "studio" });
+		await client.listClients();
+		await client.listClients({ server: "studio" });
+		expect(proc.calls.map((c) => c.args)).toEqual([
+			["client", "ls", "-s", "s1", "--json"],
+			["-S", "studio", "client", "ls", "-s", "s1", "--json"],
+			["client", "ls", "--json"],
+			["-S", "studio", "client", "ls", "--json"],
+		]);
+	});
+
+	test("refuses invalid sessions and hosts without running rex", async () => {
+		const proc = okProc(payload);
+		const client = createRexClient({ processPort: proc });
+		expect(await client.listClients({ sessionId: "--bad" })).toEqual({
+			ok: false,
+			error: "invalid_rex_session",
+		});
+		expect(await client.listClients({ sessionId: "s1", server: "-evil" })).toEqual({
+			ok: false,
+			error: "invalid_rex_host",
+		});
+		expect(proc.calls).toHaveLength(0);
+	});
+
+	test("reports rex failures and malformed output as errors", async () => {
+		const failing = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: false, error: 'unknown command "client"' }),
+		});
+		expect(await createRexClient({ processPort: failing }).listClients()).toEqual({
+			ok: false,
+			error: 'unknown command "client"',
+		});
+		expect(await createRexClient({ processPort: okProc("not json") }).listClients()).toEqual({
+			ok: false,
+			error: "invalid_rex_json",
+		});
+		expect(await createRexClient({ processPort: okProc("{}") }).listClients()).toEqual({
+			ok: false,
+			error: "invalid_rex_json",
+		});
+	});
+
+	test("an empty client list (clients: null) is a successful empty result", async () => {
+		expect(
+			await createRexClient({ processPort: okProc(JSON.stringify({ clients: null })) }).listClients(),
+		).toEqual({ ok: true, clients: [] });
 	});
 });
