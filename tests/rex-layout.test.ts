@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -474,6 +475,12 @@ describe("parseProjectPresets: rejected files", () => {
 		}
 	});
 
+	test("rejects a windowLabel with control characters instead of quietly rewriting it", () => {
+		for (const windowLabel of ["Dev\nStack", "a\u0000b", "red\u001b[31m", "tab\there", "bad\u007f", "\u0085next"]) {
+			expectRejection(fileWith({ dev: { windowLabel, layout: paneNode("a") } }), "dev", "windowLabel");
+		}
+	});
+
 	test("rejects an unknown pane field and names the pane", () => {
 		expectPaneRejection({ keep_open: false });
 	});
@@ -655,6 +662,135 @@ describe("loadProjectPresets", () => {
 		const res = loadProjectPresets(dir);
 		expect(res.ok).toBe(false);
 		if (!res.ok) expect(res.path).toBe(file);
+	});
+
+	test("a project directory that is itself a file has no presets, rather than a read error", () => {
+		const dir = mkProject();
+		const notADirectory = path.join(dir, "project.txt");
+		fs.writeFileSync(notADirectory, "not a project directory");
+		expect(loadProjectPresets(notADirectory)).toStrictEqual({
+			ok: true,
+			found: false,
+			path: path.join(notADirectory, ".omp", "omp-rex.json"),
+			presets: [],
+		});
+	});
+
+	test("a presets file that is a symlink is refused, and nothing behind it is read", () => {
+		const dir = mkProject();
+		const elsewhere = mkProject();
+		const target = writePresets(elsewhere, JSON.stringify(fileWith({ dev: { layout: paneNode("api") } })));
+		const file = path.join(dir, ".omp", "omp-rex.json");
+		fs.mkdirSync(path.dirname(file));
+		fs.symlinkSync(target, file);
+		expect(loadProjectPresets(dir)).toStrictEqual({
+			ok: false,
+			path: file,
+			error: "presets file must be a regular file, not a symlink",
+		});
+	});
+
+	test("a dangling symlink in place of the presets file is refused, not mistaken for a missing file", () => {
+		const dir = mkProject();
+		const file = path.join(dir, ".omp", "omp-rex.json");
+		fs.mkdirSync(path.dirname(file));
+		fs.symlinkSync(path.join(dir, "nowhere.json"), file);
+		expect(loadProjectPresets(dir)).toStrictEqual({
+			ok: false,
+			path: file,
+			error: "presets file must be a regular file, not a symlink",
+		});
+	});
+
+	test("a symlinked .omp directory is refused, so a repository cannot aim presets at files elsewhere", () => {
+		const dir = mkProject();
+		const elsewhere = mkProject();
+		writePresets(elsewhere, JSON.stringify(fileWith({ dev: { layout: paneNode("api") } })));
+		fs.symlinkSync(path.join(elsewhere, ".omp"), path.join(dir, ".omp"));
+		expect(loadProjectPresets(dir)).toStrictEqual({
+			ok: false,
+			path: path.join(dir, ".omp", "omp-rex.json"),
+			error: "refusing to read presets through a symlink or non-directory .omp path",
+		});
+	});
+
+	test("a .omp that is a regular file is refused too", () => {
+		const dir = mkProject();
+		fs.writeFileSync(path.join(dir, ".omp"), "not a directory");
+		expect(loadProjectPresets(dir)).toStrictEqual({
+			ok: false,
+			path: path.join(dir, ".omp", "omp-rex.json"),
+			error: "refusing to read presets through a symlink or non-directory .omp path",
+		});
+	});
+
+	/** Makes every stat report a size of 0, as the files of `/proc` do and as a file does once it grows after being checked. */
+	function withHiddenFileSizes<T>(run: () => T): T {
+		// The real functions are taken before they are spied on, or each spy would call itself.
+		const real = { statSync: fs.statSync, lstatSync: fs.lstatSync, fstatSync: fs.fstatSync };
+		const hide =
+			(statOf: unknown) =>
+			(...args: unknown[]) => {
+				const stat = (statOf as (...a: unknown[]) => fs.Stats)(...args);
+				stat.size = 0;
+				return stat;
+			};
+		const spies = [
+			spyOn(fs, "statSync").mockImplementation(hide(real.statSync) as never),
+			spyOn(fs, "lstatSync").mockImplementation(hide(real.lstatSync) as never),
+			spyOn(fs, "fstatSync").mockImplementation(hide(real.fstatSync) as never),
+		];
+		try {
+			return run();
+		} finally {
+			for (const spy of spies) spy.mockRestore();
+		}
+	}
+
+	test("a file that claims to be empty is still never read past the 256 KiB limit", () => {
+		const dir = mkProject();
+		writePresets(dir, paddedPresets(256 * 1024));
+		expect(withHiddenFileSizes(() => loadProjectPresets(dir))).toMatchObject({ ok: true, found: true, presets: [] });
+
+		writePresets(dir, paddedPresets(256 * 1024 + 1));
+		const res = withHiddenFileSizes(() => loadProjectPresets(dir));
+		expect(res.ok).toBe(false);
+		if (!res.ok) expect(res.error).toContain("256 KiB");
+	});
+
+	test("a presets file swapped for a symlink after it was checked is still refused", () => {
+		const dir = mkProject();
+		const elsewhere = mkProject();
+		const target = writePresets(elsewhere, JSON.stringify(fileWith({ dev: { layout: paneNode("api") } })));
+		const file = path.join(dir, ".omp", "omp-rex.json");
+		fs.mkdirSync(path.dirname(file));
+		fs.symlinkSync(target, file);
+
+		// The check is shown the regular file the link leads to, as it would be just before the swap.
+		const realLstat = fs.lstatSync as (...args: unknown[]) => fs.Stats;
+		const spy = spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, ...rest: unknown[]) =>
+			String(p) === file ? fs.statSync(p) : realLstat(p, ...rest)) as never);
+		try {
+			expect(loadProjectPresets(dir)).toStrictEqual({
+				ok: false,
+				path: file,
+				error: "presets file must be a regular file, not a symlink",
+			});
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test.skipIf(process.platform === "win32")("a named pipe in place of the presets file is refused without being opened", () => {
+		const dir = mkProject();
+		const file = path.join(dir, ".omp", "omp-rex.json");
+		fs.mkdirSync(path.dirname(file));
+		execFileSync("mkfifo", [file]);
+		expect(loadProjectPresets(dir)).toStrictEqual({
+			ok: false,
+			path: file,
+			error: "The presets file is not a regular file.",
+		});
 	});
 });
 
@@ -922,6 +1058,8 @@ describe("launchLayoutPreset", () => {
 		readonly subscribe?: false | LaunchLayoutPresetDeps["subscribeBlockEvents"];
 		readonly suppress?: false;
 		readonly timers?: false;
+		/** Holds Rex's reply to the window creation until this settles. */
+		readonly createGate?: Promise<void>;
 	}
 
 	interface Harness {
@@ -937,6 +1075,8 @@ describe("launchLayoutPreset", () => {
 		}>;
 		/** How many panes the registry tracked each time `onRegistryChanged` fired. */
 		readonly registryChanges: number[];
+		/** The block IDs of each `onBlocksClosed` call. */
+		readonly closedBlocks: string[][];
 		emit(blockId: string, event: BlockStreamEvent): void;
 		liveListeners(): number;
 	}
@@ -950,6 +1090,7 @@ describe("launchLayoutPreset", () => {
 		const log: string[] = [];
 		const created: Harness["created"] = [];
 		const registryChanges: number[] = [];
+		const closedBlocks: string[][] = [];
 		const listeners = new Map<string, Set<BlockEventListener>>();
 		const captures = new Map<string, number>();
 		const blockIds = options.blockIds ?? Array.from({ length: preset.paneCount }, (_, i) => `block:b${i + 1}`);
@@ -958,6 +1099,7 @@ describe("launchLayoutPreset", () => {
 			createWindowLayout: async (sessionId: string, opts: Harness["created"][number]["opts"], signal?: AbortSignal) => {
 				log.push("create");
 				created.push({ sessionId, opts, signal });
+				if (options.createGate) await options.createGate;
 				return options.create ?? { ok: true, windowId: "window:w1", blockIds };
 			},
 			queryBlockPorts: async (blockId: string) => {
@@ -1001,6 +1143,9 @@ describe("launchLayoutPreset", () => {
 				registryChanges.push(registry.list().length);
 				log.push("registry-changed");
 			},
+			onBlocksClosed: (blockIds) => {
+				closedBlocks.push([...blockIds]);
+			},
 			...(options.timers === false ? {} : { timers }),
 			...(options.suppress === false ? {} : { suppressBlockEvents }),
 			...(options.subscribe === false ? {} : { subscribeBlockEvents: options.subscribe ?? subscribeBlockEvents }),
@@ -1012,6 +1157,7 @@ describe("launchLayoutPreset", () => {
 			log,
 			created,
 			registryChanges,
+			closedBlocks,
 			emit(blockId, event) {
 				for (const listener of [...(listeners.get(blockId) ?? [])]) listener(event);
 			},
@@ -1201,6 +1347,56 @@ describe("launchLayoutPreset", () => {
 		expect(res.warnings[0]).toMatch(/\b4\b.*\b3\b/);
 	});
 
+	test("a launch that is already aborted creates nothing", async () => {
+		const preset = stackPreset();
+		const h = createHarness(preset);
+		const controller = new AbortController();
+		controller.abort();
+		expect(await launch(h, preset, controller.signal)).toEqual({ ok: false, error: "aborted" });
+		expect(h.created).toEqual([]);
+		expect(h.registry.list()).toEqual([]);
+		expect(h.registryChanges).toEqual([]);
+	});
+
+	test("an abort while Rex is creating the window tracks nothing, even when Rex then reports success", async () => {
+		const preset = stackPreset();
+		const gate = Promise.withResolvers<void>();
+		const h = createHarness(preset, { createGate: gate.promise });
+		const controller = new AbortController();
+		const pending = launch(h, preset, controller.signal);
+		await flushAsync();
+		expect(h.created).toHaveLength(1);
+
+		controller.abort();
+		gate.resolve();
+		expect(await pending).toEqual({ ok: false, error: "aborted" });
+		expect(h.registry.list()).toEqual([]);
+		expect(h.registryChanges).toEqual([]);
+		expect(h.log).toEqual(["create"]);
+	});
+
+	test("a block Rex reports as this OMP pane is not tracked, and the other panes keep their own ready checks", async () => {
+		const preset = presetFrom(
+			splitNode(paneNode("api"), splitNode(paneNode("web"), paneNode("db", { ready: { port: 5432 } }))),
+		);
+		const h = createHarness(preset, {
+			blockIds: ["block:b1", "block:self", "block:b3"],
+			ports: (id) => (id === "block:b3" ? [tcp(5432)] : []),
+		});
+		const res = await launchOk(h, preset);
+
+		expect(res.panes.map((pane) => [pane.label, pane.blockId])).toEqual([
+			["api", "block:b1"],
+			["db", "block:b3"],
+		]);
+		expect(h.registry.has("block:self")).toBe(false);
+		expect(res.warnings).toHaveLength(1);
+		expect(res.warnings[0]).toContain('"web"');
+		expect(res.warnings[0]).toContain("block:self");
+		expect(res.summary).toContain(res.warnings[0]!);
+		expect(res.readyChecks).toMatchObject([{ blockId: "block:b3", label: "db", outcome: "port_ready", ok: true }]);
+	});
+
 	describe("ready checks", () => {
 		/** api waits on port 3000 (default 60s); web on a compiled line (90s); logs has no check. */
 		function readyPreset(): LayoutPreset {
@@ -1341,6 +1537,8 @@ describe("launchLayoutPreset", () => {
 			expect(h.registry.has("block:b1")).toBe(false);
 			expect(h.registry.has("block:b2")).toBe(true);
 			expect(h.registryChanges).toEqual([2, 1]);
+			expect(h.closedBlocks).toEqual([["block:b1"]]);
+			expect(res.panes.map((pane) => pane.blockId)).toEqual(["block:b1", "block:b2"]);
 		});
 
 		test("a pane that prints its ready line and then fails is not reported as healthy", async () => {
@@ -1356,6 +1554,8 @@ describe("launchLayoutPreset", () => {
 
 			expect(res.readyChecks).toMatchObject([{ outcome: "pattern_matched", ok: false }]);
 			expect(res.readyChecks[0]!.detail).toContain("2");
+			const line = res.summary.split("\n").find((l) => l.includes("[b1]"));
+			expect(line).toBe('- "web" [b1]: exited (matched /ready/: "server ready"; then exited with code 2)');
 			expect(releases(h)).toEqual(["release:block:b1:true"]);
 		});
 
@@ -1369,6 +1569,37 @@ describe("launchLayoutPreset", () => {
 			const res = await pending;
 			if (!res.ok) throw new Error(res.error);
 			expect(res.readyChecks).toMatchObject([{ outcome: "pattern_matched", ok: true }]);
+			const line = res.summary.split("\n").find((l) => l.includes("[b1]"));
+			expect(line).toBe('- "job" [b1]: ready (matched /done/: "all done"; then exited with code 0)');
+		});
+
+		test("a recorded exit is announced once the checks settle, and the returned panes carry it", async () => {
+			const preset = presetFrom(splitNode(paneNode("api", { ready: { port: 3000 } }), paneNode("logs")));
+			const h = createHarness(preset);
+			const { pending } = await startWaiting(h, preset);
+			expect(h.registryChanges).toEqual([2]);
+
+			h.emit("block:b1", { kind: "child_exited", blockId: "block:b1", exitCode: 3, error: "boom" });
+			const res = await pending;
+			if (!res.ok) throw new Error(res.error);
+
+			// The launch announced two running panes; the exit the check recorded is announced as well.
+			expect(h.registryChanges).toEqual([2, 2]);
+			expect(res.panes.map((pane) => [pane.blockId, pane.state])).toEqual([
+				["block:b1", "exited"],
+				["block:b2", "running"],
+			]);
+			expect(res.panes[0]).toMatchObject({ lastExit: { exitCode: 3, error: "boom" } });
+		});
+
+		test("the listening ports a port check recorded are announced and returned with the pane", async () => {
+			const preset = presetFrom(paneNode("api", { ready: { port: 3000 } }));
+			const h = createHarness(preset, { ports: () => [tcp(3000)] });
+			const res = await launchOk(h, preset);
+
+			expect(res.readyChecks).toMatchObject([{ outcome: "port_ready", ok: true }]);
+			expect(h.registryChanges).toEqual([1, 1]);
+			expect(res.panes[0]!.ports).toEqual([tcp(3000)]);
 		});
 
 		test("aborting ends every check, keeps the panes tracked, and releases the watcher", async () => {

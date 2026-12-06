@@ -2613,7 +2613,7 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			);
 			if (!res.ok) return res;
 			const { block_id: zoomedBlock, zoomed } = res.data;
-			if (typeof zoomedBlock !== "string" || typeof zoomed !== "boolean") {
+			if (typeof zoomedBlock !== "string" || !isValidRexBlock(zoomedBlock) || typeof zoomed !== "boolean") {
 				return { ok: false, error: "invalid_rex_json" };
 			}
 			return { ok: true, blockId: zoomedBlock, zoomed };
@@ -2675,8 +2675,9 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				scope,
 			);
 			if (!res.ok) return res;
-			if (typeof res.data.layer_id !== "string") return { ok: false, error: "invalid_rex_json" };
-			return { ok: true, layerId: res.data.layer_id };
+			const layerId = res.data.layer_id;
+			if (typeof layerId !== "string" || layerId.length === 0) return { ok: false, error: "invalid_rex_json" };
+			return { ok: true, layerId };
 		},
 
 		async moveBlock(
@@ -2792,9 +2793,10 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			const { window_id: windowId, block_ids: blockIds } = res.data;
 			if (
 				typeof windowId !== "string" ||
+				!isValidRexBlock(windowId) ||
 				!Array.isArray(blockIds) ||
 				blockIds.length === 0 ||
-				!blockIds.every((id): id is string => typeof id === "string" && id.length > 0)
+				!blockIds.every((id): id is string => typeof id === "string" && isValidRexBlock(id))
 			) {
 				return { ok: false, error: "invalid_rex_json" };
 			}

@@ -4720,12 +4720,20 @@ describe("rex_pane layout dock and move", () => {
 				},
 			},
 		]);
-		expect(res.details).toMatchObject({ action: "layout", op: "dock", blockId: ALPHA, anchorBlockId: "block:self" });
+		expect(res.details).toMatchObject({
+			action: "layout",
+			op: "dock",
+			blockId: ALPHA,
+			anchorBlockId: "block:self",
+			direction: "horizontal",
+			side: "after",
+			ratio: 50,
+		});
 	});
 
 	test("dock accepts an explicit anchor, direction, side, and ratio", async () => {
 		const h = createLayoutHarness();
-		await h.run({ op: "dock", target: "alpha", anchor: "beta", direction: "vertical", side: "before", ratio: 25 });
+		const res = await h.run({ op: "dock", target: "alpha", anchor: "beta", direction: "vertical", side: "before", ratio: 25 });
 		expect(h.apiCalls[0].payload).toEqual({
 			session_id: "session:s1",
 			block_id: ALPHA,
@@ -4733,6 +4741,15 @@ describe("rex_pane layout dock and move", () => {
 			direction: "vertical",
 			side: "before",
 			ratio: 0.25,
+		});
+		expect(res.details).toMatchObject({
+			action: "layout",
+			op: "dock",
+			blockId: ALPHA,
+			anchorBlockId: BETA,
+			direction: "vertical",
+			side: "before",
+			ratio: 25,
 		});
 	});
 
@@ -4816,6 +4833,15 @@ describe("rex_pane layout dock and move", () => {
 				},
 			},
 		]);
+		expect(res.details).toMatchObject({
+			action: "layout",
+			op: "move",
+			blockId: ALPHA,
+			anchorBlockId: BETA,
+			direction: "vertical",
+			side: "after",
+			ratio: 70,
+		});
 	});
 
 	test("move refuses cross-host, cross-session, and same-pane pairs", async () => {

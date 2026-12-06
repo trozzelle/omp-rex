@@ -1607,6 +1607,11 @@ describe("Rex layout API", () => {
 			JSON.stringify({ zoomed: true }),
 			JSON.stringify({ block_id: 1, zoomed: true }),
 			JSON.stringify({ block_id: "b1", zoomed: "yes" }),
+			JSON.stringify({ block_id: "", zoomed: true }),
+			JSON.stringify({ block_id: "-b1", zoomed: true }),
+			JSON.stringify({ block_id: "b 1", zoomed: true }),
+			JSON.stringify({ block_id: "b\n1", zoomed: true }),
+			JSON.stringify({ block_id: "b".repeat(129), zoomed: true }),
 		]) {
 			const res = await createRexClient({ processPort: okProc(stdout) }).zoomBlock("s1", "b1");
 			expect([stdout, res]).toEqual([stdout, { ok: false, error: "invalid_rex_json" }]);
@@ -1704,7 +1709,7 @@ describe("Rex layout API", () => {
 	});
 
 	test("floatBlock rejects replies without a layer_id", async () => {
-		for (const stdout of ["not json", "{}", JSON.stringify({ layer_id: 3 })]) {
+		for (const stdout of ["not json", "{}", JSON.stringify({ layer_id: 3 }), JSON.stringify({ layer_id: "" })]) {
 			expect(
 				await createRexClient({ processPort: okProc(stdout) }).floatBlock("s1", "b1"),
 			).toEqual({ ok: false, error: "invalid_rex_json" });
@@ -1883,6 +1888,14 @@ describe("Rex layout API", () => {
 			{ window_id: "w1", block_ids: ["b1", ""] },
 			{ window_id: "w1", block_ids: ["b1", 2] },
 			{ window_id: 7, block_ids: ["b1"] },
+			{ window_id: "", block_ids: ["b1"] },
+			{ window_id: "-w1", block_ids: ["b1"] },
+			{ window_id: "w 1", block_ids: ["b1"] },
+			{ window_id: "w1\nx", block_ids: ["b1"] },
+			{ window_id: "w1", block_ids: ["b1", "-b2"] },
+			{ window_id: "w1", block_ids: ["b 2"] },
+			{ window_id: "w1", block_ids: ["b1\u0000"] },
+			{ window_id: "w1", block_ids: ["b".repeat(129)] },
 			{ block_ids: ["b1"] },
 		]) {
 			const stdout = typeof reply === "string" ? reply : JSON.stringify(reply);
@@ -1891,6 +1904,18 @@ describe("Rex layout API", () => {
 			});
 			expect([stdout, res]).toEqual([stdout, { ok: false, error: "invalid_rex_json" }]);
 		}
+	});
+
+	test("createWindowLayout accepts the ID shapes Rex really hands out", async () => {
+		const stdout = JSON.stringify({
+			window_id: "window:01a2-win001",
+			block_ids: ["block:01a23398-93af-7eb1-ab9c-538faaaecde3", "block:01a2-b00002"],
+		});
+		expect(await createRexClient({ processPort: okProc(stdout) }).createWindowLayout("s1", { layout })).toEqual({
+			ok: true,
+			windowId: "window:01a2-win001",
+			blockIds: ["block:01a23398-93af-7eb1-ab9c-538faaaecde3", "block:01a2-b00002"],
+		});
 	});
 
 	test("every layout method prepends -S <server> when scoped and refuses invalid hosts", async () => {

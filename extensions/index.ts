@@ -170,6 +170,8 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		let resolvingSession: Promise<string | null> | null = null;
 		let reconcileGeneration = 0;
 		let reconcileAbort: AbortController | null = null;
+		/** Aborted when the session is reconciled or shut down, so a long command (a layout's ready checks) never acts on the next session. */
+		let commandAbort = new AbortController();
 		/** Persisted remote panes whose host has not been reconciled yet: every snapshot carries them, so none is forgotten while a host is slow to answer. */
 		let unresolvedRemote: readonly PersistedPaneItemV1[] = [];
 		let workspaceTopology: {
@@ -439,6 +441,8 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		async function reconcileSession(ctx: OmpExtensionContext): Promise<void> {
 			const generation = ++reconcileGeneration;
 			reconcileAbort?.abort();
+			commandAbort.abort();
+			commandAbort = new AbortController();
 			const abortController = new AbortController();
 			reconcileAbort = abortController;
 			rememberUi(ctx);
@@ -565,6 +569,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			shutdownAbort.abort();
 			reconcileGeneration++;
 			reconcileAbort?.abort();
+			commandAbort.abort();
 			reconcileAbort = null;
 			rememberUi(ctx);
 			refreshStatusBar();
@@ -668,6 +673,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					watcherStatus: () => watcher.status(),
 					resolveSessionId,
 					getSessionClients: (sessionId) => clientCache.refresh(sessionId, shutdownAbort.signal),
+					signal: commandAbort.signal,
 					onRegistryChanged,
 					onSessionBlocksListed: updateSiblingTopology,
 					onBlocksClosed: pruneSiblingTopology,

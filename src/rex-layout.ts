@@ -307,10 +307,10 @@ function parsePreset(name: string, raw: unknown, projectCwd: string): LayoutPres
 	let windowLabel: string | undefined;
 	if (raw.windowLabel !== undefined) {
 		windowLabel =
-			typeof raw.windowLabel === "string"
+			typeof raw.windowLabel === "string" && !CONTROL_CHARS_RE.test(raw.windowLabel)
 				? sanitizeSingleLine(raw.windowLabel, MAX_PRESET_WINDOW_LABEL_CHARS)
 				: "";
-		if (windowLabel.length === 0) throw error("windowLabel must be a non-empty string.");
+		if (windowLabel.length === 0) throw error("windowLabel must be a non-empty string without control characters.");
 	}
 	const focus = booleanOption(raw.focus, false);
 	if (focus === undefined) throw error("focus must be a boolean.");
@@ -368,33 +368,77 @@ function describeError(err: unknown): string {
 	return sanitizeSingleLine(err instanceof Error ? err.message : String(err), MAX_ERROR_DISPLAY_CHARS);
 }
 
+const PRESETS_SYMLINK_ERROR = "presets file must be a regular file, not a symlink";
+const PRESETS_DIR_SYMLINK_ERROR = "refusing to read presets through a symlink or non-directory .omp path";
+const PRESETS_NOT_FILE_ERROR = "The presets file is not a regular file.";
+const PRESETS_TOO_LARGE_ERROR = `The presets file exceeds ${MAX_PRESETS_FILE_BYTES / 1024} KiB.`;
+
+/** The text of the presets file, or the result `loadProjectPresets` ends with when there is none to read. */
+function readPresetsText(filePath: string): string | LoadProjectPresetsResult {
+	const missing: LoadProjectPresetsResult = { ok: true, found: false, path: filePath, presets: [] };
+	const failure = (error: string): LoadProjectPresetsResult => ({ ok: false, path: filePath, error });
+	const unreadable = (err: unknown): LoadProjectPresetsResult =>
+		failure(`Failed to read the presets file: ${describeError(err)}`);
+
+	try {
+		const dir = fs.lstatSync(path.dirname(filePath));
+		if (dir.isSymbolicLink() || !dir.isDirectory()) return failure(PRESETS_DIR_SYMLINK_ERROR);
+		const file = fs.lstatSync(filePath);
+		if (file.isSymbolicLink()) return failure(PRESETS_SYMLINK_ERROR);
+		if (!file.isFile()) return failure(PRESETS_NOT_FILE_ERROR);
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		return code === "ENOENT" || code === "ENOTDIR" ? missing : unreadable(err);
+	}
+
+	let fd: number;
+	try {
+		// O_NOFOLLOW closes the gap between the checks above and this open; O_NONBLOCK keeps a FIFO put there
+		// in the meantime from blocking the open.
+		const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+		fd = fs.openSync(filePath, flags);
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code === "ELOOP") return failure(PRESETS_SYMLINK_ERROR);
+		return code === "ENOENT" ? missing : unreadable(err);
+	}
+	try {
+		const stat = fs.fstatSync(fd);
+		if (!stat.isFile()) return failure(PRESETS_NOT_FILE_ERROR);
+		if (stat.size > MAX_PRESETS_FILE_BYTES) return failure(PRESETS_TOO_LARGE_ERROR);
+		// Never read past one byte over the limit, whatever the size says: a file under /proc reports 0
+		// bytes, and a file can grow after it was checked.
+		const buf = Buffer.allocUnsafe(MAX_PRESETS_FILE_BYTES + 1);
+		let total = 0;
+		while (total <= MAX_PRESETS_FILE_BYTES) {
+			const read = fs.readSync(fd, buf, total, buf.length - total, null);
+			if (read === 0) break;
+			total += read;
+		}
+		if (total > MAX_PRESETS_FILE_BYTES) return failure(PRESETS_TOO_LARGE_ERROR);
+		return buf.toString("utf8", 0, total);
+	} catch (err) {
+		return unreadable(err);
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
 /**
  * Reads and validates `<projectCwd>/.omp/omp-rex.json`. A missing file is not an error (`found: false`).
- * The file comes from the repository, so only a regular file of at most 256 KiB is read, never a
- * device or oversized file a symlink could point at. Never throws.
+ * The file comes from the repository, so it is read only as a regular file of at most 256 KiB, reached
+ * without following a symlink at `.omp` or at the file (which could point at any file or device on the
+ * machine) and read through the descriptor that was checked. Never throws.
  */
 export function loadProjectPresets(projectCwd: string): LoadProjectPresetsResult {
 	const filePath = resolveProjectPresetsPath(projectCwd);
-	const failure = (error: string): LoadProjectPresetsResult => ({ ok: false, path: filePath, error });
-	let text: string;
-	try {
-		const stat = fs.statSync(filePath);
-		if (!stat.isFile()) return failure("The presets file is not a regular file.");
-		if (stat.size > MAX_PRESETS_FILE_BYTES) {
-			return failure(`The presets file is larger than ${MAX_PRESETS_FILE_BYTES / 1024} KiB.`);
-		}
-		text = fs.readFileSync(filePath, "utf8");
-	} catch (err) {
-		if (err instanceof Error && "code" in err && err.code === "ENOENT") {
-			return { ok: true, found: false, path: filePath, presets: [] };
-		}
-		return failure(`Failed to read the presets file: ${describeError(err)}`);
-	}
+	const text = readPresetsText(filePath);
+	if (typeof text !== "string") return text;
 	let raw: unknown;
 	try {
 		raw = JSON.parse(text);
 	} catch (err) {
-		return failure(`Invalid JSON: ${describeError(err)}`);
+		return { ok: false, path: filePath, error: `Invalid JSON: ${describeError(err)}` };
 	}
 	return parseProjectPresets(raw, projectCwd, filePath);
 }
@@ -510,6 +554,8 @@ export interface LaunchLayoutPresetDeps {
 	>;
 	readonly registry: PaneRegistry;
 	readonly onRegistryChanged: () => void;
+	/** Blocks of the local session that closed while a ready check waited; the closed pane is already dropped from the registry. */
+	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
 	/** Mutes the watcher's exit and close notices for a pane while its ready check reports them itself. */
 	readonly suppressBlockEvents?: (blockId: string, options?: SuppressBlockEventsOptions) => ReleaseBlockSuppression;
 	/** The pane watcher's event tap; without it ready checks fall back to polling. */
@@ -523,7 +569,7 @@ export type LaunchLayoutPresetResult =
 			readonly ok: true;
 			readonly presetName: string;
 			readonly windowId: string;
-			/** Every pane that was tracked, as registered, in layout order. */
+			/** Every pane that was tracked, in layout order, as the registry holds it once the ready checks finished. */
 			readonly panes: readonly PaneEntry[];
 			/** One per pane with a `ready` check, in layout order. */
 			readonly readyChecks: readonly PresetReadyOutcome[];
@@ -595,7 +641,7 @@ function describeReadyOutcome(entry: PaneEntry, ready: PresetReadySpec, result: 
 		case "timed_out":
 			return { ...base, ok: false, detail: `not ready after ${ready.timeoutSeconds}s: ${describeExpectation(ready)}` };
 		case "aborted":
-			return { ...base, ok: false, detail: "check aborted; the pane stays open and tracked" };
+			return { ...base, ok: false, detail: "check aborted; the pane stays open" };
 		default:
 			// Port and pattern waits settle on none of the status or error outcomes.
 			return { ...base, ok: false, detail: `unexpected wait outcome ${result.outcome}` };
@@ -617,9 +663,12 @@ function summarizeLaunch(
 	for (const pane of panes) {
 		const check = readyChecks.find((candidate) => candidate.blockId === pane.blockId);
 		const ref = formatPaneRef(sanitizeSingleLine(pane.label, MAX_PRESET_LABEL_CHARS), pane.blockId);
-		const verdict = check
-			? `: ${check.outcome === "port_ready" || check.outcome === "pattern_matched" ? "ready" : check.outcome} (${check.detail})`
-			: "";
+		let verdict = "";
+		if (check) {
+			// A pane that printed its ready line and then failed matched, but it did not become ready: it exited.
+			const word = check.ok ? "ready" : check.outcome === "pattern_matched" ? "exited" : check.outcome;
+			verdict = `: ${word} (${check.detail})`;
+		}
 		lines.push(`- ${ref}${verdict}`);
 	}
 	for (const warning of warnings) lines.push(`warning: ${warning}`);
@@ -631,6 +680,9 @@ function summarizeLaunch(
  * owned companion pane, and panes with a `ready` check are then awaited in parallel. The panes exist
  * and stay tracked whatever the checks find; a timeout, exit, close, or abort is reported in
  * `readyChecks` rather than failing the launch. Only a failure to create the window is an error.
+ *
+ * An aborted `signal` (the session ended or switched) before or while Rex creates the window tracks
+ * nothing and returns `error: "aborted"`; the registry may already belong to another session by then.
  *
  * This runs the preset's commands. Presets come from the repository, so call it only for a preset the
  * user chose, never automatically or on a model's behalf.
@@ -664,11 +716,14 @@ export async function launchLayoutPreset(
 		checks.push(built.check);
 	}
 
+	if (options.signal?.aborted) return { ok: false, error: "aborted" };
 	const created = await deps.rex.createWindowLayout(
 		options.sessionId,
 		{ windowLabel: preset.windowLabel ?? preset.name, focus: preset.focus, layout: rexLayout },
 		options.signal,
 	);
+	// Panes of a session that ended or switched while Rex worked would land in a registry that is no longer theirs.
+	if (options.signal?.aborted) return { ok: false, error: "aborted" };
 	if (!created.ok) {
 		const reason = sanitizeSingleLine(created.error, MAX_ERROR_DISPLAY_CHARS);
 		return { ok: false, error: `Failed to create the layout for preset ${quoted(preset.name)}: ${reason}` };
@@ -683,11 +738,11 @@ export async function launchLayoutPreset(
 			`Rex reported ${reported} for the ${plural(leaves.length, "pane")} in the preset; only the first ${tracked} ${tracked === 1 ? "is" : "are"} tracked.`,
 		);
 	}
-	const panes: PaneEntry[] = [];
+	const launched: Array<{ readonly pane: PaneEntry; readonly check: ReadyCheck | undefined }> = [];
 	for (let i = 0; i < tracked; i++) {
 		const { label, spec } = leaves[i]!;
-		panes.push(
-			deps.registry.addOwned({
+		try {
+			const pane = deps.registry.addOwned({
 				blockId: created.blockIds[i]!,
 				label,
 				placement: "window",
@@ -695,8 +750,13 @@ export async function launchLayoutPreset(
 				cwd: spec.cwd,
 				wakeOnFail: spec.wakeOnFail,
 				createdAt: timers.nowMs(),
-			}),
-		);
+			});
+			launched.push({ pane, check: checks[i] });
+		} catch (err) {
+			// The registry refuses this OMP pane, which Rex never puts in a window it creates. Skipping it keeps
+			// the window's other panes tracked, each with its own ready check.
+			warnings.push(`pane ${quoted(label)} is not tracked: ${describeError(err)}`);
+		}
 	}
 	deps.onRegistryChanged();
 
@@ -725,11 +785,20 @@ export async function launchLayoutPreset(
 	}
 
 	const pendingChecks: Promise<PresetReadyOutcome>[] = [];
-	panes.forEach((pane, i) => {
-		const check = checks[i];
+	for (const { pane, check } of launched) {
 		if (check) pendingChecks.push(runReadyCheck(pane, check));
-	});
+	}
 	const readyChecks = await Promise.all(pendingChecks);
+
+	// The checks recorded exits and listening ports on the registry without announcing them. Report the panes as
+	// they now stand and refresh the status bar and saved state, unless the session ended: the registry is then
+	// another session's.
+	let panes = launched.map(({ pane }) => pane);
+	if (!options.signal?.aborted) {
+		const current = panes.map((pane) => deps.registry.get(pane.blockId, { host: pane.host }) ?? pane);
+		if (current.some((pane, i) => pane !== panes[i])) deps.onRegistryChanged();
+		panes = current;
+	}
 
 	return {
 		ok: true,

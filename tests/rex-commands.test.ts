@@ -5,6 +5,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import { createPaneRegistry, type PaneRegistry } from "../src/pane-registry.ts";
 import { getRexArgumentCompletions, runRexCommand, type RexCommandResult } from "../src/rex-commands.ts";
+import type { BlockEventListener, BlockStreamEvent } from "../src/pane-watcher.ts";
 import { formatPresetsList, loadProjectPresets, type LayoutPreset } from "../src/rex-layout.ts";
 import type { ForwardManager, ManagedForward, StartForwardOpenOptions } from "../src/rex-forwards.ts";
 import { writeOmpLuaFile } from "../src/rex-lua.ts";
@@ -3196,22 +3197,35 @@ describe("/rex layout", () => {
 	function setup(
 		options: {
 			readonly create?: unknown;
+			/** Holds Rex's reply to the window creation until this settles. */
+			readonly createGate?: Promise<void>;
 			readonly ports?: (blockId: string) => ReadonlyArray<{ address: string; port: number; protocol: string }>;
 			readonly capture?: (blockId: string) => string;
 			readonly blockIds?: readonly string[];
 		} = {},
 	) {
-		const created: Array<{ sessionId: string; opts: { windowLabel?: string; focus?: boolean; layout: unknown } }> = [];
+		const created: Array<{
+			sessionId: string;
+			opts: { windowLabel?: string; focus?: boolean; layout: unknown };
+			signal?: AbortSignal;
+		}> = [];
 		const timers: FakeTimer[] = [];
 		const suppressed: string[] = [];
 		const subscribed: string[] = [];
+		const listeners = new Map<string, BlockEventListener>();
+		const closedBlocks: string[][] = [];
 		const registry = createPaneRegistry("block:self");
 		let registryChanges = 0;
 		const base = createRexClient({ processPort: createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout: "" }) }) });
 		const rex = {
 			...base,
-			createWindowLayout: async (sessionId: string, opts: { windowLabel?: string; focus?: boolean; layout: unknown }) => {
-				created.push({ sessionId, opts });
+			createWindowLayout: async (
+				sessionId: string,
+				opts: { windowLabel?: string; focus?: boolean; layout: unknown },
+				signal?: AbortSignal,
+			) => {
+				created.push({ sessionId, opts, signal });
+				if (options.createGate) await options.createGate;
 				return options.create ?? { ok: true, windowId: "window:w1", blockIds: options.blockIds ?? ["block:b1", "block:b2"] };
 			},
 			queryBlockPorts: async (blockId: string) => ({ ok: true, ports: options.ports?.(blockId) ?? [] }),
@@ -3225,6 +3239,9 @@ describe("/rex layout", () => {
 			onRegistryChanged: () => {
 				registryChanges++;
 			},
+			onBlocksClosed: (blockIds: readonly string[]) => {
+				closedBlocks.push([...blockIds]);
+			},
 			setTimer: (fn: () => void, delayMs: number) => {
 				timers.push({ fn, delayMs, cleared: false });
 				return timers.length - 1;
@@ -3237,9 +3254,12 @@ describe("/rex layout", () => {
 				suppressed.push(blockId);
 				return () => {};
 			},
-			subscribeBlockEvents: (blockId: string) => {
+			subscribeBlockEvents: (blockId: string, listener: BlockEventListener) => {
 				subscribed.push(blockId);
-				return () => {};
+				listeners.set(blockId, listener);
+				return () => {
+					listeners.delete(blockId);
+				};
 			},
 		};
 		return {
@@ -3249,7 +3269,11 @@ describe("/rex layout", () => {
 			timers,
 			suppressed,
 			subscribed,
+			closedBlocks,
 			registryChanges: () => registryChanges,
+			emit(blockId: string, event: BlockStreamEvent) {
+				listeners.get(blockId)?.(event);
+			},
 			fire(delayMs: number) {
 				const timer = timers.find((t) => !t.cleared && t.delayMs === delayMs);
 				if (!timer) throw new Error(`no pending ${delayMs}ms timer`);
@@ -3511,5 +3535,135 @@ describe("/rex layout", () => {
 		const { deps } = setup();
 		const res = await runRexCommand("bogus", deps);
 		expect(res.message).toContain("layout [list | <preset>]");
+	});
+
+	test("a bare /rex layout outside a Rex pane says so without ever opening the picker", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const picker = recordingSelect((options) => options[0]);
+		expect(await runRexCommand("layout", { ...h.deps, cwd: dir, rexBlock: null, select: picker.select })).toEqual({
+			level: "warning",
+			message: "Not running inside a Rex pane (REX_BLOCK unset).",
+		});
+		expect(picker.calls).toEqual([]);
+		expect(h.created).toEqual([]);
+
+		// Listing needs no Rex pane, with or without a picker.
+		const listed = await runRexCommand("layout list", { ...h.deps, cwd: dir, rexBlock: null, select: picker.select });
+		expect(listed.message).toContain("Layout presets in");
+		expect(picker.calls).toEqual([]);
+	});
+
+	test("the session's abort signal reaches the Rex window creation", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup({ blockIds: ["block:b1"] });
+		const controller = new AbortController();
+		await runRexCommand("layout shell", { ...h.deps, cwd: dir, signal: controller.signal });
+		expect(h.created).toHaveLength(1);
+		expect(h.created[0]!.signal).toBe(controller.signal);
+	});
+
+	test("a launch whose session already ended creates nothing", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const controller = new AbortController();
+		controller.abort();
+		expect(await runRexCommand("layout dev", { ...h.deps, cwd: dir, signal: controller.signal })).toEqual({
+			level: "warning",
+			message: "Layout launch cancelled.",
+		});
+		expect(h.created).toEqual([]);
+		expect(h.registry.list()).toEqual([]);
+	});
+
+	test("a session that ends while the picker is open launches nothing", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const controller = new AbortController();
+		const picker = recordingSelect((options) => {
+			controller.abort();
+			return options.find((o) => o.startsWith("shell"));
+		});
+		let lookups = 0;
+		const resolveSessionId = async () => {
+			lookups++;
+			return "session:s1";
+		};
+		const res = await runRexCommand("layout", {
+			...h.deps,
+			cwd: dir,
+			select: picker.select,
+			resolveSessionId,
+			signal: controller.signal,
+		});
+		expect(res).toEqual({ level: "warning", message: "Layout launch cancelled." });
+		expect(picker.calls).toHaveLength(1);
+		// The Rex session is not even looked up for a launch that is already over.
+		expect(lookups).toBe(0);
+		expect(h.created).toEqual([]);
+	});
+
+	test("a session that ends while the Rex session is being resolved launches nothing, and is not reported as a missing session", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const controller = new AbortController();
+		const resolveSessionId = async () => {
+			controller.abort();
+			return null;
+		};
+		const res = await runRexCommand("layout dev", {
+			...h.deps,
+			cwd: dir,
+			resolveSessionId,
+			signal: controller.signal,
+		});
+		expect(res).toEqual({ level: "warning", message: "Layout launch cancelled." });
+		expect(h.created).toEqual([]);
+	});
+
+	test("a session that ends while Rex creates the window tracks none of its panes", async () => {
+		const dir = project(DEV_FILE);
+		const gate = Promise.withResolvers<void>();
+		const h = setup({ createGate: gate.promise });
+		const controller = new AbortController();
+		const pending = runRexCommand("layout dev", { ...h.deps, cwd: dir, signal: controller.signal });
+		await flushAsync();
+		expect(h.created).toHaveLength(1);
+
+		controller.abort();
+		gate.resolve();
+		expect(await pending).toEqual({ level: "warning", message: "Layout launch cancelled." });
+		expect(h.registry.list()).toEqual([]);
+		expect(h.registryChanges()).toBe(0);
+	});
+
+	test("a session that ends during a ready check ends the wait at once and clears its timer", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const controller = new AbortController();
+		const pending = runRexCommand("layout dev", { ...h.deps, cwd: dir, signal: controller.signal });
+		await flushAsync();
+		expect(h.timers.some((t) => !t.cleared && t.delayMs === 45_000)).toBe(true);
+
+		controller.abort();
+		const res = await pending;
+		expect(res.level).toBe("warning");
+		expect(res.message).toContain('"api" [b1]: aborted');
+		expect(h.timers.filter((t) => !t.cleared)).toEqual([]);
+		expect(h.subscribed.length).toBeGreaterThan(0);
+	});
+
+	test("a pane that closes during its ready check is reported to the caller as a closed block", async () => {
+		const dir = project(DEV_FILE);
+		const h = setup();
+		const pending = runRexCommand("layout dev", { ...h.deps, cwd: dir });
+		await flushAsync();
+		h.emit("block:b1", { kind: "block_closed", blockId: "block:b1" });
+		const res = await pending;
+
+		expect(res.level).toBe("warning");
+		expect(res.message).toContain('"api" [b1]: closed (pane closed before it was ready)');
+		expect(h.closedBlocks).toEqual([["block:b1"]]);
+		expect(h.registry.list().map((p) => p.blockId)).toEqual(["block:b2"]);
 	});
 });

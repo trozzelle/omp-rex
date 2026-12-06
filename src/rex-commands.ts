@@ -111,6 +111,8 @@ export interface RexCommandDeps {
 	readonly suppressBlockEvents?: (blockId: string, options?: SuppressBlockEventsOptions) => ReleaseBlockSuppression;
 	/** Where `.omp/omp-rex.json` is looked up for `/rex layout`; defaults to the process's working directory. */
 	readonly cwd?: string;
+	/** Aborted when the OMP session ends or switches: `/rex layout` then creates no window and abandons its ready checks. */
+	readonly signal?: AbortSignal;
 	/** The pane watcher's event tap and status sink, so a preset's ready checks follow panes like the watcher does. */
 	readonly subscribeBlockEvents?: (
 		blockId: string,
@@ -190,6 +192,7 @@ const MAX_ERROR_CHARS = 300;
 const MAX_HOST_CHARS = 64;
 const MAX_PANE_LABEL_CHARS = 64;
 const CANCELLED: RexCommandResult = { level: "info", message: "Cancelled." };
+const LAYOUT_CANCELLED: RexCommandResult = { level: "warning", message: "Layout launch cancelled." };
 type SelectFn = NonNullable<RexCommandDeps["select"]>;
 function completeExclusiveOptions(
 	candidates: readonly string[],
@@ -1535,6 +1538,10 @@ async function handleLayout(tokens: readonly string[], deps: RexCommandDeps): Pr
 	if (arg?.toLowerCase() === "list" || (arg === undefined && !deps.select)) {
 		return { level: "info", message: formatPresetsList(loaded.presets, loaded.path) };
 	}
+	// Only a pane of Rex can launch a window, so anyone outside one hears so before a picker is offered.
+	if (!deps.rexBlock) {
+		return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
+	}
 
 	let preset: LayoutPreset | undefined;
 	if (arg === undefined) {
@@ -1549,10 +1556,10 @@ async function handleLayout(tokens: readonly string[], deps: RexCommandDeps): Pr
 		preset = found;
 	}
 
-	if (!deps.rexBlock) {
-		return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
-	}
+	// A session that ended or switched while the picker was open or the Rex session was being resolved launches nothing.
+	if (deps.signal?.aborted) return LAYOUT_CANCELLED;
 	const sessionId = await deps.resolveSessionId();
+	if (deps.signal?.aborted) return LAYOUT_CANCELLED;
 	if (!sessionId) return { level: "error", message: "Could not resolve current Rex session." };
 	const { createWindowLayout, waitBlock, captureBlock } = deps.rex;
 	if (!createWindowLayout || !waitBlock || !captureBlock) {
@@ -1571,6 +1578,7 @@ async function handleLayout(tokens: readonly string[], deps: RexCommandDeps): Pr
 			},
 			registry: deps.registry,
 			onRegistryChanged: deps.onRegistryChanged,
+			onBlocksClosed: deps.onBlocksClosed,
 			suppressBlockEvents: deps.suppressBlockEvents,
 			subscribeBlockEvents: deps.subscribeBlockEvents,
 			recordProbedStatus: deps.recordProbedStatus,
@@ -1581,9 +1589,10 @@ async function handleLayout(tokens: readonly string[], deps: RexCommandDeps): Pr
 			},
 		},
 		preset,
-		{ sessionId },
+		{ sessionId, signal: deps.signal },
 	);
 	if (!launched.ok) {
+		if (deps.signal?.aborted) return LAYOUT_CANCELLED;
 		return {
 			level: "error",
 			message: `Failed to launch layout preset ${display(preset.name, MAX_PRESET_NAME_CHARS)}: ${display(launched.error)}`,

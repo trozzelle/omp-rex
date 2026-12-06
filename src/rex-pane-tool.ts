@@ -1379,22 +1379,19 @@ async function handleLayout(
 			const pair = await resolvePair(op === "dock");
 			if (!pair.ok) return pair.result;
 			const { target, anchor } = pair;
-			const placement = {
-				direction: direction ?? "horizontal",
-				side: side ?? "after",
-				ratio: (ratioPercent ?? DEFAULT_LAYOUT_RATIO_PERCENT) / 100,
-			};
+			const placement = { direction: direction ?? "horizontal", side: side ?? "after" };
+			const percent = ratioPercent ?? DEFAULT_LAYOUT_RATIO_PERCENT;
 			const res = await deps.rex.moveBlock(
 				target.sessionId,
-				{ blockId: target.blockId, anchorBlockId: anchor.blockId, ...placement },
+				{ blockId: target.blockId, anchorBlockId: anchor.blockId, ...placement, ratio: percent / 100 },
 				signal,
 				paneServerScope(target),
 			);
 			if (!res.ok) return failed(target, res.error);
 			recordLayoutParked(deps, target, false);
 			return okResult(
-				`${op === "dock" ? "Docked" : "Moved"} ${layoutBlockRef(target)} ${placement.side} ${layoutBlockRef(anchor)} (${placement.direction}, ${Math.round(placement.ratio * 100)}%).`,
-				layoutDetails(op, target, { anchorBlockId: anchor.blockId, ...placement }),
+				`${op === "dock" ? "Docked" : "Moved"} ${layoutBlockRef(target)} ${placement.side} ${layoutBlockRef(anchor)} (${placement.direction}, ${percent}%).`,
+				layoutDetails(op, target, { anchorBlockId: anchor.blockId, ...placement, ratio: percent }),
 			);
 		}
 		case "swap": {

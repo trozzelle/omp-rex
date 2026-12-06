@@ -157,8 +157,9 @@ Run `/rex panes` to see tracked panes and untracked sibling terminal blocks in y
 
 - **Layout:** a tree of `split` (`direction`, optional `ratio` `0.1..0.9`, `before`, `after`) and `pane` nodes, at most 8 levels deep, 16 panes, and 32 presets. Panes are created in `before`-then-`after` order in one Rex window, so the window appears whole or not at all.
 - **Panes:** `label` (required), optional `command` (an argv array, never a shell string), `cwd` (relative to the project directory), `shell` (`login` default, `interactive`, or `none`, which needs a `command`), `keepOpen` (default `true`), `wakeOnFail`, and `ready`. Every pane is tracked as an owned companion pane.
+- **The file:** `.omp/omp-rex.json` is read only as a regular file of at most 256 KiB, and is refused when it or the `.omp` directory is a symlink. A preset's `windowLabel` must be plain text: control characters are rejected rather than cleaned.
 - **Ready checks:** `ready` takes either a `port` (waits until it listens) or a `pattern` (waits until the pane prints a matching line; `ignoreCase` optional), never both, and waits up to `timeoutSeconds` (default 60). Checks run side by side. A pane that is not ready in time, exits, or closes is reported and stays open and tracked; the command result is then a warning.
-- **Commands:** `/rex layout` opens a picker over the presets in the OMP UI (without the UI it lists them), `/rex layout list` lists them, and `/rex layout <name>` launches one. Names match exactly first, then without case when that is unambiguous. Tab completion offers `list` and the preset names.
+- **Commands:** `/rex layout` opens a picker over the presets in the OMP UI (without the UI it lists them), `/rex layout list` lists them, and `/rex layout <name>` launches one. Names match exactly first, then without case when that is unambiguous. Tab completion offers `list` and the preset names. Switching or ending the OMP session cancels a launch that is still running: its ready checks stop (panes already created stay open), and a window Rex finishes creating afterwards is not tracked in the new session.
 
 ## Commands
 
