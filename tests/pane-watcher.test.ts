@@ -2445,6 +2445,97 @@ describe("PaneWatcher multi-host streams", () => {
 		});
 	});
 
+	describe("notification toast cooldown", () => {
+		const SHARED = "block:01a2-dup888";
+		const local = { host: undefined } as const;
+		const notificationLine = (body: string): string =>
+			blockEventLine(SHARED, "desktop_notification", { title: "Build", body });
+
+		test("is kept per host: a duplicate block ID on a remote host toasts independently of the local pane", () => {
+			const h = setup();
+			h.addLocal(SHARED);
+			h.addRemote(SHARED);
+			h.watcher.setSessionId(LOCAL_SESSION);
+
+			h.stream().emitLine(notificationLine("local one"));
+			expect(h.notifications).toHaveLength(1);
+			h.stream(HOST).emitLine(notificationLine("remote one"));
+			expect(h.notifications).toHaveLength(2);
+
+			// Within the cooldown each pane stays quiet, though both are still recorded.
+			h.stream().emitLine(notificationLine("local two"));
+			h.stream(HOST).emitLine(notificationLine("remote two"));
+			expect(h.notifications).toHaveLength(2);
+			expect(h.registry.get(SHARED, local)?.unreadEvents).toHaveLength(2);
+			expect(h.registry.get(SHARED, { host: HOST })?.unreadEvents).toHaveLength(2);
+			h.watcher.stop();
+		});
+
+		test("a new local session restarts only the local cooldown, and resetting everything restarts the remote one too", () => {
+			const h = setup();
+			h.addLocal(SHARED);
+			h.addRemote(SHARED);
+			h.watcher.setSessionId(LOCAL_SESSION);
+			h.stream().emitLine(notificationLine("local one"));
+			h.stream(HOST).emitLine(notificationLine("remote one"));
+			expect(h.notifications).toHaveLength(2);
+
+			h.watcher.setSessionId("session:s2");
+			h.stream().emitLine(notificationLine("local two"));
+			h.stream(HOST).emitLine(notificationLine("remote two"));
+			expect(h.notifications.map((n) => n.msg.split(": ").at(-1))).toEqual([
+				"Build — local one",
+				"Build — remote one",
+				"Build — local two",
+			]);
+
+			h.watcher.resetSession();
+			h.watcher.sync();
+			h.stream().emitLine(notificationLine("local three"));
+			h.stream(HOST).emitLine(notificationLine("remote three"));
+			expect(h.notifications).toHaveLength(5);
+			h.watcher.stop();
+		});
+
+		test("is forgotten for a pane that vanished while its stream was disconnected", async () => {
+			const h = setup();
+			h.addLocal(SHARED);
+			h.watcher.setSessionId(LOCAL_SESSION);
+			h.stream().emitLine(notificationLine("before"));
+			expect(h.notifications).toHaveLength(1);
+
+			// The block is gone from the server's listing when the stream reconnects.
+			h.listed.local = [];
+			h.stream().emitClose(1);
+			h.timers[0]!.fn();
+			await flushAsync();
+			expect(h.registry.has(SHARED, local)).toBe(false);
+
+			// The same ID shows up again later as a new pane: it must not inherit the old cooldown.
+			h.addLocal(SHARED);
+			h.watcher.sync();
+			h.stream().emitLine(notificationLine("after"));
+			expect(h.notifications).toHaveLength(2);
+			h.watcher.stop();
+		});
+
+		test("survives a reconnect that finds the pane still listed", async () => {
+			const h = setup();
+			h.addLocal(SHARED);
+			h.listed.local = [SHARED];
+			h.watcher.setSessionId(LOCAL_SESSION);
+			h.stream().emitLine(notificationLine("before"));
+
+			h.stream().emitClose(1);
+			h.timers[0]!.fn();
+			await flushAsync();
+			expect(h.registry.get(SHARED, local)?.state).toBe("running");
+			h.stream().emitLine(notificationLine("after"));
+			expect(h.notifications).toHaveLength(1);
+			h.watcher.stop();
+		});
+	});
+
 	describe("host spellings", () => {
 		test("spellings of a host that differ only in case share one stream and one set of panes", () => {
 			const h = setup();
@@ -2641,6 +2732,21 @@ describe("PaneWatcher terminal events", () => {
 		expect(h.registry.get("block:o1")?.unreadEvents).toEqual([]);
 		expect(h.notifications).toEqual([]);
 		expect(h.wakes).toEqual([]);
+		h.watcher.stop();
+	});
+
+	test("a progress_report arriving after the exit does not resurrect progress on the exited pane", () => {
+		const h = setup();
+		h.local().emitLine(blockEventLine("block:o1", "progress_report", { state: "set", progress: 10 }));
+		expect(h.registry.get("block:o1")?.progress).toEqual({ state: "set", progress: 10 });
+		h.local().emitLine(blockEventLine("block:o1", "child_exited", { exit_code: 0 }));
+		expect(h.registry.get("block:o1")).toMatchObject({ state: "exited", progress: null });
+
+		const changesAfterExit = h.stateChanges();
+		h.local().emitLine(blockEventLine("block:o1", "progress_report", { state: "set", progress: 90 }));
+		h.local().emitLine(blockEventLine("block:o1", "progress_report", { state: "indeterminate" }));
+		expect(h.registry.get("block:o1")?.progress ?? null).toBeNull();
+		expect(h.stateChanges()).toBe(changesAfterExit);
 		h.watcher.stop();
 	});
 

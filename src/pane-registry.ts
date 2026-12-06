@@ -1,6 +1,7 @@
 import { isValidPaneSpawnPlacement, type PaneSpawnPlacement } from "./config.ts";
 import {
 	REX_TERMINAL_CREATOR,
+	MAX_TERMINAL_PWD_CHARS,
 	asRecord,
 	isValidRexBlock,
 	isValidRexHost,
@@ -18,6 +19,8 @@ import {
 import { describeProgramStatus, formatProgramState, normalizeProgramState } from "./program-status.ts";
 import type { PaneReadCursor } from "./pane-output.ts";
 import { sanitizeSingleLine } from "./text.ts";
+
+const PWD_CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/;
 
 export const PANES_ENTRY_TYPE = "omp-rex:panes";
 const MAX_UNREAD_EVENTS_PER_PANE = 10;
@@ -713,7 +716,14 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 
 		hydrateExit(blockId: string, exit: PaneExitInfo, scope?: PaneHostScope): void {
 			const prev = find(blockId, scope);
-			if (!prev || prev.state === "exited") return;
+			if (!prev) return;
+			if (prev.state === "exited") {
+				// A late progress/status report can land after the exit was recorded; the exit still clears it.
+				if (prev.progress != null || prev.programStatus != null) {
+					replace(prev, { ...prev, programStatus: null, progress: null });
+				}
+				return;
+			}
 			replace(prev, {
 				...prev,
 				state: "exited",
@@ -788,6 +798,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		},
 
 		recordPwd(blockId: string, pwd: string, scope?: PaneHostScope): boolean {
+			if (pwd.length === 0 || pwd.length > MAX_TERMINAL_PWD_CHARS || PWD_CONTROL_CHARS_RE.test(pwd)) return false;
 			const prev = find(blockId, scope);
 			if (!prev || prev.cwd === pwd) return false;
 			replace(prev, { ...prev, cwd: pwd });
@@ -807,6 +818,8 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 		recordProgress(blockId: string, report: RexTerminalProgress, scope?: PaneHostScope): boolean {
 			const prev = find(blockId, scope);
 			if (!prev) return false;
+			// An exited pane has no live program left to report progress.
+			if (prev.state === "exited" && report.state !== "remove") return false;
 			if (report.state === "remove") {
 				if (!prev.progress) return false;
 				replace(prev, { ...prev, progress: null });

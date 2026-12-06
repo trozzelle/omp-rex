@@ -145,18 +145,25 @@ export function createSessionClientCache(
 	const ttlMs = options.ttlMs ?? DEFAULT_CLIENT_CACHE_TTL_MS;
 	const nowMs = options.nowMs ?? Date.now;
 	let entry: { sessionId: string; summary: SessionClientSummary; fetchedAt: number } | null = null;
-	let generation = 0;
+	// `nextSeq` orders refreshes by start; a result is applied only if no newer refresh has applied and no clear() happened since.
+	let nextSeq = 0;
+	let appliedSeq = 0;
 
 	async function refresh(
 		sessionId: string,
 		signal?: AbortSignal,
 	): Promise<SessionClientSummary | null> {
-		const startedIn = generation;
+		const seq = ++nextSeq;
 		const res = await rex.listClients({ sessionId }, signal);
-		if (!res.ok || signal?.aborted || startedIn !== generation) return null;
-		const summary = classifySessionClients(res.clients);
-		entry = { sessionId, summary, fetchedAt: nowMs() };
-		return summary;
+		if (!res.ok || signal?.aborted) return null;
+		if (seq > appliedSeq) {
+			const summary = classifySessionClients(res.clients);
+			appliedSeq = seq;
+			entry = { sessionId, summary, fetchedAt: nowMs() };
+			return summary;
+		}
+		// Cleared or superseded by a newer refresh: keep the newer snapshot.
+		return entry && entry.sessionId === sessionId ? entry.summary : null;
 	}
 
 	return {
@@ -169,7 +176,7 @@ export function createSessionClientCache(
 			return refresh(sessionId, signal);
 		},
 		clear() {
-			generation++;
+			appliedSeq = nextSeq;
 			entry = null;
 		},
 	};

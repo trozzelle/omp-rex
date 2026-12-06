@@ -394,6 +394,29 @@ describe("buildServerFocusPickerItems", () => {
 		expect(items[1].label).toContain("working");
 	});
 
+	test("names the child that drives the urgency when the root status is calmer", () => {
+		const [driven, rootDriven, unmatched] = buildServerFocusPickerItems(
+			[
+				agent("block:aaa111", "blocked", {}, {
+					status: { state: "working" },
+					children: [
+						{ id: "c1", state: "idle" },
+						{ id: "c2", state: "blocked", kind: "permission" },
+						{ id: "c3", state: "blocked", kind: "input" },
+					],
+				}),
+				agent("block:bbb222", "blocked", { kind: "permission" }, {
+					children: [{ id: "c1", state: "idle" }],
+				}),
+				agent("block:ccc333", "error", {}, { status: { state: "idle" } }),
+			],
+			[],
+		);
+		expect(driven.label).toBe("aaa111 [aaa111] (working, agent, child blocked(permission), session main)");
+		expect(rootDriven.label).not.toContain("child");
+		expect(unmatched.label).toContain("idle, agent, child error");
+	});
+
 	test("dedupes repeated agents and keeps labels unique", () => {
 		const items = buildServerFocusPickerItems(
 			[

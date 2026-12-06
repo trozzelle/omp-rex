@@ -1447,23 +1447,28 @@ const CLIENT_LIFECYCLE_EVENTS: readonly unknown[] = [
 	"client_connection_changed",
 ];
 
+/** Longest working directory (raw report or decoded path) a terminal may report. */
+export const MAX_TERMINAL_PWD_CHARS = 4096;
+
 /**
  * A working directory reported by the terminal (OSC 7 `file://` URL or a plain path) as a filesystem
  * path, or null when it is empty, carries control characters, or is not a decodable file URL.
  */
 export function normalizeTerminalPwd(raw: string): string | null {
-	if (raw.length === 0 || CONTROL_CHARS_RE.test(raw)) return null;
+	if (raw.length === 0 || raw.length > MAX_TERMINAL_PWD_CHARS || CONTROL_CHARS_RE.test(raw)) return null;
 	if (!/^file:\/\//i.test(raw)) return raw;
 	let decoded: string;
 	try {
 		const url = new URL(raw);
-		if (url.protocol !== "file:") return null;
+		if (url.protocol !== "file:" || url.search.length > 0 || url.hash.length > 0) return null;
 		decoded = decodeURIComponent(url.pathname);
 	} catch {
 		return null;
 	}
 	if (/^\/[A-Za-z]:(?:\/|$)/.test(decoded)) decoded = decoded.slice(1);
-	return decoded.length === 0 || CONTROL_CHARS_RE.test(decoded) ? null : decoded;
+	return decoded.length === 0 || decoded.length > MAX_TERMINAL_PWD_CHARS || CONTROL_CHARS_RE.test(decoded)
+		? null
+		: decoded;
 }
 
 export function parseSessionEventLine(line: string): RexSessionEvent | null {

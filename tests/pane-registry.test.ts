@@ -17,7 +17,7 @@ import {
 	type PersistedPanesEntryV1,
 	type WorkerMode,
 } from "../src/pane-registry.ts";
-import { REX_TERMINAL_CREATOR, createRexClient, type RexBlockInfo } from "../src/rex.ts";
+import { MAX_TERMINAL_PWD_CHARS, REX_TERMINAL_CREATOR, createRexClient, type RexBlockInfo } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter } from "./adapters.ts";
 
 describe("PaneRegistry", () => {
@@ -1619,6 +1619,42 @@ describe("PaneRegistry terminal state", () => {
 		expect(reg.recordProgress("block:o1", { state: "remove" })).toBe(false);
 		expect(reg.get("block:o1")?.unreadEvents).toEqual([]);
 		expect(reg.recordProgress("block:missing", { state: "pause" })).toBe(false);
+	});
+
+	test("recordProgress ignores late reports on an exited pane", () => {
+		const reg = setup();
+		reg.recordExit("block:o1", { exitCode: 0, at: 5 });
+		expect(reg.recordProgress("block:o1", { state: "set", progress: 50 })).toBe(false);
+		expect(reg.recordProgress("block:o1", { state: "indeterminate" })).toBe(false);
+		expect(reg.get("block:o1")?.progress ?? null).toBeNull();
+		expect(reg.recordProgress("block:o1", { state: "remove" })).toBe(false);
+	});
+
+	test("hydrateExit on an already exited pane still clears a late progress and program status", () => {
+		const reg = setup();
+		reg.recordExit("block:o1", { exitCode: 0, at: 5 });
+		// A late status write (not guarded by exit) lands on the exited pane before the exit is rehydrated.
+		reg.recordProgramStatus("block:o1", { state: "working" }, 6);
+		expect(reg.get("block:o1")?.programStatus).not.toBeNull();
+		reg.hydrateExit("block:o1", { exitCode: 0, at: 7 });
+		const entry = reg.get("block:o1");
+		expect(entry?.state).toBe("exited");
+		expect(entry?.programStatus ?? null).toBeNull();
+		expect(entry?.progress ?? null).toBeNull();
+		expect(entry?.lastExit).toEqual({ exitCode: 0, at: 5 });
+	});
+
+	test("recordPwd rejects empty, control-character, and oversized values", () => {
+		const reg = setup();
+		expect(reg.recordPwd("block:o1", "/work/app")).toBe(true);
+		expect(reg.recordPwd("block:o1", "")).toBe(false);
+		expect(reg.recordPwd("block:o1", "/work/a\u001bb")).toBe(false);
+		expect(reg.recordPwd("block:o1", "/work/a\nb")).toBe(false);
+		expect(reg.recordPwd("block:o1", `/${"x".repeat(MAX_TERMINAL_PWD_CHARS)}`)).toBe(false);
+		expect(reg.get("block:o1")?.cwd).toBe("/work/app");
+		const longest = `/${"x".repeat(MAX_TERMINAL_PWD_CHARS - 1)}`;
+		expect(reg.recordPwd("block:o1", longest)).toBe(true);
+		expect(reg.get("block:o1")?.cwd).toBe(longest);
 	});
 
 	test("recordBell appends one unread bell event", () => {

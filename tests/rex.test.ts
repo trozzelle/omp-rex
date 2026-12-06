@@ -10,6 +10,7 @@ import {
 	isValidRexBlock,
 	isValidRexHost,
 	normalizeRexHost,
+	MAX_TERMINAL_PWD_CHARS,
 	normalizeTerminalPwd,
 	parseListeningPorts,
 	parseResumeRecords,
@@ -1436,8 +1437,18 @@ describe("normalizeTerminalPwd", () => {
 		expect(normalizeTerminalPwd("file://host/")).toBe("/");
 	});
 
+	test("a report longer than the bound is rejected, one at the bound is kept", () => {
+		expect(normalizeTerminalPwd(`/${"x".repeat(MAX_TERMINAL_PWD_CHARS)}`)).toBeNull();
+		expect(normalizeTerminalPwd(`file:///${"x".repeat(MAX_TERMINAL_PWD_CHARS)}`)).toBeNull();
+		const atBound = `/${"x".repeat(MAX_TERMINAL_PWD_CHARS - 1)}`;
+		expect(normalizeTerminalPwd(atBound)).toBe(atBound);
+	});
+
 	test("a malformed file URL is rejected", () => {
 		expect(normalizeTerminalPwd("file://[bad")).toBeNull();
+		expect(normalizeTerminalPwd("file:///tmp/a?x=1")).toBeNull();
+		expect(normalizeTerminalPwd("file:///tmp/a#frag")).toBeNull();
+		expect(normalizeTerminalPwd("file:///tmp/a%3Fb%23c")).toBe("/tmp/a?b#c");
 	});
 });
 

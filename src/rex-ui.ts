@@ -274,6 +274,10 @@ function agentLabel(agent: AgentRadarEntry): string {
 		sanitizeSingleLine(agent.status.app ?? agent.status.owner?.name ?? "agent", 32) || "agent";
 	const name = displayLabel(agent.label, agent.blockId);
 	const meta: string[] = [state, app];
+	if (normalizeProgramState(agent.status.state) !== agent.state) {
+		const urgentChild = (agent.children ?? []).find((c) => normalizeProgramState(c.state) === agent.state);
+		meta.push(`child ${urgentChild ? formatProgramState(urgentChild) : agent.state}`);
+	}
 	const session = sanitizeSingleLine(agent.sessionLabel, 40);
 	if (session) meta.push(`session ${session}`);
 	const detail = formatStatusDetail(agent.status);

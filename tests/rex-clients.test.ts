@@ -320,6 +320,78 @@ describe("createSessionClientCache", () => {
 		expect(seen).toBe(controller.signal);
 	});
 
+	test("an earlier slow refresh resolving after a later fast one does not overwrite the newer snapshot", async () => {
+		const slowGate = Promise.withResolvers<void>();
+		let n = 0;
+		const { rex } = stubRex(async () => {
+			const call = ++n;
+			if (call === 1) {
+				await slowGate.promise;
+				return okClients(client("old", { platform: "macos" }));
+			}
+			return okClients(client("new", { platform: "macos" }));
+		});
+		const cache = createSessionClientCache(rex, { nowMs: () => 0 });
+		const slow = cache.refresh("s1");
+		const fast = await cache.refresh("s1");
+		expect(fast?.interactiveApps[0]?.clientId).toBe("new");
+		slowGate.resolve();
+		const slowResult = await slow;
+		expect(slowResult).toBe(fast!);
+		expect(cache.getCached("s1")).toBe(fast!);
+	});
+
+	test("an earlier slow refresh for another session returns null rather than the newer session's snapshot", async () => {
+		const slowGate = Promise.withResolvers<void>();
+		const { rex } = stubRex(async (id) => {
+			if (id === "s1") await slowGate.promise;
+			return okClients(client(`for-${id}`, { platform: "macos" }));
+		});
+		const cache = createSessionClientCache(rex, { nowMs: () => 0 });
+		const slow = cache.refresh("s1");
+		const fast = await cache.refresh("s2");
+		slowGate.resolve();
+		expect(await slow).toBeNull();
+		expect(cache.getCached("s2")).toBe(fast!);
+		expect(cache.getCached("s1")).toBeUndefined();
+	});
+
+	test("a later refresh still applies after an earlier one was superseded", async () => {
+		const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		let n = 0;
+		const { rex } = stubRex(async () => {
+			const call = n++;
+			await gates[call]!.promise;
+			return okClients(client(`c${call}`, { platform: "macos" }));
+		});
+		const cache = createSessionClientCache(rex, { nowMs: () => 0 });
+		const first = cache.refresh("s1");
+		const second = cache.refresh("s1");
+		gates[1]!.resolve();
+		const secondResult = await second;
+		gates[0]!.resolve();
+		expect(await first).toBe(secondResult!);
+		expect(cache.getCached("s1")?.interactiveApps[0]?.clientId).toBe("c1");
+	});
+
+	test("a refresh started after clear() applies while one started before it stays discarded", async () => {
+		const gate = Promise.withResolvers<void>();
+		let n = 0;
+		const { rex } = stubRex(async () => {
+			const call = ++n;
+			if (call === 1) await gate.promise;
+			return okClients(client(`c${call}`, { platform: "macos" }));
+		});
+		const cache = createSessionClientCache(rex, { nowMs: () => 0 });
+		const before = cache.refresh("s1");
+		cache.clear();
+		const after = await cache.refresh("s1");
+		expect(after?.interactiveApps[0]?.clientId).toBe("c2");
+		gate.resolve();
+		expect(await before).toBe(after!);
+		expect(cache.getCached("s1")).toBe(after!);
+	});
+
 	test("clear() drops the cache and invalidates an in-flight refresh", async () => {
 		const { promise: gate, resolve: release } = Promise.withResolvers<void>();
 		const { rex } = stubRex(async () => {
