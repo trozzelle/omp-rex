@@ -31,6 +31,8 @@ export interface RexContextData {
 	readonly panes?: readonly PaneEntry[];
 	readonly recentEvents?: readonly DrainedPaneEvent[];
 	readonly topology?: RexWorkspaceTopology;
+	/** One-line summary of the Rex clients attached to the session (see `SessionClientSummary.display`). */
+	readonly attachedClients?: string;
 }
 
 function sanitizeContextLine(raw: string, maxChars = MAX_CONTEXT_LINE_CHARS): string {
@@ -76,6 +78,8 @@ export function buildRexContextBlock(input: string | RexContextData): string {
 		`This OMP session is running inside a Rex terminal pane (REX_BLOCK=${sanitizeContextLine(data.rexBlock, 128)}${sessionPart}).`,
 		"When using the `rex` CLI, commands default to this Rex session and pane unless you target another one explicitly.",
 	];
+	const attachedClients = data.attachedClients ? sanitizeContextLine(data.attachedClients, 160) : "";
+	if (attachedClients) lines.push(`Attached Rex clients: ${attachedClients}`);
 
 	// Siblings are blocks of the local session, so only a pane tracked locally accounts for one: a pane on
 	// another Rex host may share its block ID without being the same pane.

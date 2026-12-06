@@ -8,6 +8,12 @@ import {
 	type BlockEventScope,
 	type SuppressBlockEventsOptions,
 } from "../src/pane-watcher.ts";
+import {
+	classifySessionClients,
+	type RexClientPlatform,
+	type RexConnectedClient,
+	type SessionClientSummary,
+} from "../src/rex-clients.ts";
 import { createRexPaneTool, type RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
 import { REX_TERMINAL_CREATOR, createRexClient, type RexClient } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter, type MemoryRexProcessAdapter } from "./adapters.ts";
@@ -3092,6 +3098,7 @@ interface RemoteHarnessOptions {
 	readonly blocks?: Readonly<Record<string, readonly { readonly block_id: string; readonly label: string }[]>>;
 	readonly env?: Readonly<Record<string, string | undefined>>;
 	readonly spawnError?: string;
+	readonly getSessionClients?: Parameters<typeof createRexPaneTool>[0]["getSessionClients"];
 }
 
 /** A `rex` call as the tool issued it: the host `-S` routed it to (none: the local server) and the command that ran there. */
@@ -3220,6 +3227,7 @@ function createRemoteHarness(options: RemoteHarnessOptions = {}): RemoteHarness 
 		clearTimer: timers.clearTimer,
 		ompBinPath: "/Users/me/.local/bin/omp",
 		env: options.env ?? {},
+		...(options.getSessionClients ? { getSessionClients: options.getSessionClients } : {}),
 	});
 	return {
 		tool,
@@ -3901,5 +3909,359 @@ describe("rex_pane on a pane that shares its block ID with a pane on another hos
 		expect(res.content[0].text).toContain('"gpu-twin"');
 		expect(callsFor(h, "gpu-box", "wait")).toHaveLength(1);
 		expect(callsFor(h, undefined, "wait")).toHaveLength(1);
+	});
+});
+
+describe("rex_pane client awareness", () => {
+	type ClientOptions = { readonly force?: boolean; readonly signal?: AbortSignal };
+	const app = (id: string, platform: RexClientPlatform): RexConnectedClient => ({
+		clientId: id,
+		connectionState: "connected",
+		sessionIds: ["session:s1"],
+		info: { kind: "app", platform },
+	});
+	const cli: RexConnectedClient = {
+		clientId: "cli1",
+		connectionState: "connected",
+		sessionIds: ["session:s1"],
+		info: { kind: "cli", platform: "linux" },
+	};
+	const mobileOnly = classifySessionClients([app("a1", "ios")]);
+	const desktop = classifySessionClients([app("a1", "macos")]);
+	const mixed = classifySessionClients([app("a1", "ios"), app("a2", "macos")]);
+	const detached = classifySessionClients([cli]);
+
+	function harness(
+		clients: SessionClientSummary | null | (() => Promise<SessionClientSummary | null>),
+		options: { readonly withHook?: boolean } = {},
+	) {
+		const asked: Array<{ sessionId: string; options?: ClientOptions }> = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "split" || args[0] === "run") {
+					return { ok: true, stdout: JSON.stringify({ block_ids: ["block:01a2-new001"] }) };
+				}
+				if (args[0] === "api" && args[2] === "session.float_block") {
+					return { ok: true, stdout: JSON.stringify({ layer_id: "layer:1", revision: 2 }) };
+				}
+				if (args[0] === "wait") return { ok: true, stdout: JSON.stringify({ exit_code: 0 }) };
+				if (args[0] === "capture") return { ok: true, stdout: "done\n" };
+				if (args[0] === "block" && args[1] === "close") return { ok: true, stdout: "" };
+				return { ok: true, stdout: "" };
+			},
+		});
+		const registry = createPaneRegistry("block:self");
+		const tool = createRexPaneTool({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			...(options.withHook === false
+				? {}
+				: {
+						getSessionClients: async (sessionId: string, opts?: ClientOptions) => {
+							asked.push({ sessionId, ...(opts ? { options: opts } : {}) });
+							return typeof clients === "function" ? clients() : clients;
+						},
+					}),
+		});
+		/** The Rex CLI invocations that created a block. */
+		const spawns = () => proc.calls.map((c) => c.args).filter((args) => args[0] === "split" || args[0] === "run");
+		return { tool, registry, proc, asked, spawns };
+	}
+
+	describe("default placement", () => {
+		test("a session with only iOS apps gets a window for spawn and worker when placement is omitted", async () => {
+			const h = harness(mobileOnly);
+
+			const spawned = await h.tool.execute("s1", { action: "spawn", command: ["htop"], label: "top" });
+			const worker = await h.tool.execute("w1", { action: "worker", prompt: "fix it", label: "fixer" });
+
+			expect(spawned.isError).toBeFalsy();
+			expect(worker.isError).toBeFalsy();
+			expect(h.spawns().map((args) => args[0])).toEqual(["run", "run"]);
+			expect(h.spawns().every((args) => !args.some((arg) => arg.startsWith("--split")))).toBe(true);
+			expect(spawned.details).toMatchObject({ placement: "window" });
+			expect(worker.details).toMatchObject({ placement: "window" });
+			expect(h.asked.map((a) => a.sessionId)).toEqual(["session:s1", "session:s1"]);
+			expect(h.asked.every((a) => a.options?.force === false)).toBe(true);
+		});
+
+		test("an explicit placement wins over a mobile-only session", async () => {
+			const h = harness(mobileOnly);
+
+			await h.tool.execute("s1", { action: "spawn", command: ["htop"], placement: "split-below" });
+			await h.tool.execute("w1", { action: "worker", prompt: "fix it", placement: "float" });
+
+			expect(h.spawns()[0]?.slice(0, 5)).toEqual(["split", "-s", "session:s1", "-b", "block:self"]);
+			expect(h.spawns()[0]).toContain("--split=below");
+			expect(h.spawns()[1]).toContain("--split=right");
+			expect(h.proc.calls.some((c) => c.args[0] === "api" && c.args[2] === "session.float_block")).toBe(true);
+			expect(h.asked).toEqual([]);
+		});
+
+		test("desktop, mixed, detached, unknown, and hookless sessions keep the configured default", async () => {
+			const cases: Array<[string, ReturnType<typeof harness>]> = [
+				["desktop", harness(desktop)],
+				["mixed", harness(mixed)],
+				["detached", harness(detached)],
+				["unknown", harness(null)],
+				["no hook", harness(null, { withHook: false })],
+			];
+			for (const [name, h] of cases) {
+				const spawned = await h.tool.execute("s", { action: "spawn", command: ["htop"] });
+				const worker = await h.tool.execute("w", { action: "worker", prompt: "fix it" });
+				expect({ name, spawn: spawned.details?.placement, worker: worker.details?.placement }).toEqual({
+					name,
+					spawn: DEFAULT_CONFIG.defaultPlacement,
+					worker: DEFAULT_CONFIG.defaultPlacement,
+				});
+				expect(h.spawns().map((args) => args[0])).toEqual(["split", "split"]);
+			}
+		});
+
+		test("a lookup that could not determine the clients leaves the configured default", async () => {
+			const h = harness(async () => null);
+			const res = await h.tool.execute("s", { action: "spawn", command: ["htop"] });
+			expect(res.isError).toBeFalsy();
+			expect(res.details).toMatchObject({ placement: DEFAULT_CONFIG.defaultPlacement });
+		});
+
+		test("a remote spawn never consults the local clients and keeps its window default", async () => {
+			let asked = 0;
+			const h = createRemoteHarness({
+				sessions: GPU_SESSIONS,
+				getSessionClients: async () => {
+					asked++;
+					return mobileOnly;
+				},
+			});
+			const res = await h.tool.execute("c1", { action: "spawn", host: "gpu-box", command: ["htop"], label: "top" });
+			expect(res.isError).toBeFalsy();
+			expect(res.details).toMatchObject({ host: "gpu-box", placement: "window" });
+			expect(asked).toBe(0);
+		});
+
+		test("aborting while the clients are being looked up spawns nothing", async () => {
+			const controller = new AbortController();
+			const h = harness(async () => {
+				controller.abort();
+				return mobileOnly;
+			});
+			const spawned = await h.tool.execute("s", { action: "spawn", command: ["htop"] }, controller.signal);
+			expect(spawned.isError).toBe(true);
+			expect(spawned.content[0].text).toBe("rex_pane spawn aborted.");
+
+			const controller2 = new AbortController();
+			const h2 = harness(async () => {
+				controller2.abort();
+				return mobileOnly;
+			});
+			const worker = await h2.tool.execute("w", { action: "worker", prompt: "fix it" }, controller2.signal);
+			expect(worker.isError).toBe(true);
+			expect(worker.content[0].text).toBe("rex_pane worker aborted.");
+			expect(h.spawns()).toEqual([]);
+			expect(h2.spawns()).toEqual([]);
+			expect(h.registry.list()).toEqual([]);
+		});
+	});
+
+	describe("handoff guard", () => {
+		const handoff = { action: "handoff", command: ["git", "rebase", "-i"] } as const;
+		const ctx = { cwd: "/repo" };
+
+		test("a detached session fails fast with no_interactive_client, after a forced lookup, and spawns nothing", async () => {
+			const h = harness(detached);
+			const res = await h.tool.execute("h1", handoff, undefined, undefined, ctx);
+
+			expect(res.isError).toBe(true);
+			expect(res.details).toEqual({ error: "no_interactive_client" });
+			expect(res.content[0].text).toContain("no interactive Rex app client is attached");
+			expect(res.content[0].text).toContain("allowDetached: true");
+			expect(h.asked).toHaveLength(1);
+			expect(h.asked[0]?.sessionId).toBe("session:s1");
+			expect(h.asked[0]?.options?.force).toBe(true);
+			expect(h.spawns()).toEqual([]);
+			expect(h.registry.list()).toEqual([]);
+		});
+
+		test("a session with no clients at all counts as detached", async () => {
+			const h = harness(classifySessionClients([]));
+			const res = await h.tool.execute("h1", handoff, undefined, undefined, ctx);
+			expect(res.details).toEqual({ error: "no_interactive_client" });
+		});
+
+		test("allowDetached: true skips the check entirely and hands off", async () => {
+			const h = harness(detached);
+			const res = await h.tool.execute("h1", { ...handoff, allowDetached: true }, undefined, undefined, ctx);
+
+			expect(res.isError).toBeFalsy();
+			expect(res.details).toMatchObject({ action: "handoff", outcome: "exited" });
+			expect(h.asked).toEqual([]);
+			expect(h.spawns()).toHaveLength(1);
+		});
+
+		test("an explicit allowDetached: false still checks", async () => {
+			const h = harness(detached);
+			const res = await h.tool.execute("h1", { ...handoff, allowDetached: false }, undefined, undefined, ctx);
+			expect(res.details).toEqual({ error: "no_interactive_client" });
+			expect(h.asked).toHaveLength(1);
+		});
+
+		test("an attached interactive app, mobile or desktop, lets the handoff through", async () => {
+			for (const summary of [desktop, mobileOnly, mixed]) {
+				const h = harness(summary);
+				const res = await h.tool.execute("h1", handoff, undefined, undefined, ctx);
+				expect(res.isError).toBeFalsy();
+				expect(h.asked[0]?.options?.force).toBe(true);
+				expect(h.spawns()).toHaveLength(1);
+			}
+		});
+
+		test("clients that cannot be determined fail open, as does a tool without the hook", async () => {
+			const unknown = harness(null);
+			const res = await unknown.tool.execute("h1", handoff, undefined, undefined, ctx);
+			expect(res.isError).toBeFalsy();
+			expect(unknown.spawns()).toHaveLength(1);
+
+			const hookless = harness(detached, { withHook: false });
+			const res2 = await hookless.tool.execute("h2", handoff, undefined, undefined, ctx);
+			expect(res2.isError).toBeFalsy();
+			expect(hookless.spawns()).toHaveLength(1);
+		});
+
+		test("aborting during the check reports an abort and spawns nothing", async () => {
+			const controller = new AbortController();
+			const h = harness(async () => {
+				controller.abort();
+				return detached;
+			});
+			const res = await h.tool.execute("h1", handoff, controller.signal, undefined, ctx);
+			expect(res.isError).toBe(true);
+			expect(res.content[0].text).toBe("rex_pane handoff aborted.");
+			expect(res.details).toBeUndefined();
+			expect(h.spawns()).toEqual([]);
+		});
+
+		test("a non-boolean allowDetached is refused before anything is asked or spawned", async () => {
+			const h = harness(detached);
+			const res = await h.tool.execute(
+				"h1",
+				{ ...handoff, allowDetached: "yes" } as unknown as Parameters<typeof h.tool.execute>[1],
+				undefined,
+				undefined,
+				ctx,
+			);
+			expect(res.isError).toBe(true);
+			expect(res.content[0].text).toBe("handoff allowDetached must be a boolean.");
+			expect(h.asked).toEqual([]);
+			expect(h.proc.calls).toEqual([]);
+		});
+	});
+
+	describe("allowDetached on other actions", () => {
+		test("is rejected wherever it does not apply, but accepted as its false default", async () => {
+			const h = harness(desktop);
+			const requests: Array<Record<string, unknown>> = [
+				{ action: "spawn", command: ["htop"] },
+				{ action: "worker", prompt: "fix it" },
+				{ action: "list" },
+				{ action: "read", target: "block:01a2-new001" },
+				{ action: "send", target: "block:01a2-new001", text: "x" },
+				{ action: "close", target: "block:01a2-new001" },
+				{ action: "wait", target: "block:01a2-new001" },
+				{ action: "agents" },
+			];
+			for (const request of requests) {
+				const res = await h.tool.execute("a", {
+					...request,
+					allowDetached: true,
+				} as unknown as Parameters<typeof h.tool.execute>[1]);
+				expect({ action: request.action, error: res.isError, text: res.content[0].text }).toEqual({
+					action: request.action,
+					error: true,
+					text: `${String(request.action)} does not accept allowDetached; it applies only to handoff.`,
+				});
+			}
+			expect(h.proc.calls).toEqual([]);
+
+			const accepted = await h.tool.execute("a", { action: "spawn", command: ["htop"], allowDetached: false });
+			expect(accepted.isError).toBeFalsy();
+		});
+
+		test("is documented in the tool schema for handoff", () => {
+			const { tool } = harness(desktop);
+			const props = tool.parameters.properties as Record<string, { type?: string; description?: string }>;
+			expect(props.allowDetached?.type).toBe("boolean");
+			expect(props.allowDetached?.description).toContain("handoff");
+		});
+	});
+});
+
+describe("rex_pane agents with child status records", () => {
+	test("details.agents carries children and rootless, and leaves both out for a root-only pane", async () => {
+		const block = (id: string, label: string) => ({
+			block_id: id,
+			label,
+			creator_name: REX_TERMINAL_CREATOR,
+			flavor: "com.superlogical.terminal.shell",
+			placement: "placed",
+		});
+		const records: Record<string, unknown[]> = {
+			"block:01a2-rooted1": [
+				{ id: "", state: "working", app: "omp", title: "Root" },
+				{ id: "c1", state: "blocked", app: "claude", title: "Sub task" },
+			],
+			"block:01a2-rootls1": [{ id: "c9", state: "working", app: "claude", title: "Orphan child" }],
+			"block:01a2-plain01": [{ id: "", state: "working", app: "omp", title: "Plain" }],
+		};
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								block("block:self", "self"),
+								block("block:01a2-rooted1", "rooted"),
+								block("block:01a2-rootls1", "rootless"),
+								block("block:01a2-plain01", "plain"),
+							],
+						}),
+					};
+				}
+				if (args[0] === "api" && args[2] === `${REX_TERMINAL_CREATOR}.program_status`) {
+					const payload = JSON.parse(args[3] ?? "{}");
+					return { ok: true, stdout: JSON.stringify({ records: records[payload.block_id] ?? [] }) };
+				}
+				return { ok: true, stdout: "" };
+			},
+		});
+		const tool = createRexPaneTool({
+			rex: createRexClient({ processPort: proc }),
+			registry: createPaneRegistry("block:self"),
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		});
+
+		const res = await tool.execute("ag", { action: "agents" });
+
+		expect(res.isError).toBeFalsy();
+		const agents = res.details?.agents as Array<Record<string, any>>;
+		const byLabel = new Map(agents.map((a) => [a.label as string, a]));
+		expect(byLabel.get("rooted")?.children).toMatchObject([{ id: "c1", state: "blocked", app: "claude" }]);
+		expect(byLabel.get("rooted")).not.toHaveProperty("rootless");
+		expect(byLabel.get("rootless")?.children).toMatchObject([{ id: "c9", state: "working" }]);
+		expect(byLabel.get("rootless")?.rootless).toBe(true);
+		expect(byLabel.get("plain")).not.toHaveProperty("children");
+		expect(byLabel.get("plain")).not.toHaveProperty("rootless");
 	});
 });

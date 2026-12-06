@@ -64,12 +64,12 @@ function collect(env: Record<string, string>) {
 	return { tools, commands };
 }
 const inside = collect({ REX_BLOCK: "block:01a23398-93af-7eb1-ab9c-538faaaecde3" });
-if (!inside.commands.includes("rex") || !inside.tools.includes("rex_pane")) {
-	console.error("FAIL: expected /rex and rex_pane inside Rex, got:", inside);
+if (!inside.commands.includes("rex") || !inside.tools.includes("rex_pane") || !inside.tools.includes("rex_remote")) {
+	console.error("FAIL: expected /rex, rex_pane, and rex_remote inside Rex, got:", inside);
 	process.exit(1);
 }
 const outside = collect({});
-if (!outside.commands.includes("rex") || outside.tools.includes("rex_pane")) {
+if (!outside.commands.includes("rex") || outside.tools.includes("rex_pane") || outside.tools.includes("rex_remote")) {
 	console.error("FAIL: expected only /rex outside Rex, got:", outside);
 	process.exit(1);
 }

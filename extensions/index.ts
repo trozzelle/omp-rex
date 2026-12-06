@@ -9,6 +9,7 @@ import {
 	type PersistedPaneItemV1,
 } from "../src/pane-registry.ts";
 import { createPaneWatcher } from "../src/pane-watcher.ts";
+import { createSessionClientCache } from "../src/rex-clients.ts";
 import { closeOwnedPanes, getRexArgumentCompletions, runRexCommand } from "../src/rex-commands.ts";
 import {
 	appendRexContext,
@@ -163,6 +164,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 	const ompBinPath = resolveOmpBinPath(options.execPath ?? process.execPath);
 
 	return function extension(pi: OmpExtensionApi): void {
+		const clientCache = createSessionClientCache(rex, { nowMs });
 		const registry = createPaneRegistry(rexBlock ?? undefined);
 		let cachedSessionId: string | null = null;
 		let resolvingSession: Promise<string | null> | null = null;
@@ -280,6 +282,11 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			persist: persistPanes,
 			onBlocksClosed: pruneSiblingTopology,
 			onSessionBlocksListed: updateSiblingTopology,
+			onClientsChanged: () => {
+				if (!shutdownAbort.signal.aborted && cachedSessionId) {
+					void clientCache.refresh(cachedSessionId, shutdownAbort.signal);
+				}
+			},
 		});
 
 		const forwards = createForwardManager({
@@ -432,6 +439,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			reconcileAbort = abortController;
 			rememberUi(ctx);
 			watcher.resetSession();
+			clientCache.clear();
 			registry.clear();
 			unresolvedRemote = [];
 			refreshStatusBar();
@@ -448,6 +456,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			const [sessionInfo, listed] = await Promise.all([
 				rex.inspectSession(sessionId, abortController.signal),
 				rex.listBlocks(sessionId, abortController.signal),
+				clientCache.refresh(sessionId, abortController.signal),
 			]);
 			if (generation !== reconcileGeneration) return;
 
@@ -541,6 +550,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 				panes: registry.list(),
 				recentEvents,
 				topology: getTopologyForContext(),
+				attachedClients: cachedSessionId ? clientCache.getCached(cachedSessionId)?.display : undefined,
 			});
 			if (next !== undefined && next !== currentPrompt) {
 				return { systemPrompt: next };
@@ -620,6 +630,10 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 				ompBinPath,
 				env,
 				nowMs,
+				getSessionClients: (sessionId, clientOptions) =>
+					clientOptions?.force
+						? clientCache.refresh(sessionId, clientOptions.signal)
+						: clientCache.getFreshOrCached(sessionId, clientOptions?.signal),
 			});
 			registerSyncedTool(paneTool);
 			registerSyncedTool(createRexRemoteTool({ rex, registry, forwards, resolveSessionId }));
@@ -649,6 +663,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					ownerPid,
 					watcherStatus: () => watcher.status(),
 					resolveSessionId,
+					getSessionClients: (sessionId) => clientCache.refresh(sessionId, shutdownAbort.signal),
 					onRegistryChanged,
 					onSessionBlocksListed: updateSiblingTopology,
 					onBlocksClosed: pruneSiblingTopology,

@@ -7,6 +7,12 @@ describe("cli-flags catalog", () => {
 		expect(getOmpFlagSpec("--prepaint")).toMatchObject({ category: "keep", values: 1 });
 	});
 
+	test("classifies omp 19.4.6 session and MCP flags: the session ID is dropped from relaunches, the others kept", () => {
+		expect(getOmpFlagSpec("--session-id")).toMatchObject({ category: "drop", values: 1 });
+		expect(getOmpFlagSpec("--agent-name")).toMatchObject({ category: "keep", values: 1 });
+		expect(getOmpFlagSpec("--only-mcp")).toMatchObject({ category: "keep", values: 1 });
+	});
+
 	test("contains unique flag names", () => {
 		const names = OMP_FLAG_SPECS.map((s) => s.name);
 		expect(new Set(names).size).toBe(names.length);

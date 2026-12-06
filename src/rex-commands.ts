@@ -13,6 +13,7 @@ import {
 } from "./pane-registry.ts";
 import type { ReleaseBlockSuppression, SuppressBlockEventsOptions, WatcherStatus } from "./pane-watcher.ts";
 import { formatAgentRadar, listBlocksForSessions, scanAgents } from "./rex-agents.ts";
+import type { SessionClientSummary } from "./rex-clients.ts";
 import {
 	formatManagedForwardSummary,
 	forwardTargetHost,
@@ -91,6 +92,8 @@ export interface RexCommandDeps {
 	/** Blocks of the local session that closed; a closed remote pane is never reported, as its ID may be a local sibling's. */
 	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
 	readonly suppressBlockEvents?: (blockId: string, options?: SuppressBlockEventsOptions) => ReleaseBlockSuppression;
+	/** The Rex clients attached to a session, freshly queried; null when they could not be determined. */
+	readonly getSessionClients?: (sessionId: string) => Promise<SessionClientSummary | null>;
 	readonly nowMs?: () => number;
 	/** Interactive picker (OMP UI). When absent, commands that need a target keep their usage hints. */
 	readonly select?: (title: string, options: string[]) => Promise<string | undefined>;
@@ -1010,11 +1013,12 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 	const remotePanes = summarizeRemotePanes(allPanes);
 	const managedForwards = deps.forwards?.list().length ?? 0;
 
-	const [serverStatus, trustRule, serverRecords, serverActions] = await Promise.all([
+	const [serverStatus, trustRule, serverRecords, serverActions, clients] = await Promise.all([
 		deps.rex.queryServerStatus(),
 		deps.rex.queryTrustRule(),
 		deps.rexBlock ? deps.rex.queryResumeRecords(deps.rexBlock, deps.ownerPid) : Promise.resolve(null),
 		deps.rex.queryServerActions?.() ?? Promise.resolve(null),
+		sessionId && deps.getSessionClients ? deps.getSessionClients(sessionId) : Promise.resolve(null),
 	]);
 	const serverSupportsEnv = serverStatus.ok && supportsResumeEnvRules(serverStatus.status);
 
@@ -1024,6 +1028,7 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 		...(serverStatus.ok
 			? [`  Rex server: ${serverStatus.status.rexVersion} (api rev ${serverStatus.status.apiRevision})`]
 			: []),
+		...(clients ? [`  Attached clients: ${display(clients.display)}`] : []),
 		`  Watcher: ${watcherLabel}`,
 		`  Tracked panes: ${ownedCount} owned, ${watchedCount} watched`,
 		...(remotePanes ? [`  Remote panes: ${remotePanes}`] : []),
