@@ -184,8 +184,12 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		let latestNotify: ((message: string, level: "info" | "warning" | "error") => void) | null =
 			null;
 		let latestUi: OmpExtensionContext["ui"] | null = null;
+		let latestCwd: string | undefined;
 
 		function rememberUi(ctx: OmpExtensionContext | undefined): void {
+			if (typeof ctx?.cwd === "string" && ctx.cwd.length > 0) {
+				latestCwd = ctx.cwd;
+			}
 			if (ctx?.ui?.notify) {
 				latestNotify = ctx.ui.notify;
 			}
@@ -645,9 +649,9 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 
 		pi.registerCommand("rex", {
 			description:
-				"Inspect Rex status, manage watched/companion panes, scan running agents, focus panes, list Rex hosts, open URLs and pane ports on the Rex client, manage port forwards, and manage resume trust rules",
+				"Inspect Rex status, manage watched/companion panes, scan running agents, focus panes, list Rex hosts, open URLs and pane ports on the Rex client, manage port forwards, launch project layout presets, and manage resume trust rules",
 			getArgumentCompletions(prefix: string) {
-				return getRexArgumentCompletions(prefix, registry, forwards);
+				return getRexArgumentCompletions(prefix, registry, forwards, latestCwd);
 			},
 			handler: async (rawArgs: string, ctx: OmpExtensionContext) => {
 				rememberUi(ctx);
@@ -668,6 +672,9 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					onSessionBlocksListed: updateSiblingTopology,
 					onBlocksClosed: pruneSiblingTopology,
 					suppressBlockEvents: watcher.suppressBlockEvents,
+					cwd: ctx.cwd ?? latestCwd,
+					subscribeBlockEvents: watcher.subscribeBlockEvents,
+					recordProbedStatus: watcher.recordProbedStatus,
 					nowMs,
 					select,
 					renderOmpLua: (luaOptions) =>

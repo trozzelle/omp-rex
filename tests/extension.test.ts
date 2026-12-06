@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -3398,4 +3398,211 @@ describe("omp-rex client awareness and live terminal events", () => {
 		expect(prompt).toContain("Attached Rex clients: macos");
 		await h.fake.handlers.get("session_shutdown")?.({}, h.ui.ctx);
 	});
+});
+
+// -- /rex layout: project presets launched through the extension --
+
+describe("omp-rex /rex layout wiring", () => {
+	const API = "block:01a2-lay001";
+	const LOGS = "block:01a2-lay002";
+	const dirs: string[] = [];
+	afterEach(() => {
+		for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	function projectWithPresets(presets: unknown): string {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-ext-layout-"));
+		dirs.push(dir);
+		fs.mkdirSync(path.join(dir, ".omp"));
+		fs.writeFileSync(path.join(dir, ".omp", "omp-rex.json"), JSON.stringify({ version: 1, presets }));
+		return dir;
+	}
+
+	const pane = (label: string, extra: Record<string, unknown> = {}) => ({ pane: { label, ...extra } });
+	const DEV = {
+		description: "API and logs",
+		windowLabel: "Dev Stack",
+		layout: {
+			split: {
+				direction: "horizontal",
+				before: pane("api", { command: ["bun", "run", "api"], ready: { port: 3000 } }),
+				after: pane("logs"),
+			},
+		},
+	};
+	const SOLO = { layout: pane("solo") };
+
+	function setup(options: { apiPort?: boolean; capture?: string; blockIds?: string[] } = {}) {
+		const created: unknown[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "api" && args[1] === "call" && args[2] === "session.new_window") {
+					created.push(JSON.parse(args[3]));
+					return { ok: true, stdout: JSON.stringify({ window_id: "window:w1", block_ids: options.blockIds ?? [API, LOGS] }) };
+				}
+				if (args[0] === "block" && args[1] === "inspect") {
+					return { ok: true, stdout: JSON.stringify({ session_id: "session:s1", block: terminal(SELF, "omp") }) };
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return { ok: true, stdout: JSON.stringify({ session_id: "session:s1", label: "work", windows: [{}] }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [terminal(SELF, "omp"), terminal(API, "api"), terminal(LOGS, "logs")],
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "call" && args[4] === "process") {
+					return { ok: true, stdout: JSON.stringify({ foreground: { pid: 9, name: "bun" } }) };
+				}
+				if (args[0] === "block" && args[1] === "call" && args[4] === "ports") {
+					const listening = options.apiPort !== false && args[3] === API;
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							status: "ok",
+							ports: listening ? [{ address: "127.0.0.1", port: 3000, protocol: "tcp" }] : [],
+						}),
+					};
+				}
+				if (args[0] === "capture") return { ok: true, stdout: options.capture ?? "" };
+				return { ok: true, stdout: "" };
+			},
+		});
+		const fake = createFakePi();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: { REX_BLOCK: SELF },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+		return { fake, proc, created, rexCmd: fake.commands.get("rex")! };
+	}
+
+	function ctxIn(dir: string, overrides: Partial<NonNullable<OmpExtensionContext["ui"]>> = {}) {
+		const ui = createUiCtx(overrides);
+		ui.ctx.cwd = dir;
+		return ui;
+	}
+
+	test("launches a preset into one new Rex window, tracks its panes, and reports the ready check", async () => {
+		const dir = projectWithPresets({ dev: DEV, solo: SOLO });
+		const { fake, created, rexCmd } = setup();
+		const ui = ctxIn(dir);
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+
+		await rexCmd.handler("layout dev", ui.ctx);
+
+		expect(created).toHaveLength(1);
+		expect(created[0]).toMatchObject({
+			session_id: "session:s1",
+			window_label: "Dev Stack",
+			layout: { split: { before: { block: { label: "api" } }, after: { block: { label: "logs" } } } },
+		});
+		const note = ui.notes.at(-1)!;
+		expect(note.level).toBe("info");
+		expect(note.msg).toContain('Launched layout preset "dev" in Rex window "Dev Stack" (window:w1) with 2 panes:');
+		expect(note.msg).toContain("ready (port 3000 is listening)");
+
+		// The panes are tracked, persisted for the session, and shown in the status bar.
+		await rexCmd.handler("panes", ui.ctx);
+		expect(ui.notes.at(-1)!.msg).toContain("Tracked panes (2):");
+		const persisted = fake.appended.filter((entry) => entry.customType === PANES_ENTRY_TYPE).at(-1)!.data as {
+			panes: Array<{ blockId: string }>;
+		};
+		expect(persisted.panes.map((p) => p.blockId)).toEqual([API, LOGS]);
+		expect(ui.lastStatus()).toBeDefined();
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+	});
+
+	test("a pattern ready check reads the pane's output", async () => {
+		const dir = projectWithPresets({
+			web: { layout: pane("web", { ready: { pattern: "compiled", timeoutSeconds: 30 } }) },
+		});
+		const { fake, rexCmd } = setup({ capture: "compiling\ncompiled successfully in 3s", blockIds: [API] });
+		const ui = ctxIn(dir);
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		await rexCmd.handler("layout web", ui.ctx);
+		expect(ui.notes.at(-1)!.level).toBe("info");
+		expect(ui.notes.at(-1)!.msg).toContain('ready (matched /compiled/: "compiled successfully in 3s")');
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+	});
+
+	test("without a picker /rex layout lists the presets from the context's directory; with one it launches the choice", async () => {
+		const dir = projectWithPresets({ dev: DEV, solo: SOLO });
+		const { fake, created, rexCmd } = setup();
+		const plain = ctxIn(dir);
+		await fake.handlers.get("session_start")?.({}, plain.ctx);
+		await rexCmd.handler("layout", plain.ctx);
+		expect(plain.notes.at(-1)!.msg).toContain("- dev (2 panes: api, logs; 1 ready check) — API and logs");
+		expect(plain.notes.at(-1)!.msg).toContain("- solo (1 pane: solo)");
+		expect(created).toEqual([]);
+
+		const titles: string[] = [];
+		const picking = ctxIn(dir, {
+			select: async (title, options) => {
+				titles.push(title);
+				return options.find((option) => option.startsWith("dev"));
+			},
+		});
+		await rexCmd.handler("layout", picking.ctx);
+		expect(titles).toEqual(["Launch layout preset"]);
+		expect(created).toHaveLength(1);
+		expect(picking.notes.at(-1)!.msg).toContain('Launched layout preset "dev"');
+		await fake.handlers.get("session_shutdown")?.({}, plain.ctx);
+	});
+
+	test("a ready check that never succeeds still leaves the panes tracked and warns", async () => {
+		const dir = projectWithPresets({ dev: { ...DEV, layout: { ...DEV.layout, split: { ...DEV.layout.split, before: pane("api", { ready: { port: 3000, timeoutSeconds: 1 } }) } } } });
+		const { fake, rexCmd } = setup({ apiPort: false });
+		const ui = ctxIn(dir);
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		await rexCmd.handler("layout dev", ui.ctx);
+		expect(ui.notes.at(-1)!.level).toBe("warning");
+		expect(ui.notes.at(-1)!.msg).toContain("timed_out (not ready after 1s: nothing listening on port 3000)");
+		await rexCmd.handler("panes", ui.ctx);
+		expect(ui.notes.at(-1)!.msg).toContain("Tracked panes (2):");
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+	});
+
+	test("completions follow the working directory the extension last saw", async () => {
+		const dir = projectWithPresets({ dev: DEV, solo: SOLO });
+		const { fake, rexCmd } = setup();
+		// Nothing seen yet: only `list` is known.
+		expect(rexCmd.getArgumentCompletions?.("layout ")).toEqual([{ value: "layout list", label: "list" }]);
+
+		const ui = ctxIn(dir);
+		await fake.handlers.get("session_start")?.({}, ui.ctx);
+		expect(rexCmd.getArgumentCompletions?.("layout ")?.map((c) => c.label)).toEqual(["list", "dev", "solo"]);
+		expect(rexCmd.getArgumentCompletions?.("layout s")?.map((c) => c.value)).toEqual(["layout solo"]);
+		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
+
+		// A command run in another directory moves the completions with it.
+		const other = projectWithPresets({ other: SOLO });
+		const { rexCmd: second } = setup();
+		await second.handler("layout list", ctxIn(other).ctx);
+		expect(second.getArgumentCompletions?.("layout ")?.map((c) => c.label)).toEqual(["list", "other"]);
+	});
+
+	test("outside a Rex pane a preset is listed but never launched", async () => {
+		const dir = projectWithPresets({ dev: DEV });
+		const proc = setup().proc;
+		const fake = createFakePi();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off" },
+			env: {},
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+		const rexCmd = fake.commands.get("rex")!;
+		const ui = ctxIn(dir);
+		await rexCmd.handler("layout list", ui.ctx);
+		expect(ui.notes.at(-1)!.level).toBe("info");
+		await rexCmd.handler("layout dev", ui.ctx);
+		expect(ui.notes.at(-1)).toEqual({ level: "warning", msg: "Not running inside a Rex pane (REX_BLOCK unset)." });
+		expect(proc.calls.some((call) => call.args[2] === "session.new_window")).toBe(false);
+	});
+
 });

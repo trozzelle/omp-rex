@@ -9,9 +9,16 @@ import {
 	resolveBlockTarget,
 	shortBlockId,
 	type PaneEntry,
+	type PaneHostScope,
 	type PaneRegistry,
 } from "./pane-registry.ts";
-import type { ReleaseBlockSuppression, SuppressBlockEventsOptions, WatcherStatus } from "./pane-watcher.ts";
+import type {
+	BlockEventListener,
+	BlockEventScope,
+	ReleaseBlockSuppression,
+	SuppressBlockEventsOptions,
+	WatcherStatus,
+} from "./pane-watcher.ts";
 import { formatAgentRadar, listBlocksForSessions, scanAgents } from "./rex-agents.ts";
 import type { SessionClientSummary } from "./rex-clients.ts";
 import {
@@ -28,11 +35,19 @@ import {
 } from "./rex-lua.ts";
 import {
 	buildFocusPickerItems,
+	buildLayoutPresetPickerItems,
 	buildServerFocusPickerItems,
 	buildUnwatchPickerItems,
 	buildWatchPickerItems,
 	type PickerItem,
 } from "./rex-ui.ts";
+import {
+	MAX_PRESET_NAME_CHARS,
+	formatPresetsList,
+	launchLayoutPreset,
+	loadProjectPresets,
+	type LayoutPreset,
+} from "./rex-layout.ts";
 import {
 	REX_TERMINAL_CREATOR,
 	isValidRexBlock,
@@ -45,9 +60,11 @@ import {
 	type RexHostInfo,
 	type RexServerForwardInfo,
 	type RexSimpleResult,
+	type RexProgramStatus,
 	type RuleVariant,
 } from "./rex.ts";
 import { sanitizeSingleLine } from "./text.ts";
+import { clearUnrefTimer, setUnrefTimer } from "./timers.ts";
 
 export interface RexCommandResult {
 	readonly message: string;
@@ -77,7 +94,7 @@ export interface RexCommandDeps {
 		| "listForwards"
 		| "closeForwards"
 	> &
-		Partial<Pick<RexClient, "queryServerActions">>;
+		Partial<Pick<RexClient, "queryServerActions" | "createWindowLayout" | "waitBlock" | "captureBlock">>;
 	readonly registry: PaneRegistry;
 	/** Session-managed port forwards. Without it `/rex open` cannot forward a pane port and nothing is closed alongside the panes. */
 	readonly forwards?: ForwardManager;
@@ -92,6 +109,17 @@ export interface RexCommandDeps {
 	/** Blocks of the local session that closed; a closed remote pane is never reported, as its ID may be a local sibling's. */
 	readonly onBlocksClosed?: (blockIds: readonly string[]) => void;
 	readonly suppressBlockEvents?: (blockId: string, options?: SuppressBlockEventsOptions) => ReleaseBlockSuppression;
+	/** Where `.omp/omp-rex.json` is looked up for `/rex layout`; defaults to the process's working directory. */
+	readonly cwd?: string;
+	/** The pane watcher's event tap and status sink, so a preset's ready checks follow panes like the watcher does. */
+	readonly subscribeBlockEvents?: (
+		blockId: string,
+		listener: BlockEventListener,
+		scope?: BlockEventScope,
+	) => () => void;
+	readonly recordProbedStatus?: (blockId: string, status: RexProgramStatus | null, scope?: PaneHostScope) => void;
+	readonly setTimer?: (fn: () => void, delayMs: number) => unknown;
+	readonly clearTimer?: (handle: unknown) => void;
 	/** The Rex clients attached to a session, freshly queried; null when they could not be determined. */
 	readonly getSessionClients?: (sessionId: string) => Promise<SessionClientSummary | null>;
 	readonly nowMs?: () => number;
@@ -120,6 +148,7 @@ const SUBCOMMANDS = [
 	"hosts",
 	"open",
 	"forward",
+	"layout",
 ] as const;
 const AGENTS_FLAGS = ["--all", "--blocked", "--self"] as const;
 const AGENTS_FLAG_SET: ReadonlySet<string> = new Set(AGENTS_FLAGS);
@@ -144,6 +173,7 @@ const LUA_ARG_SET: ReadonlySet<string> = new Set(LUA_ARGS);
 const RULE_USAGE = "/rex rule [full|minimal] [--write] [--env|--no-env]";
 const LUA_USAGE = "/rex lua [full|minimal] [--write] [--env|--no-env] [--no-actions]";
 const FOCUS_USAGE = "Usage: /rex focus <target> | /rex focus [--all]";
+const LAYOUT_USAGE = "Usage: /rex layout [list | <preset>]";
 const WATCH_USAGE = "Usage: /rex watch <target> [--writable|--readonly] [--wake|--no-wake]";
 const HOSTS_USAGE = "/rex hosts [--check]";
 const OPEN_USAGE = "/rex open [<target|url|path>] [--url-only]";
@@ -206,6 +236,7 @@ export function getRexArgumentCompletions(
 	prefix: string,
 	registry?: PaneRegistry,
 	forwards?: Pick<ForwardManager, "list">,
+	cwd?: string,
 ): Array<{ value: string; label: string }> | null {
 	const hasTrailingSpace = /\s$/.test(prefix);
 	const tokens = prefix.trim().split(/\s+/).filter(Boolean);
@@ -310,6 +341,19 @@ export function getRexArgumentCompletions(
 			current,
 			withPrefix,
 		);
+	}
+
+	if (sub === "layout") {
+		if (leadingTokens.length !== 1) return null;
+		const names = ["list"];
+		if (cwd) {
+			const loaded = loadProjectPresets(cwd);
+			if (loaded.ok && loaded.found) names.push(...loaded.presets.map((preset) => preset.name));
+		}
+		const out = names
+			.filter((name) => name.toLowerCase().startsWith(current))
+			.map((name) => ({ value: withPrefix(name), label: name }));
+		return out.length > 0 ? out : null;
 	}
 
 	return null;
@@ -1458,6 +1502,97 @@ async function handleForward(tokens: readonly string[], deps: RexCommandDeps): P
 	};
 }
 
+/** The preset `arg` names: an exact name, else the one preset that matches without regard to case. */
+function findPreset(presets: readonly LayoutPreset[], arg: string): LayoutPreset | RexCommandResult {
+	const exact = presets.find((preset) => preset.name === arg);
+	if (exact) return exact;
+	const lower = arg.toLowerCase();
+	const loose = presets.filter((preset) => preset.name.toLowerCase() === lower);
+	if (loose.length === 1) return loose[0];
+	const available = presets.map((preset) => display(preset.name, MAX_PRESET_NAME_CHARS)).join(", ");
+	const quoted = JSON.stringify(display(arg, MAX_PRESET_NAME_CHARS));
+	return {
+		level: "warning",
+		message:
+			loose.length > 1
+				? `Layout preset ${quoted} is ambiguous: it matches several presets without regard to case. Available: ${available}.`
+				: `No layout preset named ${quoted}. Available: ${available}.`,
+	};
+}
+
+async function handleLayout(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
+	if (tokens.length > 2) return { level: "warning", message: LAYOUT_USAGE };
+
+	const loaded = loadProjectPresets(deps.cwd || process.cwd());
+	if (!loaded.ok) {
+		return { level: "error", message: `Failed to load ${display(loaded.path)}: ${display(loaded.error)}` };
+	}
+	if (!loaded.found || loaded.presets.length === 0) {
+		return { level: "info", message: `No project layout presets found at ${display(loaded.path)}.` };
+	}
+
+	const arg = tokens[1];
+	if (arg?.toLowerCase() === "list" || (arg === undefined && !deps.select)) {
+		return { level: "info", message: formatPresetsList(loaded.presets, loaded.path) };
+	}
+
+	let preset: LayoutPreset | undefined;
+	if (arg === undefined) {
+		const picked = await pickItem(deps.select!, "Launch layout preset", buildLayoutPresetPickerItems(loaded.presets));
+		if (picked.failure) return picked.failure;
+		if (!picked.item) return CANCELLED;
+		preset = loaded.presets.find((candidate) => candidate.name === picked.item?.id);
+		if (!preset) return CANCELLED;
+	} else {
+		const found = findPreset(loaded.presets, arg);
+		if ("level" in found) return found;
+		preset = found;
+	}
+
+	if (!deps.rexBlock) {
+		return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
+	}
+	const sessionId = await deps.resolveSessionId();
+	if (!sessionId) return { level: "error", message: "Could not resolve current Rex session." };
+	const { createWindowLayout, waitBlock, captureBlock } = deps.rex;
+	if (!createWindowLayout || !waitBlock || !captureBlock) {
+		return { level: "error", message: "Rex layout creation is unavailable." };
+	}
+
+	const launched = await launchLayoutPreset(
+		{
+			rex: {
+				createWindowLayout: createWindowLayout.bind(deps.rex),
+				waitBlock: waitBlock.bind(deps.rex),
+				captureBlock: captureBlock.bind(deps.rex),
+				queryBlockProcess: deps.rex.queryBlockProcess.bind(deps.rex),
+				queryBlockPorts: deps.rex.queryBlockPorts.bind(deps.rex),
+				queryBlockProgramStatus: deps.rex.queryBlockProgramStatus.bind(deps.rex),
+			},
+			registry: deps.registry,
+			onRegistryChanged: deps.onRegistryChanged,
+			suppressBlockEvents: deps.suppressBlockEvents,
+			subscribeBlockEvents: deps.subscribeBlockEvents,
+			recordProbedStatus: deps.recordProbedStatus,
+			timers: {
+				nowMs: deps.nowMs ?? Date.now,
+				setTimer: deps.setTimer ?? setUnrefTimer,
+				clearTimer: deps.clearTimer ?? clearUnrefTimer,
+			},
+		},
+		preset,
+		{ sessionId },
+	);
+	if (!launched.ok) {
+		return {
+			level: "error",
+			message: `Failed to launch layout preset ${display(preset.name, MAX_PRESET_NAME_CHARS)}: ${display(launched.error)}`,
+		};
+	}
+	const level = launched.warnings.length > 0 || launched.readyChecks.some((check) => !check.ok) ? "warning" : "info";
+	return { level, message: launched.summary };
+}
+
 export async function runRexCommand(
 	rawArgs: string,
 	deps: RexCommandDeps,
@@ -1489,12 +1624,14 @@ export async function runRexCommand(
 			return handleOpen(tokens, deps);
 		case "forward":
 			return handleForward(tokens, deps);
+		case "layout":
+			return handleLayout(tokens, deps);
 		case "status":
 			return handleStatus(deps);
 		default:
 			return {
 				level: "warning",
-				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | panes | agents [--all] [--blocked] [--self] | focus <target> | focus [--all] | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
+				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | panes | agents [--all] [--blocked] [--self] | focus <target> | focus [--all] | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | layout [list | <preset>] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
 			};
 	}
 }
