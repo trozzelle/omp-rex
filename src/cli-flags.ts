@@ -41,6 +41,8 @@ export const OMP_FLAG_SPECS: readonly OmpFlagSpec[] = [
 	{ name: "--system-prompt-template", category: "keep", values: 1 },
 	{ name: "--append-system-prompt", category: "keep", values: 1 },
 	{ name: "--prompt-cache-key", category: "keep", values: 1 },
+	{ name: "--agent-name", category: "keep", values: 1 },
+	{ name: "--only-mcp", category: "keep", values: 1 },
 
 	// Keep (optional value)
 	{ name: "--plan", category: "keep", values: "optional" },
@@ -74,6 +76,7 @@ export const OMP_FLAG_SPECS: readonly OmpFlagSpec[] = [
 	// Drop (value = 1)
 	{ name: "--fork", category: "drop", values: 1 },
 	{ name: "--provider-session-id", category: "drop", values: 1 },
+	{ name: "--session-id", category: "drop", values: 1 },
 
 	// Drop (boolean)
 	{ name: "--continue", category: "drop", values: 0 },

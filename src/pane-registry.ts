@@ -1,6 +1,7 @@
 import { isValidPaneSpawnPlacement, type PaneSpawnPlacement } from "./config.ts";
 import {
 	REX_TERMINAL_CREATOR,
+	MAX_TERMINAL_PWD_CHARS,
 	asRecord,
 	isValidRexBlock,
 	isValidRexHost,
@@ -12,10 +13,14 @@ import {
 	type RexListeningPort,
 	type RexProgramStatus,
 	type RexServerScope,
+	type RexTerminalProgress,
+	type RexTerminalProgressState,
 } from "./rex.ts";
 import { describeProgramStatus, formatProgramState, normalizeProgramState } from "./program-status.ts";
 import type { PaneReadCursor } from "./pane-output.ts";
 import { sanitizeSingleLine } from "./text.ts";
+
+const PWD_CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/;
 
 export const PANES_ENTRY_TYPE = "omp-rex:panes";
 const MAX_UNREAD_EVENTS_PER_PANE = 10;
@@ -64,9 +69,16 @@ export interface PaneExitInfo {
 	readonly error?: string;
 	readonly at: number;
 }
+
+/** An OSC 9;4 progress report that is still showing; a `remove` report clears it instead. */
+export type ActiveTerminalProgress = {
+	readonly state: Exclude<RexTerminalProgressState, "remove">;
+	readonly progress?: number;
+};
+
 export interface PaneEventRecord {
 	readonly at: number;
-	readonly kind: "exited" | "process_finished" | "status_changed" | "closed";
+	readonly kind: "exited" | "process_finished" | "status_changed" | "closed" | "bell" | "notification";
 	readonly summary: string;
 }
 
@@ -101,6 +113,10 @@ export interface PaneEntry {
 	readonly unreadEvents: readonly PaneEventRecord[];
 	/** In-memory only; never persisted into `omp-rex:panes`. */
 	readonly readCursor?: PaneReadCursor;
+	/** The terminal title the pane last reported. In-memory only; never persisted. */
+	readonly title?: string;
+	/** The pane's active OSC 9;4 progress report; null or absent when none. In-memory only; never persisted. */
+	readonly progress?: ActiveTerminalProgress | null;
 }
 
 export interface PersistedPaneItemV1 {
@@ -205,6 +221,20 @@ export interface PaneRegistry {
 		options?: { readonly suppressUnread?: boolean },
 		scope?: PaneHostScope,
 	): PaneEventRecord | null;
+	/** Returns whether the working directory changed; a change is never an unread event. */
+	recordPwd(blockId: string, pwd: string, scope?: PaneHostScope): boolean;
+	/** Sanitizes and stores the terminal title (empty clears it). Returns whether it changed. */
+	recordTitle(blockId: string, title: string, scope?: PaneHostScope): boolean;
+	/** Stores the active OSC 9;4 progress; a `remove` report clears it. Returns whether it changed. */
+	recordProgress(blockId: string, report: RexTerminalProgress, scope?: PaneHostScope): boolean;
+	recordBell(blockId: string, at: number, scope?: PaneHostScope): PaneEventRecord | null;
+	/** Null when the sanitized notification has neither title nor body. */
+	recordNotification(
+		blockId: string,
+		notification: { readonly title: string; readonly body: string },
+		at: number,
+		scope?: PaneHostScope,
+	): PaneEventRecord | null;
 	recordDispatched(blockId: string, at: number, scope?: PaneHostScope): void;
 	recordPorts(blockId: string, ports: readonly RexListeningPort[], scope?: PaneHostScope): void;
 	recordReadCursor(blockId: string, cursor: PaneReadCursor, scope?: PaneHostScope): void;
@@ -243,6 +273,30 @@ export function formatPaneRef(label: string, blockId: string): string {
 }
 
 const MAX_HOST_DISPLAY_CHARS = 128;
+const MAX_TITLE_CHARS = 120;
+const MAX_SUMMARY_TITLE_CHARS = 64;
+const MAX_NOTIFICATION_TITLE_CHARS = 80;
+const MAX_NOTIFICATION_BODY_CHARS = 160;
+const MAX_EVENT_LABEL_CHARS = 80;
+
+function safeLabel(entry: Pick<PaneEntry, "label" | "blockId">): string {
+	return sanitizeSingleLine(entry.label, MAX_EVENT_LABEL_CHARS) || shortBlockId(entry.blockId);
+}
+
+/** `42%`, `busy`, `paused`, `paused 42%`, `error`, or `error 42%` for an active OSC 9;4 report. */
+export function describeTerminalProgress(progress: ActiveTerminalProgress): string {
+	const pct = progress.progress !== undefined ? `${progress.progress}%` : undefined;
+	switch (progress.state) {
+		case "set":
+			return pct ?? "busy";
+		case "indeterminate":
+			return "busy";
+		case "pause":
+			return pct ? `paused ${pct}` : "paused";
+		case "error":
+			return pct ? `error ${pct}` : "error";
+	}
+}
 
 export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
 	const roleTag =
@@ -260,9 +314,14 @@ export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
 		entry.ports.length > 0
 			? `, ports: ${entry.ports.map((p) => `${p.address}:${p.port}`).join(", ")}`
 			: "";
+	const titleTag =
+		entry.title && entry.title.toLowerCase() !== entry.label.toLowerCase()
+			? `, title=${JSON.stringify(sanitizeSingleLine(entry.title, MAX_SUMMARY_TITLE_CHARS))}`
+			: "";
+	const progressTag = entry.progress ? `, progress=${describeTerminalProgress(entry.progress)}` : "";
 	const hostTag =
 		entry.host !== undefined ? `, host=${sanitizeSingleLine(entry.host, MAX_HOST_DISPLAY_CHARS)}` : "";
-	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${roleTag}, ${mode}${wake}, ${state}${statusTag}${ports}${hostTag})`;
+	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${roleTag}, ${mode}${wake}, ${state}${statusTag}${titleTag}${progressTag}${ports}${hostTag})`;
 }
 
 export function getUntrackedSiblingTerminals(
@@ -570,6 +629,8 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				ports: prev?.ports ?? [],
 				unreadEvents: prev?.unreadEvents ?? [],
 				...(prev?.readCursor ? { readCursor: prev.readCursor } : {}),
+				...(prev?.title ? { title: prev.title } : {}),
+				...(prev?.progress ? { progress: prev.progress } : {}),
 			};
 			entries.set(paneKey(entry.blockId, entry.host), entry);
 			return entry;
@@ -647,6 +708,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				state: "exited",
 				lastExit: exit,
 				programStatus: null,
+				progress: null,
 				unreadEvents: appendBoundedEvent(prev.unreadEvents, event),
 			});
 			return event;
@@ -654,12 +716,20 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 
 		hydrateExit(blockId: string, exit: PaneExitInfo, scope?: PaneHostScope): void {
 			const prev = find(blockId, scope);
-			if (!prev || prev.state === "exited") return;
+			if (!prev) return;
+			if (prev.state === "exited") {
+				// A late progress/status report can land after the exit was recorded; the exit still clears it.
+				if (prev.progress != null || prev.programStatus != null) {
+					replace(prev, { ...prev, programStatus: null, progress: null });
+				}
+				return;
+			}
 			replace(prev, {
 				...prev,
 				state: "exited",
 				lastExit: exit,
 				programStatus: null,
+				progress: null,
 			});
 		},
 
@@ -724,6 +794,76 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 						? appendBoundedEvent(prev.unreadEvents, event)
 						: prev.unreadEvents,
 			});
+			return event;
+		},
+
+		recordPwd(blockId: string, pwd: string, scope?: PaneHostScope): boolean {
+			if (pwd.length === 0 || pwd.length > MAX_TERMINAL_PWD_CHARS || PWD_CONTROL_CHARS_RE.test(pwd)) return false;
+			const prev = find(blockId, scope);
+			if (!prev || prev.cwd === pwd) return false;
+			replace(prev, { ...prev, cwd: pwd });
+			return true;
+		},
+
+		recordTitle(blockId: string, title: string, scope?: PaneHostScope): boolean {
+			const prev = find(blockId, scope);
+			if (!prev) return false;
+			const clean = sanitizeSingleLine(title, MAX_TITLE_CHARS);
+			if ((prev.title ?? "") === clean) return false;
+			const { title: _previous, ...rest } = prev;
+			replace(prev, clean ? { ...rest, title: clean } : rest);
+			return true;
+		},
+
+		recordProgress(blockId: string, report: RexTerminalProgress, scope?: PaneHostScope): boolean {
+			const prev = find(blockId, scope);
+			if (!prev) return false;
+			// An exited pane has no live program left to report progress.
+			if (prev.state === "exited" && report.state !== "remove") return false;
+			if (report.state === "remove") {
+				if (!prev.progress) return false;
+				replace(prev, { ...prev, progress: null });
+				return true;
+			}
+			const next: ActiveTerminalProgress = {
+				state: report.state,
+				...(report.progress !== undefined ? { progress: report.progress } : {}),
+			};
+			if (prev.progress?.state === next.state && prev.progress.progress === next.progress) return false;
+			replace(prev, { ...prev, progress: next });
+			return true;
+		},
+
+		recordBell(blockId: string, at: number, scope?: PaneHostScope): PaneEventRecord | null {
+			const prev = find(blockId, scope);
+			if (!prev) return null;
+			const event: PaneEventRecord = {
+				at,
+				kind: "bell",
+				summary: `${safeLabel(prev)} [${shortBlockId(blockId)}] rang bell`,
+			};
+			replace(prev, { ...prev, unreadEvents: appendBoundedEvent(prev.unreadEvents, event) });
+			return event;
+		},
+
+		recordNotification(
+			blockId: string,
+			notification: { readonly title: string; readonly body: string },
+			at: number,
+			scope?: PaneHostScope,
+		): PaneEventRecord | null {
+			const prev = find(blockId, scope);
+			if (!prev) return null;
+			const title = sanitizeSingleLine(notification.title, MAX_NOTIFICATION_TITLE_CHARS);
+			const body = sanitizeSingleLine(notification.body, MAX_NOTIFICATION_BODY_CHARS);
+			if (!title && !body) return null;
+			const detail = title && body ? `${title}: ${body}` : title || body;
+			const event: PaneEventRecord = {
+				at,
+				kind: "notification",
+				summary: `${safeLabel(prev)} [${shortBlockId(blockId)}] notification: ${detail}`,
+			};
+			replace(prev, { ...prev, unreadEvents: appendBoundedEvent(prev.unreadEvents, event) });
 			return event;
 		},
 

@@ -16,7 +16,7 @@ import type { RexRemoteToolDefinition } from "../src/rex-remote-tool.ts";
 import type { RexUiComponent, RexUiTheme } from "../src/rex-ui.ts";
 import type { ProcessExecResult } from "../src/rex.ts";
 import { createMemoryRexProcessAdapter, type MemoryRexProcessAdapter } from "./adapters.ts";
-import { blockClosedLine, blockEventLine, flushAsync } from "./helpers.ts";
+import { blockClosedLine, blockEventLine, flushAsync, sessionEventLine } from "./helpers.ts";
 function createFakePi() {
 	const handlers = new Map<string, (event: unknown, ctx: OmpExtensionContext) => unknown>();
 	const commands = new Map<
@@ -2037,7 +2037,7 @@ function createSessionProc(opts: { capture?: string; waitExitCode?: number } = {
 					}),
 				};
 			}
-			if (args[0] === "split") {
+			if (args[0] === "split" || args[0] === "run") {
 				spawned.push("block:01a2-own100");
 				return { ok: true, stdout: JSON.stringify({ block_ids: ["block:01a2-own100"] }) };
 			}
@@ -3143,5 +3143,259 @@ describe("omp-rex when a pane on another Rex host shares a local sibling's block
 		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
 		expect(argsOf(proc)).toContainEqual(["-S", GPU, "block", "close", SHARED]);
 		expect(prompt()?.split("\n")).toContain(siblingLine);
+	});
+});
+
+describe("omp-rex client awareness and live terminal events", () => {
+	interface ClientFixture {
+		readonly client_id: string;
+		readonly connection_state: "connected" | "lost";
+		readonly session_ids: readonly string[];
+		readonly info: { readonly kind: string; readonly platform: string; readonly label?: string };
+	}
+	const appClient = (id: string, platform: string, label?: string): ClientFixture => ({
+		client_id: id,
+		connection_state: "connected",
+		session_ids: ["session:s1"],
+		info: { kind: "app", platform, ...(label ? { label } : {}) },
+	});
+	const cliClient: ClientFixture = {
+		client_id: "cli1",
+		connection_state: "connected",
+		session_ids: ["session:s1"],
+		info: { kind: "cli", platform: "linux" },
+	};
+
+	/** A session whose `rex client ls` answers from `state.clients` (null: the call fails). */
+	function setup(initial: readonly ClientFixture[] | null, config: Partial<OmpRexConfig> = {}) {
+		const state: { clients: readonly ClientFixture[] | null; lookups: number } = { clients: initial, lookups: 0 };
+		const base = createSessionProc({ capture: "ok\n", waitExitCode: 0 });
+		const proc = createMemoryRexProcessAdapter({
+			exec: (bin, args, ...rest) => {
+				if (args[0] === "client" && args[1] === "ls") {
+					state.lookups++;
+					return state.clients
+						? { ok: true, stdout: JSON.stringify({ clients: state.clients }) }
+						: { ok: false, error: "rex_server_unreachable" };
+				}
+				return (base as unknown as { exec: (...a: unknown[]) => Promise<ProcessExecResult> }).exec(
+					bin,
+					args,
+					...rest,
+				);
+			},
+		});
+		const fake = createFakePi();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "off", closeOwnedOnExit: false, ...config },
+			env: { REX_BLOCK: SELF },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+		const ui = createUiCtx();
+		const prompt = () =>
+			(fake.handlers.get("before_agent_start")?.({ systemPrompt: "Base" }, ui.ctx) as { systemPrompt?: string })
+				?.systemPrompt ?? "";
+		const clientLines = () => prompt().split("\n").filter((line) => line.startsWith("Attached Rex clients:"));
+		const spawnCalls = () => proc.calls.map((c) => c.args).filter((a) => a[0] === "split" || a[0] === "run");
+		const tool = () => fake.tools.get("rex_pane")!;
+		return { fake, proc, ui, state, prompt, clientLines, spawnCalls, tool };
+	}
+
+	test("session start fetches the attached clients once and shows them in the context", async () => {
+		const h = setup([appClient("a1", "macos", "Ada"), cliClient]);
+		await h.fake.handlers.get("session_start")?.({}, h.ui.ctx);
+
+		expect(h.state.lookups).toBe(1);
+		expect(h.proc.calls.map((c) => c.args).filter((a) => a[0] === "client")).toEqual([
+			["client", "ls", "-s", "session:s1", "--json"],
+		]);
+		expect(h.clientLines()).toEqual(['Attached Rex clients: macos ("Ada")']);
+		// Reading the context uses the cache, never another lookup.
+		expect(h.state.lookups).toBe(1);
+		await h.fake.handlers.get("session_shutdown")?.({}, h.ui.ctx);
+	});
+
+	test("a detached session says so in the context, and an unreachable client list adds no line", async () => {
+		const detached = setup([cliClient]);
+		await detached.fake.handlers.get("session_start")?.({}, detached.ui.ctx);
+		expect(detached.clientLines()).toEqual(["Attached Rex clients: none (detached)"]);
+		await detached.fake.handlers.get("session_shutdown")?.({}, detached.ui.ctx);
+
+		const unknown = setup(null);
+		await unknown.fake.handlers.get("session_start")?.({}, unknown.ui.ctx);
+		expect(unknown.clientLines()).toEqual([]);
+		expect(unknown.prompt()).toContain(REX_CONTEXT_MARKER);
+		await unknown.fake.handlers.get("session_shutdown")?.({}, unknown.ui.ctx);
+	});
+
+	test("a reconcile drops what it knew: a client list that then fails leaves no stale line", async () => {
+		const h = setup([appClient("a1", "macos")]);
+		await h.fake.handlers.get("session_start")?.({}, h.ui.ctx);
+		expect(h.clientLines()).toEqual(["Attached Rex clients: macos"]);
+
+		h.state.clients = null;
+		await h.fake.handlers.get("session_switch")?.({}, h.ui.ctx);
+		expect(h.clientLines()).toEqual([]);
+		await h.fake.handlers.get("session_shutdown")?.({}, h.ui.ctx);
+	});
+
+	test("a mobile-only session opens omitted-placement panes in a window; an explicit placement still wins", async () => {
+		const h = setup([appClient("a1", "ios")]);
+		await h.fake.handlers.get("session_start")?.({}, h.ui.ctx);
+
+		const spawned = await h.tool().execute("s1", { action: "spawn", command: ["bun", "dev"], label: "dev" }, undefined, undefined, {
+			cwd: "/repo",
+		});
+		expect(spawned.details).toMatchObject({ placement: "window" });
+		expect(h.spawnCalls()[0]?.slice(0, 3)).toEqual(["run", "-s", "session:s1"]);
+
+		await h.tool().execute("s2", { action: "spawn", command: ["bun", "test"], label: "tests", placement: "split-below" }, undefined, undefined, {
+			cwd: "/repo",
+		});
+		expect(h.spawnCalls()[1]).toContain("--split=below");
+		// The cached answer served both, so spawning never queried again.
+		expect(h.state.lookups).toBe(1);
+		await h.fake.handlers.get("session_shutdown")?.({}, h.ui.ctx);
+	});
+
+	test("a desktop app keeps the configured placement", async () => {
+		const h = setup([appClient("a1", "macos"), appClient("a2", "ios")]);
+		await h.fake.handlers.get("session_start")?.({}, h.ui.ctx);
+
+		const spawned = await h.tool().execute("s1", { action: "spawn", command: ["bun", "dev"], label: "dev" }, undefined, undefined, {
+			cwd: "/repo",
+		});
+		expect(spawned.details).toMatchObject({ placement: DEFAULT_CONFIG.defaultPlacement });
+		await h.fake.handlers.get("session_shutdown")?.({}, h.ui.ctx);
+	});
+
+	test("handoff in a detached session fails before opening a pane, and allowDetached opens it anyway", async () => {
+		const h = setup([cliClient]);
+		await h.fake.handlers.get("session_start")?.({}, h.ui.ctx);
+		const lookupsBefore = h.state.lookups;
+
+		const blocked = await h.tool().execute("h1", { action: "handoff", command: ["git", "rebase", "-i"] }, undefined, undefined, {
+			cwd: "/repo",
+		});
+		expect(blocked.isError).toBe(true);
+		expect(blocked.details).toEqual({ error: "no_interactive_client" });
+		expect(h.spawnCalls()).toEqual([]);
+		// The guard always asks Rex afresh, however recent the cache is.
+		expect(h.state.lookups).toBe(lookupsBefore + 1);
+
+		const allowed = await h.tool().execute(
+			"h2",
+			{ action: "handoff", command: ["git", "rebase", "-i"], allowDetached: true },
+			undefined,
+			undefined,
+			{ cwd: "/repo" },
+		);
+		expect(allowed.isError).toBeFalsy();
+		expect(allowed.details).toMatchObject({ action: "handoff", outcome: "exited", exitCode: 0 });
+		expect(h.spawnCalls()).toHaveLength(1);
+		expect(h.state.lookups).toBe(lookupsBefore + 1);
+		await h.fake.handlers.get("session_shutdown")?.({}, h.ui.ctx);
+	});
+
+	test("the handoff guard sees an app that attached after the cache was filled", async () => {
+		const h = setup([cliClient]);
+		await h.fake.handlers.get("session_start")?.({}, h.ui.ctx);
+		expect(h.clientLines()).toEqual(["Attached Rex clients: none (detached)"]);
+
+		h.state.clients = [cliClient, appClient("a1", "macos")];
+		const res = await h.tool().execute("h1", { action: "handoff", command: ["vim"] }, undefined, undefined, { cwd: "/repo" });
+		expect(res.isError).toBeFalsy();
+		expect(h.spawnCalls()).toHaveLength(1);
+		// The forced lookup refreshed the cache the context reads.
+		expect(h.clientLines()).toEqual(["Attached Rex clients: macos"]);
+		await h.fake.handlers.get("session_shutdown")?.({}, h.ui.ctx);
+	});
+
+	test("a client lifecycle event on the stream refreshes the cache, and the next spawn adapts", async () => {
+		const h = setup([appClient("a1", "macos")]);
+		await h.fake.handlers.get("session_start")?.({}, h.ui.ctx);
+		await h.fake.commands.get("rex")!.handler("watch sib200", h.ui.ctx);
+		const stream = h.proc.eventStreams.at(-1)!;
+		expect(h.clientLines()).toEqual(["Attached Rex clients: macos"]);
+		const lookups = h.state.lookups;
+
+		h.state.clients = [appClient("a2", "ios", "Pocket")];
+		stream.emitLine(JSON.stringify({ type: "client_detached" }));
+		await flushAsync();
+
+		expect(h.state.lookups).toBe(lookups + 1);
+		expect(h.clientLines()).toEqual(['Attached Rex clients: ios ("Pocket")']);
+		const spawned = await h.tool().execute("s1", { action: "spawn", command: ["bun", "dev"], label: "dev" }, undefined, undefined, {
+			cwd: "/repo",
+		});
+		expect(spawned.details).toMatchObject({ placement: "window" });
+		await h.fake.handlers.get("session_shutdown")?.({}, h.ui.ctx);
+	});
+
+	test("a lifecycle event nested in a session event refreshes too, and none refreshes after shutdown", async () => {
+		const h = setup([appClient("a1", "macos")]);
+		await h.fake.handlers.get("session_start")?.({}, h.ui.ctx);
+		await h.fake.commands.get("rex")!.handler("watch sib200", h.ui.ctx);
+		const stream = h.proc.eventStreams.at(-1)!;
+		const lookups = h.state.lookups;
+
+		stream.emitLine(sessionEventLine({ type: "client_attached" }));
+		await flushAsync();
+		expect(h.state.lookups).toBe(lookups + 1);
+
+		await h.fake.handlers.get("session_shutdown")?.({}, h.ui.ctx);
+		stream.emitLine(JSON.stringify({ type: "client_attached" }));
+		await flushAsync();
+		expect(h.state.lookups).toBe(lookups + 1);
+	});
+
+	test("/rex status shows the attached clients from a fresh lookup", async () => {
+		const h = setup([appClient("a1", "macos", "Ada")]);
+		await h.fake.handlers.get("session_start")?.({}, h.ui.ctx);
+		h.state.clients = [appClient("a1", "macos", "Ada"), appClient("a2", "ios")];
+		const lookups = h.state.lookups;
+
+		await h.fake.commands.get("rex")!.handler("status", h.ui.ctx);
+
+		expect(h.state.lookups).toBe(lookups + 1);
+		expect(h.ui.notes.at(-1)?.msg).toContain('  Attached clients: macos ("Ada"), ios');
+		await h.fake.handlers.get("session_shutdown")?.({}, h.ui.ctx);
+	});
+
+	test("terminal events flow through the watcher into the status bar, the pane summary, and the unread events", async () => {
+		const h = setup([appClient("a1", "macos")]);
+		await h.fake.handlers.get("session_start")?.({}, h.ui.ctx);
+		await h.fake.commands.get("rex")!.handler("watch sib200", h.ui.ctx);
+		const stream = h.proc.eventStreams.at(-1)!;
+		const sib = "block:01a2-sib200";
+		expect(h.ui.lastStatus()).toBe("<dim>rex: 1 pane</dim>");
+
+		stream.emitLine(blockEventLine(sib, "progress_report", { state: "set", progress: 42 }));
+		await flushAsync();
+		expect(h.ui.lastStatus()).toBe("<accent>rex: 1 pane · 42%</accent>");
+
+		stream.emitLine(blockEventLine(sib, "progress_report", { state: "error", progress: 80 }));
+		await flushAsync();
+		expect(h.ui.lastStatus()).toBe("<error>rex: 1 pane · 1 error</error>");
+
+		stream.emitLine(blockEventLine(sib, "progress_report", { state: "remove" }));
+		stream.emitLine(blockEventLine(sib, "title_changed", { title: "vim main.ts" }));
+		stream.emitLine(blockEventLine(sib, "progress_report", { state: "indeterminate" }));
+		await flushAsync();
+		expect(h.ui.lastStatus()).toBe("<accent>rex: 1 pane · 1 busy</accent>");
+
+		stream.emitLine(blockEventLine(sib, "bell", {}));
+		stream.emitLine(blockEventLine(sib, "desktop_notification", { title: "Build", body: "done" }));
+		await flushAsync();
+		expect(h.ui.notes.some((n) => n.level === "info" && n.msg.includes("Build — done"))).toBe(true);
+
+		const prompt = h.prompt();
+		expect(prompt).toContain('title="vim main.ts"');
+		expect(prompt).toContain("progress=busy");
+		expect(prompt).toContain("Recent Rex pane events:");
+		expect(prompt).toContain("rang bell");
+		expect(prompt).toContain("Attached Rex clients: macos");
+		await h.fake.handlers.get("session_shutdown")?.({}, h.ui.ctx);
 	});
 });

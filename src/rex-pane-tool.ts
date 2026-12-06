@@ -70,6 +70,7 @@ import {
 	type AgentRadarScope,
 	type AgentRadarStateFilter,
 } from "./rex-agents.ts";
+import type { SessionClientSummary } from "./rex-clients.ts";
 import {
 	asRecord,
 	isValidRexBlock,
@@ -137,6 +138,8 @@ export interface RexPaneToolParams {
 	readonly ignoreCase?: boolean;
 	readonly sinceLastRead?: boolean;
 	readonly host?: string;
+	/** For handoff: skip the check that an interactive Rex app client is attached to the session. */
+	readonly allowDetached?: boolean;
 	readonly session?: string;
 }
 
@@ -200,6 +203,14 @@ export interface RexPaneToolDeps {
 	readonly subscribeBlockEvents: (blockId: string, listener: BlockEventListener, scope?: BlockEventScope) => () => void;
 	/** The pane watcher's status sink for statuses a status wait probes. */
 	readonly recordProbedStatus: (blockId: string, status: RexProgramStatus | null, scope?: PaneHostScope) => void;
+	/**
+	 * The Rex clients attached to a session. `force` bypasses any cache; null means they could not be determined,
+	 * in which case callers proceed as if nothing were known.
+	 */
+	readonly getSessionClients?: (
+		sessionId: string,
+		options?: { readonly force?: boolean; readonly signal?: AbortSignal },
+	) => Promise<SessionClientSummary | null>;
 	readonly ompBinPath?: string;
 	/** Source for the omp profile variables forwarded to workers (defaults to process.env). */
 	readonly env?: Readonly<Record<string, string | undefined>>;
@@ -298,6 +309,7 @@ const PARAM_DEFAULTS: Readonly<Record<string, unknown>> = {
 	includeOutput: true,
 	sinceLastRead: false,
 	returnWhen: "all",
+	allowDetached: false,
 };
 
 /** True when `key` is set to something other than its no-op default. */
@@ -328,6 +340,34 @@ async function resolveSessionOrError(
 		};
 	}
 	return { ok: true, sessionId };
+}
+
+/**
+ * Where a pane with no explicit placement opens in this OMP session's own Rex session: the configured default,
+ * except that a session only iOS apps are attached to gets a window, as a split there would be cramped.
+ * Clients that cannot be determined leave the configured default.
+ */
+async function resolveDefaultLocalPlacement(
+	deps: Pick<RexPaneToolDeps, "getSessionClients" | "config">,
+	sessionId: string,
+	signal?: AbortSignal,
+): Promise<PaneSpawnPlacement> {
+	const clients = await deps.getSessionClients?.(sessionId, { force: false, signal });
+	return clients?.isMobileOnly ? "window" : deps.config.defaultPlacement;
+}
+
+/** The placement of a new pane: explicit, else "window" on a remote host, else the local default. Null when aborted while deciding. */
+async function resolveSpawnPlacement(
+	deps: Pick<RexPaneToolDeps, "getSessionClients" | "config">,
+	explicit: PaneSpawnPlacement | undefined,
+	host: string | undefined,
+	sessionId: string,
+	signal?: AbortSignal,
+): Promise<PaneSpawnPlacement | null> {
+	if (explicit !== undefined) return explicit;
+	if (host !== undefined) return "window";
+	const placement = await resolveDefaultLocalPlacement(deps, sessionId, signal);
+	return signal?.aborted ? null : placement;
 }
 
 /** Where a spawn or an agent scan runs when it is not in this OMP session. */
@@ -762,8 +802,8 @@ async function handleSpawn(
 	if (!session.ok) return session.result;
 	const location = paneLocation(host, session.sessionId);
 
-	const placement: PaneSpawnPlacement =
-		layout.value.placement ?? (host !== undefined ? "window" : deps.config.defaultPlacement);
+	const placement = await resolveSpawnPlacement(deps, layout.value.placement, host, session.sessionId, signal);
+	if (placement === null) return errorResult("rex_pane spawn aborted.");
 	const { label, cwd } = resolveSpawnLabelAndCwd(common.value, deps.registry, ctx, undefined, host !== undefined);
 
 	const spawned = await deps.rex.spawnBlock(
@@ -1083,9 +1123,28 @@ async function handleHandoff(
 	}
 	const waitArgs = validateWaitOutputArgs(raw, "handoff");
 	if (!waitArgs.ok) return waitArgs.result;
+	if (!isOptionalBoolean(raw.allowDetached)) return errorResult("handoff allowDetached must be a boolean.");
 
 	const session = await resolveSessionOrError(deps, "handoff", signal);
 	if (!session.ok) return session.result;
+
+	if (raw.allowDetached !== true && deps.getSessionClients) {
+		// A fresh answer: a handoff that opens where nobody can see it would wait out its whole timeout.
+		const clients = await deps.getSessionClients(session.sessionId, { force: true, signal });
+		if (signal?.aborted) return errorResult("rex_pane handoff aborted.");
+		if (clients !== null && !clients.hasInteractiveApp) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: "Cannot start interactive handoff: no interactive Rex app client is attached to this session. Attach a Rex app first, or retry with allowDetached: true to wait for a client to attach.",
+					},
+				],
+				isError: true,
+				details: { error: "no_interactive_client" },
+			};
+		}
+	}
 
 	const { label, cwd } = resolveSpawnLabelAndCwd(common.value, deps.registry, ctx);
 
@@ -1368,8 +1427,8 @@ async function handleWorker(
 	const spawnEnv = await resolveWorkerSpawnEnv(deps, warnings, signal, host);
 	if (signal?.aborted) return errorResult("rex_pane worker aborted.");
 
-	const placement: PaneSpawnPlacement =
-		layout.value.placement ?? (host !== undefined ? "window" : deps.config.defaultPlacement);
+	const placement = await resolveSpawnPlacement(deps, layout.value.placement, host, session.sessionId, signal);
+	if (placement === null) return errorResult("rex_pane worker aborted.");
 	const { label, cwd } = resolveSpawnLabelAndCwd(
 		{ command, ...labelCwd.value },
 		deps.registry,
@@ -1532,7 +1591,7 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 					type: "string",
 					enum: [...PANE_SPAWN_PLACEMENTS],
 					description:
-						"For spawn/worker: split-right, split-below, split-left, split-above, window, or float.",
+						"For spawn/worker: split-right, split-below, split-left, split-above, window, or float. When omitted, the configured default applies, except that a session with only iOS Rex apps attached gets 'window'.",
 				},
 				ratio: {
 					type: "number",
@@ -1699,6 +1758,11 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 					description:
 						"For spawn/worker/agents: run on this Rex host (a label from rex_remote hosts, or a server address) instead of this OMP session's Rex server. Remote panes are tracked like local ones, so read/send/close/list/wait need no host (handoff is local only). On a host, panes default to placement 'window' and start in the host's default directory unless cwd (a path on that host) is set; workers run omp from the host's PATH and get OMP_PROFILE/PI_PROFILE (not this machine's PI_CODING_AGENT_DIR) when its Rex supports --env.",
 				},
+				allowDetached: {
+					type: "boolean",
+					description:
+						"For handoff: start the interactive handoff even when no interactive Rex app client is attached to this session (default false). Without it, handoff fails fast when the session is detached; with it, the pane opens and waits for a client to attach.",
+				},
 				session: {
 					type: "string",
 					description:
@@ -1722,6 +1786,12 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				if (misplaced.length > 0) {
 					const verb = misplaced.length === 1 ? "it applies" : "they apply";
 					return errorResult(`${raw.action} does not accept ${misplaced.join(" or ")}; ${verb} only to wait.`);
+				}
+			}
+
+			if (typeof raw.action === "string" && VALID_ACTIONS.has(raw.action) && raw.action !== "handoff") {
+				if (isExplicit(raw, "allowDetached")) {
+					return errorResult(`${raw.action} does not accept allowDetached; it applies only to handoff.`);
 				}
 			}
 

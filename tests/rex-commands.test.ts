@@ -470,6 +470,64 @@ describe("/rex commands", () => {
 		expect(res.message).toContain("missing env keep for OMP_PROFILE");
 	});
 
+	test("/rex status shows the attached clients right after the server line, and omits it when unknown or without a hook", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "server" && args[1] === "status") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ rex_version: "0.1.0-preview.27", api_revision: 30 }),
+					};
+				}
+				return { ok: true, stdout: JSON.stringify({ records: [] }) };
+			},
+		});
+		const rex = createRexClient({ processPort: proc, execPath: "/Users/u/.local/bin/omp" });
+		const asked: string[] = [];
+		const base = {
+			rex,
+			registry: createPaneRegistry("block:self"),
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		};
+
+		const withClients = await runRexCommand("status", {
+			...base,
+			getSessionClients: async (sessionId: string) => {
+				asked.push(sessionId);
+				return {
+					interactiveApps: [],
+					hasInteractiveApp: false,
+					isMobileOnly: false,
+					platforms: [],
+					display: "none (detached)\n\u001b[31m",
+				};
+			},
+		});
+		const lines = withClients.message.split("\n");
+		const serverIdx = lines.findIndex((line) => line.startsWith("  Rex server:"));
+		expect(serverIdx).toBeGreaterThan(0);
+		expect(lines[serverIdx + 1]).toBe("  Attached clients: none (detached)");
+		expect(asked).toEqual(["session:s1"]);
+
+		const unknown = await runRexCommand("status", { ...base, getSessionClients: async () => null });
+		expect(unknown.message).not.toContain("Attached clients");
+		const noHook = await runRexCommand("status", base);
+		expect(noHook.message).not.toContain("Attached clients");
+		const noSession = await runRexCommand("status", {
+			...base,
+			resolveSessionId: async () => null,
+			getSessionClients: async () => {
+				throw new Error("must not be asked without a session");
+			},
+		});
+		expect(noSession.message).not.toContain("Attached clients");
+	});
+
 	test("/rex rule --write --env and --no-env write expected env rules to disk", async () => {
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-rule-cmd-"));
 		try {

@@ -394,6 +394,29 @@ describe("buildServerFocusPickerItems", () => {
 		expect(items[1].label).toContain("working");
 	});
 
+	test("names the child that drives the urgency when the root status is calmer", () => {
+		const [driven, rootDriven, unmatched] = buildServerFocusPickerItems(
+			[
+				agent("block:aaa111", "blocked", {}, {
+					status: { state: "working" },
+					children: [
+						{ id: "c1", state: "idle" },
+						{ id: "c2", state: "blocked", kind: "permission" },
+						{ id: "c3", state: "blocked", kind: "input" },
+					],
+				}),
+				agent("block:bbb222", "blocked", { kind: "permission" }, {
+					children: [{ id: "c1", state: "idle" }],
+				}),
+				agent("block:ccc333", "error", {}, { status: { state: "idle" } }),
+			],
+			[],
+		);
+		expect(driven.label).toBe("aaa111 [aaa111] (working, agent, child blocked(permission), session main)");
+		expect(rootDriven.label).not.toContain("child");
+		expect(unmatched.label).toContain("idle, agent, child error");
+	});
+
 	test("dedupes repeated agents and keeps labels unique", () => {
 		const items = buildServerFocusPickerItems(
 			[
@@ -534,5 +557,98 @@ describe("buildUnwatchPickerItems", () => {
 			{ id: "block:dup111", label: "logs [dup111] (watched, ro)" },
 			{ id: "block:dup111", label: "far-logs [dup111] (watched, ro, host: gpu-box)", host: "gpu-box" },
 		]);
+	});
+});
+
+describe("formatRexStatusBar terminal progress", () => {
+	const prog = (blockId: string, progress: PaneEntry["progress"], overrides: Partial<PaneEntry> = {}) =>
+		pane(blockId, { progress, ...overrides });
+
+	test("a single determinate OSC 9;4 pane is shown as a percentage in accent", () => {
+		expect(formatRexStatusBar([prog("block:a1", { state: "set", progress: 42 })], "running", markerTheme)).toBe(
+			"<accent>rex: 1 pane · 42%</accent>",
+		);
+	});
+
+	test("indeterminate, set-without-number, and multiple progress panes count as busy", () => {
+		expect(formatRexStatusBar([prog("block:a1", { state: "indeterminate" })], "running", markerTheme)).toBe(
+			"<accent>rex: 1 pane · 1 busy</accent>",
+		);
+		expect(formatRexStatusBar([prog("block:a1", { state: "set" })], "running")).toBe("rex: 1 pane · 1 busy");
+		const two = [prog("block:a1", { state: "set", progress: 10 }), prog("block:a2", { state: "set", progress: 20 })];
+		expect(formatRexStatusBar(two, "running", markerTheme)).toBe("<accent>rex: 2 panes · 2 busy</accent>");
+		const mixed = [prog("block:a1", { state: "set", progress: 10 }), prog("block:a2", { state: "indeterminate" })];
+		expect(formatRexStatusBar(mixed, "running")).toBe("rex: 2 panes · 2 busy");
+	});
+
+	test("paused panes are dim and only shown when nothing is busy", () => {
+		expect(formatRexStatusBar([prog("block:a1", { state: "pause", progress: 5 })], "running", markerTheme)).toBe(
+			"<dim>rex: 1 pane · 1 paused</dim>",
+		);
+		const entries = [prog("block:a1", { state: "pause" }), prog("block:a2", { state: "indeterminate" })];
+		expect(formatRexStatusBar(entries, "running")).toBe("rex: 2 panes · 1 busy");
+	});
+
+	test("progress outranks reconnecting but not working, errors, or blocked", () => {
+		const p = prog("block:a1", { state: "set", progress: 7 });
+		expect(formatRexStatusBar([p], "reconnecting")).toBe("rex: 1 pane · 7%");
+		expect(formatRexStatusBar([p, withStatus("block:a2", "working")], "reconnecting")).toBe(
+			"rex: 2 panes · 1 working (7%)",
+		);
+		expect(formatRexStatusBar([p, withStatus("block:a2", "error")], "running")).toBe("rex: 2 panes · 1 error");
+		expect(formatRexStatusBar([p, withStatus("block:a2", "blocked")], "running")).toBe(
+			"rex: 2 panes · 1 blocked!",
+		);
+	});
+
+	test("an OSC 9;4 error counts as an error and outranks working", () => {
+		expect(
+			formatRexStatusBar([prog("block:a1", { state: "error" }), withStatus("block:a2", "working")], "running", markerTheme),
+		).toBe("<error>rex: 2 panes · 1 error</error>");
+	});
+
+	test("working appends the percentage only when exactly one pane reports one", () => {
+		expect(
+			formatRexStatusBar([withStatus("block:a1", "working", { programStatus: { state: "working", progress: 30 } })], "running"),
+		).toBe("rex: 1 pane · 1 working (30%)");
+		const two = [
+			withStatus("block:a1", "working", { programStatus: { state: "working", progress: 30 } }),
+			withStatus("block:a2", "working", { programStatus: { state: "working", progress: 60 } }),
+		];
+		expect(formatRexStatusBar(two, "running")).toBe("rex: 2 panes · 2 working");
+		const none = [withStatus("block:a1", "working"), withStatus("block:a2", "working")];
+		expect(formatRexStatusBar(none, "running")).toBe("rex: 2 panes · 2 working");
+	});
+
+	test("working takes its percentage from the program status, else from OSC 9;4 set progress", () => {
+		const both = withStatus("block:a1", "working", {
+			programStatus: { state: "working", progress: 30 },
+			progress: { state: "set", progress: 99 },
+		});
+		expect(formatRexStatusBar([both], "running")).toBe("rex: 1 pane · 1 working (30%)");
+		const osc = withStatus("block:a1", "working", { progress: { state: "set", progress: 55 } });
+		expect(formatRexStatusBar([osc], "running")).toBe("rex: 1 pane · 1 working (55%)");
+		const indeterminate = withStatus("block:a1", "working", { progress: { state: "indeterminate" } });
+		expect(formatRexStatusBar([indeterminate], "running")).toBe("rex: 1 pane · 1 working");
+	});
+});
+
+describe("pane picker state text with terminal progress", () => {
+	const labelOf = (entry: PaneEntry): string => buildFocusPickerItems([entry], [])[0]!.label;
+
+	test("running panes without a program status show the OSC 9;4 progress suffix", () => {
+		const fg = { pid: 1, name: "cargo" };
+		expect(labelOf(pane("block:a1", { foreground: fg, progress: { state: "set", progress: 42 } }))).toContain(
+			"running: cargo (42%)",
+		);
+		expect(labelOf(pane("block:a1", { progress: { state: "pause" } }))).toContain("running (paused)");
+		expect(labelOf(pane("block:a1", { progress: { state: "error" } }))).toContain("running (error)");
+		expect(labelOf(pane("block:a1", { progress: { state: "indeterminate" } }))).toContain("running (busy)");
+		expect(labelOf(pane("block:a1"))).toContain("(owned, running)");
+	});
+
+	test("program status text wins over OSC progress", () => {
+		const label = labelOf(withStatus("block:a1", "working", { progress: { state: "set", progress: 42 } }));
+		expect(label).not.toContain("42%");
 	});
 });

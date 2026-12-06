@@ -11,6 +11,7 @@ import {
 import { describeProgramStatus, formatStatusDetail, normalizeProgramState } from "./program-status.ts";
 import {
 	normalizeRexHost,
+	normalizeTerminalPwd,
 	parseSessionEventLine,
 	sameRexHost,
 	type RexBlockInfo,
@@ -50,6 +51,8 @@ export interface PaneWatcherDeps {
 	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
 	/** Fires when the watcher status transitions or a tracked pane's state mutates. */
 	readonly onStateChanged?: () => void;
+	/** Fires when a client attaches to, detaches from, or changes connection state on the local session. */
+	readonly onClientsChanged?: () => void;
 	readonly nowMs?: () => number;
 	readonly setTimer?: (fn: () => void, delayMs: number) => unknown;
 	readonly clearTimer?: (handle: unknown) => void;
@@ -79,7 +82,7 @@ export interface SuppressBlockEventsOptions {
  * should re-read state. A block that vanished in the gap gets a synthetic `block_closed`.
  */
 export type BlockStreamEvent =
-	| Exclude<RexSessionEvent, { readonly kind: "other" }>
+	| Exclude<RexSessionEvent, { readonly kind: "other" | "clients_changed" }>
 	| { readonly kind: "stream_resumed"; readonly blockId: string };
 
 export type BlockEventListener = (event: BlockStreamEvent) => void;
@@ -141,6 +144,11 @@ const WAKE_TAIL_LINES = 40;
 const MAX_WAKE_TAIL_CHARS = 8192;
 const MAX_LABEL_DISPLAY_CHARS = 80;
 const MAX_DETAIL_DISPLAY_CHARS = 160;
+const MAX_NOTIFICATION_TITLE_DISPLAY_CHARS = 80;
+/** A terminal that rings in a loop leaves one unread bell event per window, not one per ring. */
+const BELL_DEBOUNCE_MS = 10_000;
+/** Desktop notifications are all recorded; at most one toast per pane per window is shown. */
+const NOTIFICATION_TOAST_COOLDOWN_MS = 5_000;
 
 function safeDisplayLabel(label: string, blockId: string): string {
 	return sanitizeSingleLine(label, MAX_LABEL_DISPLAY_CHARS) || shortBlockId(blockId);
@@ -212,6 +220,8 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		readonly muteStatus: boolean;
 		readonly keepBlockedNotifications: boolean;
 	}
+	const lastBellAt = new Map<string, { readonly host: string | undefined; readonly at: number }>();
+	const lastNotificationToastAt = new Map<string, { readonly host: string | undefined; readonly at: number }>();
 	const suppressedBlocks = new Map<string, Set<SuppressionToken>>();
 	/** Blocks whose exit a wait already reported (pane key -> host). */
 	const handledExitBlocks = new Map<string, string | undefined>();
@@ -472,6 +482,14 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		});
 	}
 
+	/** Forgets the per-pane cooldown marks of a pane that is gone. */
+	function forgetPaneMarks(key: string): void {
+		lastWakeAt.delete(key);
+		handledExitBlocks.delete(key);
+		lastBellAt.delete(key);
+		lastNotificationToastAt.delete(key);
+	}
+
 	function handleLine(slot: StreamSlot, line: string): void {
 		const parsed = parseSessionEventLine(line);
 		if (!parsed) return;
@@ -480,6 +498,16 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		slot.backoffMs = INITIAL_BACKOFF_MS;
 
 		if (parsed.kind === "other") return;
+		if (parsed.kind === "clients_changed") {
+			// Only the local session's clients are reported; a remote stream's are not ours to show.
+			if (slot.host !== undefined) return;
+			try {
+				deps.onClientsChanged?.();
+			} catch {
+				// Client list refresh errors must never disrupt watcher event processing.
+			}
+			return;
+		}
 		// A stream only speaks for the blocks of its own host and session, and for the pane of that host.
 		const { blockId } = parsed;
 		const where: PaneHostScope = { host: slot.host };
@@ -491,8 +519,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		if (parsed.kind === "block_closed") {
 			// Only a block of the local session can be one of its siblings: a remote block may share its ID.
 			if (slot.host === undefined) deps.onBlocksClosed?.([blockId]);
-			lastWakeAt.delete(key);
-			handledExitBlocks.delete(key);
+			forgetPaneMarks(key);
 			const suppressed = isSuppressed(key);
 			const removed = suppressed
 				? deps.registry.remove(blockId, where)
@@ -562,6 +589,45 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 			case "ports_changed": {
 				deps.registry.recordPorts(blockId, parsed.ports, where);
 				notifyStateChanged();
+				break;
+			}
+			case "pwd_changed": {
+				const pwd = normalizeTerminalPwd(parsed.pwd);
+				if (pwd !== null && deps.registry.recordPwd(blockId, pwd, where)) notifyStateChanged();
+				break;
+			}
+			case "title_changed": {
+				if (deps.registry.recordTitle(blockId, parsed.title, where)) notifyStateChanged();
+				break;
+			}
+			case "progress_report": {
+				if (deps.registry.recordProgress(blockId, parsed.progress, where)) notifyStateChanged();
+				break;
+			}
+			case "bell": {
+				const now = nowMs();
+				const prev = lastBellAt.get(key);
+				if (prev !== undefined && now - prev.at < BELL_DEBOUNCE_MS) break;
+				lastBellAt.set(key, { host: slot.host, at: now });
+				deps.registry.recordBell(blockId, now, where);
+				break;
+			}
+			case "desktop_notification": {
+				const now = nowMs();
+				const event = deps.registry.recordNotification(
+					blockId,
+					{ title: parsed.title, body: parsed.body },
+					now,
+					where,
+				);
+				if (!event || isSuppressed(key)) break;
+				const prev = lastNotificationToastAt.get(key);
+				if (prev !== undefined && now - prev.at < NOTIFICATION_TOAST_COOLDOWN_MS) break;
+				lastNotificationToastAt.set(key, { host: slot.host, at: now });
+				const title = sanitizeSingleLine(parsed.title, MAX_NOTIFICATION_TITLE_DISPLAY_CHARS);
+				const body = sanitizeSingleLine(parsed.body, MAX_DETAIL_DISPLAY_CHARS);
+				const detail = title && body ? `${title} — ${body}` : title || body;
+				deps.notify(`Rex pane ${formatPaneRef(safeLabel, blockId)}: ${detail}`, "info");
 				break;
 			}
 		}
@@ -641,8 +707,7 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 				} else {
 					deps.registry.recordClosed(blockId, nowMs(), where);
 				}
-				lastWakeAt.delete(key);
-				handledExitBlocks.delete(key);
+				forgetPaneMarks(key);
 				changed = true;
 			}
 			if (changed) {
@@ -759,8 +824,10 @@ export function createPaneWatcher(deps: PaneWatcherDeps): PaneWatcher {
 		for (const slot of [...slots.values()]) {
 			if (covers(slot.host)) closeSlot(slot);
 		}
-		for (const [key, mark] of [...lastWakeAt]) {
-			if (covers(mark.host)) lastWakeAt.delete(key);
+		for (const marks of [lastWakeAt, lastBellAt, lastNotificationToastAt]) {
+			for (const [key, mark] of [...marks]) {
+				if (covers(mark.host)) marks.delete(key);
+			}
 		}
 		for (const [key, host] of [...handledExitBlocks]) {
 			if (covers(host)) handledExitBlocks.delete(key);
