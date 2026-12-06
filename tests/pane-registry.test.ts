@@ -1573,3 +1573,156 @@ describe("PaneRegistry panes that share a block ID across hosts", () => {
 		});
 	});
 });
+
+describe("PaneRegistry terminal state", () => {
+	function setup() {
+		const reg = createPaneRegistry("block:self");
+		reg.addOwned({ blockId: "block:o1", label: "dev", placement: "split-right", createdAt: 1 });
+		return reg;
+	}
+
+	test("recordPwd updates the cwd, reports whether it changed, and never creates an unread event", () => {
+		const reg = setup();
+		expect(reg.recordPwd("block:o1", "/work/app")).toBe(true);
+		expect(reg.get("block:o1")?.cwd).toBe("/work/app");
+		expect(reg.recordPwd("block:o1", "/work/app")).toBe(false);
+		expect(reg.recordPwd("block:o1", "/work/other")).toBe(true);
+		expect(reg.get("block:o1")?.unreadEvents).toEqual([]);
+		expect(reg.recordPwd("block:missing", "/x")).toBe(false);
+	});
+
+	test("recordTitle sanitizes, bounds, clears on empty, and reports changes", () => {
+		const reg = setup();
+		expect(reg.recordTitle("block:o1", "vim \u001b[31mfoo\u001b[0m")).toBe(true);
+		expect(reg.get("block:o1")?.title).toBe("vim foo");
+		expect(reg.recordTitle("block:o1", "vim foo")).toBe(false);
+		expect(reg.recordTitle("block:o1", "x".repeat(500))).toBe(true);
+		expect(reg.get("block:o1")?.title?.length).toBeLessThanOrEqual(120);
+		expect(reg.recordTitle("block:o1", "")).toBe(true);
+		expect(reg.get("block:o1")?.title).toBeUndefined();
+		expect(reg.recordTitle("block:o1", "")).toBe(false);
+		expect(reg.get("block:o1")?.unreadEvents).toEqual([]);
+		expect(reg.recordTitle("block:missing", "t")).toBe(false);
+	});
+
+	test("recordProgress stores, dedupes, and clears on remove", () => {
+		const reg = setup();
+		expect(reg.recordProgress("block:o1", { state: "set", progress: 42 })).toBe(true);
+		expect(reg.get("block:o1")?.progress).toEqual({ state: "set", progress: 42 });
+		expect(reg.recordProgress("block:o1", { state: "set", progress: 42 })).toBe(false);
+		expect(reg.recordProgress("block:o1", { state: "set", progress: 43 })).toBe(true);
+		expect(reg.recordProgress("block:o1", { state: "indeterminate" })).toBe(true);
+		expect(reg.get("block:o1")?.progress).toEqual({ state: "indeterminate" });
+		expect("progress" in (reg.get("block:o1")?.progress ?? {})).toBe(false);
+		expect(reg.recordProgress("block:o1", { state: "remove" })).toBe(true);
+		expect(reg.get("block:o1")?.progress ?? null).toBeNull();
+		expect(reg.recordProgress("block:o1", { state: "remove" })).toBe(false);
+		expect(reg.get("block:o1")?.unreadEvents).toEqual([]);
+		expect(reg.recordProgress("block:missing", { state: "pause" })).toBe(false);
+	});
+
+	test("recordBell appends one unread bell event", () => {
+		const reg = setup();
+		const event = reg.recordBell("block:o1", 50);
+		expect(event).toEqual({ at: 50, kind: "bell", summary: "dev [o1] rang bell" });
+		expect(reg.get("block:o1")?.unreadEvents).toEqual([event!]);
+		expect(reg.recordBell("block:missing", 51)).toBeNull();
+		expect(reg.drainUnreadEvents().map((d) => d.event.kind)).toEqual(["bell"]);
+	});
+
+	test("recordNotification sanitizes, bounds, and ignores empty notifications", () => {
+		const reg = setup();
+		expect(reg.recordNotification("block:o1", { title: "", body: "" }, 1)).toBeNull();
+		expect(reg.recordNotification("block:o1", { title: " \u001b[1m ", body: "\n" }, 1)).toBeNull();
+		expect(reg.get("block:o1")?.unreadEvents).toEqual([]);
+
+		expect(reg.recordNotification("block:o1", { title: "Build", body: "done" }, 2)).toEqual({
+			at: 2,
+			kind: "notification",
+			summary: "dev [o1] notification: Build: done",
+		});
+		expect(reg.recordNotification("block:o1", { title: "", body: "only body" }, 3)?.summary).toBe(
+			"dev [o1] notification: only body",
+		);
+		expect(reg.recordNotification("block:o1", { title: "only title", body: "" }, 4)?.summary).toBe(
+			"dev [o1] notification: only title",
+		);
+		const long = reg.recordNotification("block:o1", { title: "t".repeat(300), body: "b".repeat(300) }, 5);
+		expect(long?.summary.length).toBeLessThan(80 + 160 + 60);
+		expect(reg.recordNotification("block:missing", { title: "a", body: "b" }, 6)).toBeNull();
+	});
+
+	test("scoped methods hit only the pane of that host", () => {
+		const reg = createPaneRegistry("block:self");
+		const remote: PaneHostScope = { host: "gpu-box" };
+		reg.addOwned({ blockId: "block:dup", label: "local", placement: "split-right", createdAt: 1 });
+		reg.addOwned({
+			blockId: "block:dup",
+			label: "remote",
+			placement: "window",
+			host: "gpu-box",
+			sessionId: "session:r1",
+			createdAt: 2,
+		});
+		expect(reg.recordTitle("block:dup", "remote title", remote)).toBe(true);
+		expect(reg.recordProgress("block:dup", { state: "pause" }, remote)).toBe(true);
+		expect(reg.recordPwd("block:dup", "/r", remote)).toBe(true);
+		expect(reg.recordBell("block:dup", 1, remote)?.summary).toContain("remote");
+		expect(reg.get("block:dup", {})?.title).toBeUndefined();
+		expect(reg.get("block:dup", {})?.progress ?? null).toBeNull();
+		expect(reg.get("block:dup", {})?.unreadEvents).toEqual([]);
+	});
+
+	test("title and progress are runtime-only: kept on re-watch, cleared on exit, never persisted", () => {
+		const reg = createPaneRegistry("block:self");
+		reg.upsertWatched({ blockId: "block:w1", label: "watch", createdAt: 1 });
+		reg.recordTitle("block:w1", "shell title");
+		reg.recordProgress("block:w1", { state: "set", progress: 10 });
+		const again = reg.upsertWatched({ blockId: "block:w1", label: "watch", createdAt: 2 });
+		expect(again.title).toBe("shell title");
+		expect(again.progress).toEqual({ state: "set", progress: 10 });
+
+		const persisted = JSON.stringify(reg.toPersistedEntry("session:s1"));
+		expect(persisted).not.toContain("shell title");
+		expect(persisted).not.toContain("progress");
+
+		reg.recordExit("block:w1", { exitCode: 0, at: 5 });
+		expect(reg.get("block:w1")?.progress ?? null).toBeNull();
+		expect(reg.get("block:w1")?.title).toBe("shell title");
+
+		reg.upsertWatched({ blockId: "block:w2", label: "w2", createdAt: 1 });
+		reg.recordProgress("block:w2", { state: "error" });
+		reg.hydrateExit("block:w2", { exitCode: 1, at: 6 });
+		expect(reg.get("block:w2")?.progress ?? null).toBeNull();
+	});
+
+	test("formatPaneSummary shows a distinct title and active progress", () => {
+		const reg = setup();
+		const summary = () => formatPaneSummary(reg.get("block:o1")!);
+		expect(summary()).not.toContain("title=");
+		expect(summary()).not.toContain("progress=");
+
+		reg.recordTitle("block:o1", "DEV");
+		expect(summary()).not.toContain("title=");
+		reg.recordTitle("block:o1", 'vim "a"');
+		expect(summary()).toContain(`, title=${JSON.stringify('vim "a"')}`);
+		reg.recordTitle("block:o1", "t".repeat(100));
+		expect(summary()).toContain(`title=${JSON.stringify(`${"t".repeat(63)}…`)}`);
+
+		const cases: Array<[Parameters<PaneRegistry["recordProgress"]>[1], string]> = [
+			[{ state: "set", progress: 42 }, "progress=42%"],
+			[{ state: "set" }, "progress=busy"],
+			[{ state: "indeterminate" }, "progress=busy"],
+			[{ state: "pause" }, "progress=paused"],
+			[{ state: "pause", progress: 42 }, "progress=paused 42%"],
+			[{ state: "error" }, "progress=error"],
+			[{ state: "error", progress: 42 }, "progress=error 42%"],
+		];
+		for (const [report, text] of cases) {
+			reg.recordProgress("block:o1", report);
+			expect(summary()).toContain(`, ${text}`);
+		}
+		reg.recordProgress("block:o1", { state: "remove" });
+		expect(summary()).not.toContain("progress=");
+	});
+});

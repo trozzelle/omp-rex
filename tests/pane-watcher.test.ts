@@ -2552,3 +2552,268 @@ describe("PaneWatcher multi-host streams", () => {
 		});
 	});
 });
+
+describe("PaneWatcher terminal events", () => {
+	const HOST = "gpu-box";
+
+	function setup(options: { onClientsChanged?: () => void } = {}) {
+		const notifications: Array<{ msg: string; level: string }> = [];
+		const wakes: PaneWakePayload[] = [];
+		let stateChanges = 0;
+		const clock = { now: 10_000 };
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) =>
+				args[0] === "capture" ? { ok: true, stdout: "tail\n" } : { ok: true, stdout: "" },
+		});
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:o1",
+			label: "dev",
+			placement: "split-right",
+			wakeOnFail: true,
+			createdAt: 1,
+		});
+		const watcher = createPaneWatcher({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			wakeCooldownMs: 0,
+			nowMs: () => clock.now,
+			setTimer: () => 1,
+			clearTimer: () => {},
+			notify: (msg, level) => notifications.push({ msg, level }),
+			wake: (p) => wakes.push(p),
+			persist: () => {},
+			onStateChanged: () => {
+				stateChanges++;
+			},
+			...(options.onClientsChanged ? { onClientsChanged: options.onClientsChanged } : {}),
+		});
+		watcher.setSessionId("session:s1");
+		const local = () => proc.eventStreams.filter((s) => s.args[0] === "events").at(-1)!;
+		const remote = () => proc.eventStreams.filter((s) => s.args[0] === "-S" && s.args[1] === HOST).at(-1)!;
+		return {
+			proc,
+			registry,
+			watcher,
+			notifications,
+			wakes,
+			clock,
+			local,
+			remote,
+			stateChanges: () => stateChanges,
+		};
+	}
+
+	test("pwd_changed normalizes the path, updates cwd, and only notifies on change", () => {
+		const h = setup();
+		const before = h.stateChanges();
+		h.local().emitLine(blockEventLine("block:o1", "pwd_changed", { pwd: "file://host/Users/me/my%20app" }));
+		expect(h.registry.get("block:o1")?.cwd).toBe("/Users/me/my app");
+		expect(h.stateChanges()).toBe(before + 1);
+
+		h.local().emitLine(blockEventLine("block:o1", "pwd_changed", { pwd: "/Users/me/my app" }));
+		expect(h.stateChanges()).toBe(before + 1);
+
+		h.local().emitLine(blockEventLine("block:o1", "pwd_changed", { pwd: "file://host/bad%00path" }));
+		h.local().emitLine(blockEventLine("block:o1", "pwd_changed", { pwd: "" }));
+		expect(h.registry.get("block:o1")?.cwd).toBe("/Users/me/my app");
+		expect(h.stateChanges()).toBe(before + 1);
+		expect(h.registry.get("block:o1")?.unreadEvents).toEqual([]);
+		h.watcher.stop();
+	});
+
+	test("title_changed and progress_report update the registry and notify only on change", () => {
+		const h = setup();
+		const before = h.stateChanges();
+		h.local().emitLine(blockEventLine("block:o1", "title_changed", { title: "vim" }));
+		expect(h.registry.get("block:o1")?.title).toBe("vim");
+		h.local().emitLine(blockEventLine("block:o1", "title_changed", { title: "vim" }));
+		expect(h.stateChanges()).toBe(before + 1);
+
+		h.local().emitLine(blockEventLine("block:o1", "progress_report", { state: "set", progress: 42 }));
+		expect(h.registry.get("block:o1")?.progress).toEqual({ state: "set", progress: 42 });
+		h.local().emitLine(blockEventLine("block:o1", "progress_report", { state: "set", progress: 42 }));
+		expect(h.stateChanges()).toBe(before + 2);
+		h.local().emitLine(blockEventLine("block:o1", "progress_report", { state: "remove" }));
+		expect(h.registry.get("block:o1")?.progress ?? null).toBeNull();
+		expect(h.stateChanges()).toBe(before + 3);
+
+		expect(h.registry.get("block:o1")?.unreadEvents).toEqual([]);
+		expect(h.notifications).toEqual([]);
+		expect(h.wakes).toEqual([]);
+		h.watcher.stop();
+	});
+
+	test("events for untracked panes are ignored", () => {
+		const h = setup();
+		const before = h.stateChanges();
+		h.local().emitLine(blockEventLine("block:nope", "title_changed", { title: "x" }));
+		h.local().emitLine(blockEventLine("block:nope", "bell", {}));
+		h.local().emitLine(blockEventLine("block:nope", "desktop_notification", { title: "a", body: "b" }));
+		expect(h.stateChanges()).toBe(before);
+		expect(h.notifications).toEqual([]);
+		h.watcher.stop();
+	});
+
+	test("bell records an unread event, is debounced per pane, and never toasts or wakes", async () => {
+		const h = setup();
+		h.local().emitLine(blockEventLine("block:o1", "bell", {}));
+		h.clock.now += 9_999;
+		h.local().emitLine(blockEventLine("block:o1", "bell", {}));
+		expect(h.registry.get("block:o1")?.unreadEvents.map((e) => e.kind)).toEqual(["bell"]);
+
+		h.clock.now += 1;
+		h.local().emitLine(blockEventLine("block:o1", "bell", {}));
+		expect(h.registry.get("block:o1")?.unreadEvents.map((e) => e.kind)).toEqual(["bell", "bell"]);
+		await flushAsync();
+		expect(h.notifications).toEqual([]);
+		expect(h.wakes).toEqual([]);
+		h.watcher.stop();
+	});
+
+	test("the bell debounce is per pane: another host's pane with the same block ID is independent", () => {
+		const h = setup();
+		h.registry.addOwned({
+			blockId: "block:o1",
+			label: "far",
+			placement: "window",
+			host: HOST,
+			sessionId: "session:r1",
+			createdAt: 2,
+		});
+		h.watcher.sync();
+		h.local().emitLine(blockEventLine("block:o1", "bell", {}));
+		h.remote().emitLine(blockEventLine("block:o1", "bell", {}));
+		expect(h.registry.get("block:o1", {})?.unreadEvents).toHaveLength(1);
+		expect(h.registry.get("block:o1", { host: HOST })?.unreadEvents).toHaveLength(1);
+		h.watcher.stop();
+	});
+
+	test("the bell debounce is forgotten when the pane closes", () => {
+		const h = setup();
+		h.local().emitLine(blockEventLine("block:o1", "bell", {}));
+		h.local().emitLine(blockClosedLine("block:o1"));
+		h.registry.addOwned({ blockId: "block:o1", label: "dev", placement: "split-right", createdAt: 3 });
+		h.watcher.sync();
+		h.local().emitLine(blockEventLine("block:o1", "bell", {}));
+		expect(h.registry.get("block:o1")?.unreadEvents.map((e) => e.kind)).toEqual(["bell"]);
+		h.watcher.stop();
+	});
+
+	test("the bell debounce is forgotten when the local session changes or everything resets", () => {
+		const h = setup();
+		h.local().emitLine(blockEventLine("block:o1", "bell", {}));
+		h.watcher.setSessionId("session:s2");
+		const stream = h.proc.eventStreams.filter((s) => s.args[0] === "events").at(-1)!;
+		stream.emitLine(blockEventLine("block:o1", "bell", {}));
+		expect(h.registry.get("block:o1")?.unreadEvents).toHaveLength(2);
+
+		h.watcher.resetSession();
+		h.watcher.sync();
+		h.proc.eventStreams.filter((s) => s.args[0] === "events").at(-1)!.emitLine(blockEventLine("block:o1", "bell", {}));
+		expect(h.registry.get("block:o1")?.unreadEvents).toHaveLength(3);
+		h.watcher.stop();
+	});
+
+	test("a local session change keeps a remote pane's bell debounce", () => {
+		const h = setup();
+		h.registry.addOwned({
+			blockId: "block:r1",
+			label: "far",
+			placement: "window",
+			host: HOST,
+			sessionId: "session:r1",
+			createdAt: 2,
+		});
+		h.watcher.sync();
+		h.remote().emitLine(blockEventLine("block:r1", "bell", {}));
+		h.watcher.setSessionId("session:s2");
+		h.remote().emitLine(blockEventLine("block:r1", "bell", {}));
+		expect(h.registry.get("block:r1", { host: HOST })?.unreadEvents).toHaveLength(1);
+		h.watcher.stop();
+	});
+
+	test("desktop_notification records an unread event and toasts with a per-pane cooldown, never waking", async () => {
+		const h = setup();
+		h.local().emitLine(blockEventLine("block:o1", "desktop_notification", { title: "Build", body: "done" }));
+		expect(h.notifications).toEqual([{ msg: "Rex pane \"dev\" [o1]: Build — done", level: "info" }]);
+		expect(h.registry.get("block:o1")?.unreadEvents.map((e) => e.kind)).toEqual(["notification"]);
+
+		h.clock.now += 4_999;
+		h.local().emitLine(blockEventLine("block:o1", "desktop_notification", { title: "", body: "again" }));
+		expect(h.notifications).toHaveLength(1);
+		expect(h.registry.get("block:o1")?.unreadEvents).toHaveLength(2);
+
+		h.clock.now += 1;
+		h.local().emitLine(blockEventLine("block:o1", "desktop_notification", { title: "", body: "later" }));
+		expect(h.notifications.map((n) => n.msg)).toEqual([
+			'Rex pane "dev" [o1]: Build — done',
+			'Rex pane "dev" [o1]: later',
+		]);
+		await flushAsync();
+		expect(h.wakes).toEqual([]);
+		h.watcher.stop();
+	});
+
+	test("desktop_notification text is sanitized and empty notifications are dropped", () => {
+		const h = setup();
+		h.local().emitLine(blockEventLine("block:o1", "desktop_notification", { title: "\u001b[31mRed\u001b[0m", body: "" }));
+		expect(h.notifications.map((n) => n.msg)).toEqual(['Rex pane "dev" [o1]: Red']);
+		h.clock.now += 10_000;
+		h.local().emitLine(blockEventLine("block:o1", "desktop_notification", { title: "  ", body: "\n" }));
+		expect(h.notifications).toHaveLength(1);
+		expect(h.registry.get("block:o1")?.unreadEvents).toHaveLength(1);
+		h.watcher.stop();
+	});
+
+	test("a suppressed pane still records the notification but shows no toast", () => {
+		const h = setup();
+		const release = h.watcher.suppressBlockEvents("block:o1");
+		h.local().emitLine(blockEventLine("block:o1", "desktop_notification", { title: "a", body: "b" }));
+		expect(h.notifications).toEqual([]);
+		expect(h.registry.get("block:o1")?.unreadEvents.map((e) => e.kind)).toEqual(["notification"]);
+		release();
+		// A suppressed notification does not start the toast cooldown.
+		h.local().emitLine(blockEventLine("block:o1", "desktop_notification", { title: "c", body: "d" }));
+		expect(h.notifications).toHaveLength(1);
+		h.watcher.stop();
+	});
+
+	test("clients_changed on the local stream fires onClientsChanged and swallows its errors", () => {
+		let calls = 0;
+		const h = setup({
+			onClientsChanged: () => {
+				calls++;
+				throw new Error("boom");
+			},
+		});
+		h.local().emitLine(JSON.stringify({ type: "client_attached" }));
+		expect(calls).toBe(1);
+		h.local().emitLine(
+			sessionEventLine({ type: "client_detached", payload: {} }),
+		);
+		expect(calls).toBe(2);
+		h.watcher.stop();
+	});
+
+	test("clients_changed on a remote stream is ignored; no callback is needed", () => {
+		let calls = 0;
+		const h = setup({ onClientsChanged: () => void calls++ });
+		h.registry.addOwned({
+			blockId: "block:r1",
+			label: "far",
+			placement: "window",
+			host: HOST,
+			sessionId: "session:r1",
+			createdAt: 2,
+		});
+		h.watcher.sync();
+		h.remote().emitLine(JSON.stringify({ type: "client_attached" }));
+		expect(calls).toBe(0);
+
+		const bare = setup();
+		expect(() => bare.local().emitLine(JSON.stringify({ type: "client_attached" }))).not.toThrow();
+		h.watcher.stop();
+		bare.watcher.stop();
+	});
+});

@@ -1,5 +1,5 @@
 import type { AgentRadarEntry } from "./rex-agents.ts";
-import { paneKey, shortBlockId, type PaneEntry, type PaneRole } from "./pane-registry.ts";
+import { describeTerminalProgress, paneKey, shortBlockId, type PaneEntry, type PaneRole } from "./pane-registry.ts";
 import type { WatcherStatus } from "./pane-watcher.ts";
 import { formatProgramState, formatStatusDetail, normalizeProgramState } from "./program-status.ts";
 import type { RexBlockInfo } from "./rex.ts";
@@ -50,6 +50,7 @@ function programState(entry: PaneEntry) {
 function isErrored(entry: PaneEntry): boolean {
 	return (
 		programState(entry) === "error" ||
+		entry.progress?.state === "error" ||
 		(entry.state === "exited" && (entry.lastExit?.exitCode ?? 0) !== 0)
 	);
 }
@@ -64,18 +65,46 @@ export function formatRexStatusBar(
 	let blocked = 0;
 	let errored = 0;
 	let working = 0;
+	const workingPercents: number[] = [];
+	let determinateSet = 0;
+	let busy = 0;
+	let paused = 0;
 	for (const entry of entries) {
 		const state = programState(entry);
 		if (state === "blocked") blocked++;
 		if (isErrored(entry)) errored++;
-		if (state === "working") working++;
+		const progress = entry.progress;
+		if (state === "working") {
+			working++;
+			const pct =
+				entry.programStatus?.progress ?? (progress?.state === "set" ? progress.progress : undefined);
+			if (pct !== undefined) workingPercents.push(pct);
+		} else if (progress?.state === "set") {
+			busy++;
+			if (progress.progress !== undefined) {
+				determinateSet++;
+				workingPercents.push(progress.progress);
+			}
+		} else if (progress?.state === "indeterminate") {
+			busy++;
+		} else if (progress?.state === "pause") {
+			paused++;
+		}
 	}
 	const base = `rex: ${total} ${total === 1 ? "pane" : "panes"}`;
 	if (blocked > 0) return paint(theme, "warning", `${base} · ${blocked} blocked!`);
 	if (errored > 0) {
 		return paint(theme, "error", `${base} · ${errored} ${errored === 1 ? "error" : "errors"}`);
 	}
-	if (working > 0) return paint(theme, "accent", `${base} · ${working} working`);
+	if (working > 0) {
+		const pct = workingPercents.length === 1 ? ` (${workingPercents[0]}%)` : "";
+		return paint(theme, "accent", `${base} · ${working} working${pct}`);
+	}
+	if (busy > 0) {
+		const text = busy === 1 && determinateSet === 1 ? `${workingPercents[0]}%` : `${busy} busy`;
+		return paint(theme, "accent", `${base} · ${text}`);
+	}
+	if (paused > 0) return paint(theme, "dim", `${base} · ${paused} paused`);
 	if (watcherStatus === "reconnecting") return paint(theme, "warning", `${base} (reconnecting)`);
 	return paint(theme, "dim", base);
 }
@@ -187,7 +216,8 @@ function paneStateText(entry: PaneEntry): string {
 	if (entry.state === "exited") {
 		return entry.lastExit ? `exited(${entry.lastExit.exitCode})` : "exited";
 	}
-	return entry.foreground ? `running: ${sanitizeSingleLine(entry.foreground.name, 32)}` : "running";
+	const running = entry.foreground ? `running: ${sanitizeSingleLine(entry.foreground.name, 32)}` : "running";
+	return entry.progress ? `${running} (${describeTerminalProgress(entry.progress)})` : running;
 }
 
 function trackedPaneLabel(entry: PaneEntry): string {
