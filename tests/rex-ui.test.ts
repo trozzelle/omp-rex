@@ -131,6 +131,54 @@ describe("formatRexStatusBar", () => {
 	test("a theme without fg falls back to plain text", () => {
 		expect(formatRexStatusBar([pane("block:a1")], "idle", {})).toBe("rex: 1 pane");
 	});
+
+	test("surfaces ambient blocked and errored agents when no panes are tracked", () => {
+		expect(
+			formatRexStatusBar([], "idle", markerTheme, { otherBlocked: 0, otherErrored: 0 }),
+		).toBeUndefined();
+		expect(
+			formatRexStatusBar([], "idle", markerTheme, { otherBlocked: 2, otherErrored: 1 }),
+		).toBe("<warning>rex: 2 other blocked!</warning>");
+		expect(
+			formatRexStatusBar([], "idle", markerTheme, { otherBlocked: 0, otherErrored: 1 }),
+		).toBe("<error>rex: 1 other error</error>");
+		expect(
+			formatRexStatusBar([], "idle", markerTheme, { otherBlocked: 0, otherErrored: 3 }),
+		).toBe("<error>rex: 3 other errors</error>");
+	});
+
+	test("combines tracked pane summary with ambient blocked/errored counts", () => {
+		expect(
+			formatRexStatusBar([withStatus("block:a1", "blocked")], "running", markerTheme, {
+				otherBlocked: 2,
+				otherErrored: 0,
+			}),
+		).toBe("<warning>rex: 1 pane · 1 blocked! (+2 other)</warning>");
+		expect(
+			formatRexStatusBar([pane("block:a1")], "running", markerTheme, {
+				otherBlocked: 1,
+				otherErrored: 0,
+			}),
+		).toBe("<warning>rex: 1 pane · 1 other blocked!</warning>");
+		expect(
+			formatRexStatusBar([withStatus("block:a1", "error")], "running", markerTheme, {
+				otherBlocked: 1,
+				otherErrored: 2,
+			}),
+		).toBe("<warning>rex: 1 pane · 1 error · 1 other blocked!</warning>");
+		expect(
+			formatRexStatusBar([withStatus("block:a1", "error")], "running", markerTheme, {
+				otherBlocked: 0,
+				otherErrored: 2,
+			}),
+		).toBe("<error>rex: 1 pane · 1 error (+2 other)</error>");
+		expect(
+			formatRexStatusBar([withStatus("block:a1", "working")], "running", markerTheme, {
+				otherBlocked: 0,
+				otherErrored: 1,
+			}),
+		).toBe("<error>rex: 1 pane · 1 other error</error>");
+	});
 });
 
 describe("renderPaneEventCard", () => {

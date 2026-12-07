@@ -31,6 +31,11 @@ export interface PickerItem {
 	readonly host?: string;
 }
 
+export interface AmbientRadarSummary {
+	readonly otherBlocked: number;
+	readonly otherErrored: number;
+}
+
 const MAX_LABEL_CHARS = 64;
 const MAX_REASON_CHARS = 160;
 const MAX_DETAIL_CHARS = 80;
@@ -60,8 +65,21 @@ export function formatRexStatusBar(
 	entries: readonly PaneEntry[],
 	watcherStatus: WatcherStatus,
 	theme?: RexUiTheme,
+	ambient?: AmbientRadarSummary,
 ): string | undefined {
-	if (entries.length === 0) return undefined;
+	const otherBlocked = Math.max(0, Math.trunc(ambient?.otherBlocked ?? 0));
+	const otherErrored = Math.max(0, Math.trunc(ambient?.otherErrored ?? 0));
+	if (entries.length === 0) {
+		if (otherBlocked > 0) return paint(theme, "warning", `rex: ${otherBlocked} other blocked!`);
+		if (otherErrored > 0) {
+			return paint(
+				theme,
+				"error",
+				`rex: ${otherErrored} other ${otherErrored === 1 ? "error" : "errors"}`,
+			);
+		}
+		return undefined;
+	}
 	const total = entries.length;
 	let blocked = 0;
 	let errored = 0;
@@ -93,9 +111,25 @@ export function formatRexStatusBar(
 		}
 	}
 	const base = `rex: ${total} ${total === 1 ? "pane" : "panes"}`;
-	if (blocked > 0) return paint(theme, "warning", `${base} · ${blocked} blocked!`);
+	if (blocked > 0) {
+		const suffix = otherBlocked > 0 ? ` (+${otherBlocked} other)` : "";
+		return paint(theme, "warning", `${base} · ${blocked} blocked!${suffix}`);
+	}
+	if (otherBlocked > 0) {
+		const errPrefix =
+			errored > 0 ? ` · ${errored} ${errored === 1 ? "error" : "errors"}` : "";
+		return paint(theme, "warning", `${base}${errPrefix} · ${otherBlocked} other blocked!`);
+	}
 	if (errored > 0) {
-		return paint(theme, "error", `${base} · ${errored} ${errored === 1 ? "error" : "errors"}`);
+		const suffix = otherErrored > 0 ? ` (+${otherErrored} other)` : "";
+		return paint(theme, "error", `${base} · ${errored} ${errored === 1 ? "error" : "errors"}${suffix}`);
+	}
+	if (otherErrored > 0) {
+		return paint(
+			theme,
+			"error",
+			`${base} · ${otherErrored} other ${otherErrored === 1 ? "error" : "errors"}`,
+		);
 	}
 	if (working > 0) {
 		const pct = workingPercents.length === 1 ? ` (${workingPercents[0]}%)` : "";

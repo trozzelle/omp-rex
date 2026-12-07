@@ -16,9 +16,14 @@ export type PaneSpawnPlacement = (typeof PANE_SPAWN_PLACEMENTS)[number];
 export const AUTO_RENAME_MODES = ["block", "session", "off"] as const;
 export type AutoRenameMode = (typeof AUTO_RENAME_MODES)[number];
 export const MAX_CAPTURE_LINES = 2000;
+export const AMBIENT_RADAR_MODES = ["off", "session", "server"] as const;
+export type AmbientRadarMode = (typeof AMBIENT_RADAR_MODES)[number];
+export const MIN_AMBIENT_RADAR_INTERVAL_MS = 10_000;
+export const MAX_AMBIENT_RADAR_INTERVAL_MS = 300_000;
 
 const VALID_PLACEMENTS: ReadonlySet<string> = new Set(PANE_SPAWN_PLACEMENTS);
 const VALID_AUTO_RENAME_MODES: ReadonlySet<string> = new Set(AUTO_RENAME_MODES);
+const VALID_AMBIENT_RADAR_MODES: ReadonlySet<string> = new Set(AMBIENT_RADAR_MODES);
 
 export interface OmpRexConfig {
 	readonly sessionContext: boolean;
@@ -28,6 +33,8 @@ export interface OmpRexConfig {
 	readonly wakeCooldownMs: number;
 	readonly autoRename: AutoRenameMode;
 	readonly statusBar: boolean;
+	readonly ambientRadar: AmbientRadarMode;
+	readonly ambientRadarIntervalMs: number;
 }
 
 export const DEFAULT_CONFIG: OmpRexConfig = {
@@ -38,6 +45,8 @@ export const DEFAULT_CONFIG: OmpRexConfig = {
 	wakeCooldownMs: 3000,
 	autoRename: "block",
 	statusBar: true,
+	ambientRadar: "off",
+	ambientRadarIntervalMs: 30_000,
 };
 
 export function isValidPaneSpawnPlacement(value: unknown): value is PaneSpawnPlacement {
@@ -46,6 +55,10 @@ export function isValidPaneSpawnPlacement(value: unknown): value is PaneSpawnPla
 
 export function isValidAutoRenameMode(value: unknown): value is AutoRenameMode {
 	return typeof value === "string" && VALID_AUTO_RENAME_MODES.has(value);
+}
+
+export function isValidAmbientRadarMode(value: unknown): value is AmbientRadarMode {
+	return typeof value === "string" && VALID_AMBIENT_RADAR_MODES.has(value);
 }
 
 export function resolveConfigPath(
@@ -164,6 +177,26 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 		warnings.push("statusBar must be a boolean");
 	}
 
+	let ambientRadar: AmbientRadarMode = DEFAULT_CONFIG.ambientRadar;
+	if (isValidAmbientRadarMode(obj.ambientRadar)) {
+		ambientRadar = obj.ambientRadar;
+	} else if (obj.ambientRadar !== undefined) {
+		warnings.push(
+			`invalid ambientRadar ${JSON.stringify(obj.ambientRadar)} (expected ${AMBIENT_RADAR_MODES.join(", ")})`,
+		);
+	}
+
+	let ambientRadarIntervalMs = DEFAULT_CONFIG.ambientRadarIntervalMs;
+	if (typeof obj.ambientRadarIntervalMs === "number" && Number.isFinite(obj.ambientRadarIntervalMs)) {
+		ambientRadarIntervalMs = clampInt(
+			obj.ambientRadarIntervalMs,
+			MIN_AMBIENT_RADAR_INTERVAL_MS,
+			MAX_AMBIENT_RADAR_INTERVAL_MS,
+		);
+	} else if (obj.ambientRadarIntervalMs !== undefined) {
+		warnings.push("ambientRadarIntervalMs must be a finite number");
+	}
+
 	const config: OmpRexConfig = {
 		sessionContext,
 		closeOwnedOnExit,
@@ -172,6 +205,8 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 		wakeCooldownMs,
 		autoRename,
 		statusBar,
+		ambientRadar,
+		ambientRadarIntervalMs,
 	};
 	return warnings.length > 0 ? { config, warning: warnings.join("; ") } : { config };
 }

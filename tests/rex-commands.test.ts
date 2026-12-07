@@ -602,6 +602,8 @@ describe("/rex commands", () => {
 			"open",
 			"forward",
 			"layout",
+			"doctor",
+			"setup",
 		]);
 
 		const agentsFlags = getRexArgumentCompletions("agents ");
@@ -3665,5 +3667,177 @@ describe("/rex layout", () => {
 		expect(res.message).toContain('"api" [b1]: closed (pane closed before it was ready)');
 		expect(h.closedBlocks).toEqual([["block:b1"]]);
 		expect(h.registry.list().map((p) => p.blockId)).toEqual(["block:b2"]);
+	});
+});
+
+describe("/rex doctor and /rex setup", () => {
+	const tmpDirs: string[] = [];
+	function mkTmpDir(): string {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-cmd-setup-"));
+		tmpDirs.push(dir);
+		return dir;
+	}
+
+	afterEach(() => {
+		while (tmpDirs.length > 0) {
+			fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+		}
+	});
+
+	test("completes /rex setup flags mutually exclusively", () => {
+		expect(getRexArgumentCompletions("setup ")).toEqual([
+			{ value: "setup --dry-run", label: "--dry-run" },
+			{ value: "setup --apply", label: "--apply" },
+		]);
+		expect(getRexArgumentCompletions("setup --dry-run ")).toBeNull();
+		expect(getRexArgumentCompletions("setup --apply ")).toBeNull();
+		expect(getRexArgumentCompletions("setup --d")).toEqual([
+			{ value: "setup --dry-run", label: "--dry-run" },
+		]);
+	});
+
+	test("/rex doctor reports checks and rejects unexpected arguments", async () => {
+		const home = mkTmpDir();
+		const rexDir = path.join(home, ".config", "rex");
+		fs.mkdirSync(rexDir, { recursive: true });
+		fs.writeFileSync(path.join(rexDir, "omp.lua"), "-- omp\n");
+		fs.writeFileSync(path.join(rexDir, "init.lua"), 'require("omp")\n');
+
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "status") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ rex_version: "0.1.0-preview.31", api_revision: 30, pid: 1 }),
+					};
+				}
+				if (args[0] === "config" && args[1] === "check") {
+					return { ok: true, stdout: "ok\n" };
+				}
+				if (args[0] === "terminfo" && args[1] === "status") {
+					return { ok: true, stdout: "term: xterm-rex\nReady.\n" };
+				}
+				if (args[0] === "actions") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							actions: [
+								{ name: "omp_agents" },
+								{ name: "omp_launch" },
+								{ name: "omp_send_tail" },
+							],
+						}),
+					};
+				}
+				if (args[0] === "api" && args[2] === "config.get") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ resume_rules: [] }),
+					};
+				}
+				if (args[0] === "api" && args[2] === "block.resume.list") {
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		const rex = createRexClient({ processPort: proc, homeDir: home, env: {} });
+		const deps = {
+			rex,
+			registry: createPaneRegistry(),
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:b1",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			env: {},
+			homeDir: home,
+		};
+
+		const bad = await runRexCommand("doctor --verbose", deps);
+		expect(bad.level).toBe("warning");
+		expect(bad.message).toContain("Usage: /rex doctor");
+
+		const res = await runRexCommand("doctor", deps);
+		expect(res.message).toContain("omp-rex doctor");
+		expect(res.message).toContain("[PASS] Rex config syntax");
+		expect(res.message).toContain("[PASS] Rex terminfo");
+
+		const status = await runRexCommand("status", deps);
+		expect(status.message).toContain("ambientRadar=off");
+	});
+
+	test("/rex setup validates flags, previews with --dry-run, and applies with --apply", async () => {
+		const home = mkTmpDir();
+		let reloaded = false;
+		let terminfoRan = false;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "status") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ rex_version: "0.1.0-preview.31", api_revision: 30, pid: 1 }),
+					};
+				}
+				if (args[0] === "config" && args[1] === "check") return { ok: true, stdout: "ok\n" };
+				if (args[0] === "config" && args[1] === "reload") {
+					reloaded = true;
+					return { ok: true, stdout: "reloaded\n" };
+				}
+				if (args[0] === "terminfo" && args[1] === "status") {
+					return { ok: true, stdout: "Not ready: xterm-rex is not installed\n" };
+				}
+				if (args[0] === "terminfo" && args[1] === "setup") {
+					terminfoRan = true;
+					return { ok: true, stdout: "installed\n" };
+				}
+				if (args[0] === "actions") return { ok: true, stdout: JSON.stringify({ actions: [] }) };
+				if (args[0] === "api" && args[2] === "config.get") {
+					return { ok: true, stdout: JSON.stringify({ resume_rules: [] }) };
+				}
+				if (args[0] === "api" && args[2] === "block.resume.list") {
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		const deps = {
+			rex: createRexClient({ processPort: proc, homeDir: home, env: {} }),
+			registry: createPaneRegistry(),
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:b1",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			env: {},
+			homeDir: home,
+		};
+
+		const conflict = await runRexCommand("setup --dry-run --apply", deps);
+		expect(conflict.level).toBe("warning");
+		expect(conflict.message).toContain("Cannot combine");
+
+		const unknown = await runRexCommand("setup --nope", deps);
+		expect(unknown.level).toBe("warning");
+		expect(unknown.message).toContain("Unknown /rex setup option");
+
+		const dry = await runRexCommand("setup --dry-run", deps);
+		expect(dry.level).toBe("info");
+		expect(dry.message).toContain("dry-run");
+		expect(reloaded).toBe(false);
+		expect(terminfoRan).toBe(false);
+
+		const applied = await runRexCommand("setup --apply", deps);
+		expect(applied.level).toBe("info");
+		expect(applied.message).toContain("[DONE]");
+		expect(reloaded).toBe(true);
+		expect(terminfoRan).toBe(true);
+		expect(fs.readFileSync(path.join(home, ".config", "rex", "init.lua"), "utf8")).toBe(
+			'require("omp")\n',
+		);
 	});
 });

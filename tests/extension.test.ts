@@ -3869,3 +3869,398 @@ describe("omp-rex rex_pane layout wiring", () => {
 		expect(JSON.stringify(res)).not.toContain("TOPSECRET");
 	});
 });
+
+describe("omp-rex Phase 6 lifecycle bridges and ambient radar", () => {
+	test("isolates subagent contexts (ctx.agent.kind === 'sub') from main-session side effects", async () => {
+		const fake = createFakePi();
+		const renames: string[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: { block_id: "block:main", label: "main", creator_name: "com.superlogical.terminal", flavor: "terminal", placement: "tiled" },
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "rename") {
+					renames.push(args[3] ?? "");
+					return { ok: true, stdout: "{}" };
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return { ok: true, stdout: JSON.stringify({ session_id: "session:s1", label: "main", window_count: 1 }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks: [] }) };
+				}
+				if (args[0] === "client" && args[1] === "list") {
+					return { ok: true, stdout: JSON.stringify({ clients: [] }) };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "block" },
+			env: { REX_BLOCK: "block:main" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+
+		const mainStatuses: Array<string | undefined> = [];
+		const mainCtx: OmpExtensionContext = {
+			hasUI: true,
+			agent: { kind: "main" },
+			sessionManager: { getSessionName: () => "Main Session" },
+			ui: { setStatus: (_k, t) => mainStatuses.push(t), notify: () => {} },
+		};
+
+		await fake.handlers.get("session_start")?.({}, mainCtx);
+		expect(renames).toEqual(["Main Session"]);
+
+		const subCtx: OmpExtensionContext = {
+			hasUI: true,
+			agent: { kind: "sub" },
+			sessionManager: { getSessionName: () => "Subagent Session" },
+			ui: { setStatus: () => { throw new Error("subagent must not receive status updates"); } },
+		};
+
+		await fake.handlers.get("session_start")?.({}, subCtx);
+		await fake.handlers.get("agent_end")?.({}, subCtx);
+		fake.handlers.get("goal_updated")?.({ goal: { objective: "Sub goal" }, state: { enabled: true } }, subCtx);
+		const subBefore = fake.handlers.get("before_agent_start")?.({ systemPrompt: "hi" }, subCtx);
+		expect(subBefore).toBeUndefined();
+		await fake.handlers.get("session_shutdown")?.({}, subCtx);
+		await flushAsync();
+
+		// Subagent never renamed the parent pane and never shut down the main session
+		expect(renames).toEqual(["Main Session"]);
+		await fake.handlers.get("agent_end")?.({}, mainCtx);
+		await fake.handlers.get("session_shutdown")?.({}, mainCtx);
+	});
+
+	test("goal_updated renames Rex pane to 'goal: <objective>' and restores session name when cleared", async () => {
+		const fake = createFakePi();
+		const renames: string[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: { block_id: "block:main", label: "main", creator_name: "com.superlogical.terminal", flavor: "terminal", placement: "tiled" },
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "rename") {
+					renames.push(args[3] ?? "");
+					return { ok: true, stdout: "{}" };
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return { ok: true, stdout: JSON.stringify({ session_id: "session:s1", label: "main", window_count: 1 }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks: [] }) };
+				}
+				if (args[0] === "client" && args[1] === "list") {
+					return { ok: true, stdout: JSON.stringify({ clients: [] }) };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "block" },
+			env: { REX_BLOCK: "block:main" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+
+		const ctx: OmpExtensionContext = {
+			hasUI: true,
+			sessionManager: { getSessionName: () => "Feature Work" },
+			ui: { setStatus: () => {}, notify: () => {} },
+		};
+
+		await fake.handlers.get("session_start")?.({}, ctx);
+		expect(renames).toEqual(["Feature Work"]);
+
+		fake.handlers.get("goal_updated")?.(
+			{ type: "goal_updated", goal: { objective: "Ship Phase 6" }, state: { enabled: true } },
+			ctx,
+		);
+		await flushAsync();
+		expect(renames).toEqual(["Feature Work", "goal: Ship Phase 6"]);
+
+		fake.handlers.get("goal_updated")?.(
+			{ type: "goal_updated", goal: null, state: { enabled: false } },
+			ctx,
+		);
+		await flushAsync();
+		expect(renames).toEqual(["Feature Work", "goal: Ship Phase 6", "Feature Work"]);
+
+		await fake.handlers.get("session_shutdown")?.({}, ctx);
+	});
+
+	test("before_subagent_spawn returns non-blocking note only when a tracked pane is blocked", async () => {
+		const fake = createFakePi();
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: { block_id: "block:main", label: "main", creator_name: "com.superlogical.terminal", flavor: "terminal", placement: "tiled" },
+						}),
+					};
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return { ok: true, stdout: JSON.stringify({ session_id: "session:s1", label: "main", window_count: 1 }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{ block_id: "block:main", label: "main", creator_name: "com.superlogical.terminal", flavor: "terminal", placement: "tiled" },
+								{ block_id: "block:01a2-agent1", label: "worker", creator_name: "com.superlogical.terminal", flavor: "terminal", placement: "tiled" },
+							],
+						}),
+					};
+				}
+				if (args[0] === "client" && args[1] === "list") {
+					return { ok: true, stdout: JSON.stringify({ clients: [] }) };
+				}
+				if (args[0] === "api" && args[2] === "com.superlogical.terminal.program_status") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							records: [{ state: "blocked", kind: "permission", title: "Approve" }],
+						}),
+					};
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:main" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+
+		const ctx: OmpExtensionContext = {
+			hasUI: true,
+			ui: { setStatus: () => {}, notify: () => {} },
+		};
+		await fake.handlers.get("session_start")?.({}, ctx);
+
+		// No tracked panes -> undefined (zero noise)
+		expect(fake.handlers.get("before_subagent_spawn")?.({ type: "before_subagent_spawn", agent: "explore" }, ctx)).toBeUndefined();
+
+		// Watch the sibling pane, then transition it to blocked via OSC 7501 event
+		await fake.commands.get("rex")!.handler("watch worker", ctx);
+		const stream = proc.eventStreams.at(-1)!;
+		stream.emitLine(
+			blockEventLine("block:01a2-agent1", "program_status_changed", {
+				id: "",
+				record: { state: "blocked", kind: "permission", msg: "Approve edit?" },
+			}),
+		);
+		await flushAsync();
+
+		const spawnRes = fake.handlers.get("before_subagent_spawn")?.(
+			{ type: "before_subagent_spawn", agent: "explore" },
+			ctx,
+		) as { note?: string; block?: boolean } | undefined;
+		expect(spawnRes?.block).toBeUndefined();
+		expect(spawnRes?.note).toContain("1 tracked Rex pane is currently blocked");
+		expect(spawnRes?.note).toContain("/rex focus agent1");
+
+		// Once the pane clears back to working, before_subagent_spawn returns undefined again
+		stream.emitLine(
+			blockEventLine("block:01a2-agent1", "program_status_changed", {
+				id: "",
+				record: { state: "working", msg: "Running" },
+			}),
+		);
+		await flushAsync();
+		expect(
+			fake.handlers.get("before_subagent_spawn")?.(
+				{ type: "before_subagent_spawn", agent: "explore" },
+				ctx,
+			),
+		).toBeUndefined();
+
+		await fake.handlers.get("session_shutdown")?.({}, ctx);
+	});
+
+	test("ambientRadar polls untracked sibling panes, updates status bar, fires deduplicated toast, and stops on shutdown", async () => {
+		const fake = createFakePi();
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: { block_id: "block:main", label: "main", creator_name: "com.superlogical.terminal", flavor: "terminal", placement: "tiled" },
+						}),
+					};
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return { ok: true, stdout: JSON.stringify({ session_id: "session:s1", label: "main", window_count: 1 }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{ block_id: "block:main", label: "main", creator_name: "com.superlogical.terminal", flavor: "terminal", placement: "tiled" },
+								{ block_id: "block:01a2-sib999", label: "claude-api", creator_name: "com.superlogical.terminal", flavor: "terminal", placement: "tiled" },
+							],
+						}),
+					};
+				}
+				if (args[0] === "client" && args[1] === "list") {
+					return { ok: true, stdout: JSON.stringify({ clients: [] }) };
+				}
+				if (args[0] === "api" && args[2] === "com.superlogical.terminal.program_status") {
+					const body = JSON.parse(args[3] ?? "{}") as { block_id?: string };
+					if (body.block_id === "block:01a2-sib999") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								records: [{ state: "blocked", app: "claude", title: "Confirm deploy", updated_at: "2026-12-06T01:00:00Z" }],
+							}),
+						};
+					}
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		const timers: Array<{ fn: () => void; cleared: boolean }> = [];
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, ambientRadar: "session", ambientRadarIntervalMs: 10_000 },
+			env: { REX_BLOCK: "block:main" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+			setAmbientTimer: (fn) => {
+				const handle = { fn, cleared: false };
+				timers.push(handle);
+				return handle as unknown as ReturnType<typeof setTimeout>;
+			},
+			clearAmbientTimer: (handle) => {
+				(handle as unknown as { cleared: boolean }).cleared = true;
+			},
+		})(fake.pi);
+
+		const statuses: Array<string | undefined> = [];
+		const toasts: Array<{ message: string; level: string }> = [];
+		const ctx: OmpExtensionContext = {
+			hasUI: true,
+			ui: {
+				setStatus: (_k, text) => statuses.push(text),
+				notify: (message, level) => toasts.push({ message, level }),
+			},
+		};
+
+		await fake.handlers.get("session_start")?.({}, ctx);
+		await flushAsync();
+
+		expect(statuses[statuses.length - 1]).toBe("rex: 1 other blocked!");
+		expect(toasts).toHaveLength(1);
+		expect(toasts[0]!.level).toBe("warning");
+		expect(toasts[0]!.message).toContain("claude");
+		expect(toasts[0]!.message).toContain("/rex focus sib999");
+
+		// Trigger scheduled poll -> deduplicated, no second toast
+		expect(timers).toHaveLength(1);
+		timers[0]!.fn();
+		await flushAsync();
+		expect(toasts).toHaveLength(1);
+
+		await fake.handlers.get("session_shutdown")?.({}, ctx);
+		expect(timers[timers.length - 1]!.cleared).toBe(true);
+		expect(statuses[statuses.length - 1]).toBeUndefined();
+	});
+
+	test("goal_updated in autoRename='session' mode updates session label and workspace topology context, then restores on clear", async () => {
+		const fake = createFakePi();
+		const sessionRenames: string[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: { block_id: "block:main", label: "main", creator_name: "com.superlogical.terminal", flavor: "terminal", placement: "tiled" },
+						}),
+					};
+				}
+				if (args[0] === "session" && args[1] === "rename") {
+					sessionRenames.push(args[3] ?? "");
+					return { ok: true, stdout: "{}" };
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return { ok: true, stdout: JSON.stringify({ session_id: "session:s1", label: "Original", window_count: 1 }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks: [] }) };
+				}
+				if (args[0] === "client" && args[1] === "list") {
+					return { ok: true, stdout: JSON.stringify({ clients: [] }) };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, autoRename: "session" },
+			env: { REX_BLOCK: "block:main" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+
+		const ctx: OmpExtensionContext = {
+			hasUI: true,
+			sessionManager: { getSessionName: () => "Repo Work" },
+			ui: { setStatus: () => {}, notify: () => {} },
+		};
+
+		await fake.handlers.get("session_start")?.({}, ctx);
+		expect(sessionRenames).toEqual(["Repo Work"]);
+
+		fake.handlers.get("goal_updated")?.(
+			{ type: "goal_updated", goal: { objective: "Audit security" }, state: { enabled: true } },
+			ctx,
+		);
+		await flushAsync();
+		expect(sessionRenames).toEqual(["Repo Work", "goal: Audit security"]);
+		const duringGoal = fake.handlers.get("before_agent_start")?.({ systemPrompt: "base" }, ctx) as {
+			systemPrompt?: string;
+		};
+		expect(duringGoal?.systemPrompt).toContain('session="goal: Audit security"');
+
+		fake.handlers.get("goal_updated")?.(
+			{ type: "goal_updated", goal: null, state: { enabled: false } },
+			ctx,
+		);
+		await flushAsync();
+		expect(sessionRenames).toEqual(["Repo Work", "goal: Audit security", "Repo Work"]);
+		const afterGoal = fake.handlers.get("before_agent_start")?.({ systemPrompt: "base" }, ctx) as {
+			systemPrompt?: string;
+		};
+		expect(afterGoal?.systemPrompt).toContain('session="Repo Work"');
+
+		await fake.handlers.get("session_shutdown")?.({}, ctx);
+	});
+});

@@ -128,6 +128,14 @@ export type RexCaptureResult =
 
 export type RexSimpleResult = { readonly ok: true } | { readonly ok: false; readonly error: string };
 
+export type RexConfigCheckResult =
+	| { readonly ok: true; readonly output: string }
+	| { readonly ok: false; readonly error: string; readonly output?: string };
+
+export type RexTerminfoStatusResult =
+	| { readonly ok: true; readonly ready: boolean; readonly output: string }
+	| { readonly ok: false; readonly error: string };
+
 export type RexLayoutDirection = "horizontal" | "vertical";
 export type RexLayoutSide = "before" | "after";
 
@@ -1251,6 +1259,10 @@ export function resolveRexConfigDir(
 	env: Readonly<NodeJS.ProcessEnv> = process.env,
 	homeDir: string = os.homedir(),
 ): string {
+	const rexConfig = env.REX_CONFIG?.trim();
+	if (rexConfig && path.isAbsolute(rexConfig)) {
+		return path.dirname(rexConfig);
+	}
 	return env.XDG_CONFIG_HOME && env.XDG_CONFIG_HOME.startsWith("/")
 		? path.join(env.XDG_CONFIG_HOME, "rex")
 		: path.join(homeDir, ".config", "rex");
@@ -1265,7 +1277,21 @@ export function resolveRexRuleFilePath(
 
 export function writeRexLuaFileAtomic(destPath: string, luaContent: string): string {
 	const dir = path.dirname(destPath);
+	try {
+		const existingDir = fs.lstatSync(dir);
+		if (existingDir.isSymbolicLink() || !existingDir.isDirectory()) {
+			throw new Error(`Refusing to write inside symlinked or non-directory config path: ${dir}`);
+		}
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+			throw err;
+		}
+	}
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	const dirStat = fs.lstatSync(dir);
+	if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+		throw new Error(`Refusing to write inside symlinked or non-directory config path: ${dir}`);
+	}
 
 	try {
 		const existing = fs.lstatSync(destPath);
@@ -1888,6 +1914,10 @@ export interface RexClient {
 		scope?: RexServerScope,
 	): Promise<RexCreateWindowLayoutResult>;
 	spawnForward(args: readonly string[], scope?: RexServerScope): RexForwardSpawnResult;
+	checkConfig(signal?: AbortSignal): Promise<RexConfigCheckResult>;
+	reloadConfig(signal?: AbortSignal): Promise<RexSimpleResult>;
+	checkTerminfo(signal?: AbortSignal): Promise<RexTerminfoStatusResult>;
+	setupTerminfo(signal?: AbortSignal): Promise<RexSimpleResult>;
 }
 
 export function createRexClient(options: RexClientOptions = {}): RexClient {
@@ -2960,6 +2990,66 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			const scoped = withServerArgs(["forward", ...args], scope?.server);
 			if (!scoped.ok) return scoped;
 			return { ok: true, handle: spawnEventStream(scoped.args) };
+		},
+
+		async checkConfig(signal?: AbortSignal): Promise<RexConfigCheckResult> {
+			const res = await runRex(["config", "check", "--json"], DEFAULT_REX_TIMEOUT_MS, signal);
+			if (!res.ok) {
+				let error = res.error;
+				if (res.stdout && res.stdout.trim().length > 0) {
+					const obj = parseJsonObject(res.stdout);
+					const diags = Array.isArray(obj?.diagnostics)
+						? obj.diagnostics
+								.map((entry) => {
+									const rec = asRecord(entry);
+									return typeof rec?.message === "string" ? rec.message.trim() : "";
+								})
+								.filter(Boolean)
+						: [];
+					if (diags.length > 0) {
+						error = diags.slice(0, 3).join("; ");
+					} else {
+						const errLines = res.stdout
+							.split("\n")
+							.map((line) => line.trim())
+							.filter((line) => /^error\b/i.test(line));
+						if (errLines.length > 0) {
+							error = errLines.slice(0, 3).join("; ");
+						}
+					}
+				}
+				return {
+					ok: false,
+					error,
+					...(res.stdout && res.stdout.trim().length > 0 ? { output: res.stdout } : {}),
+				};
+			}
+			return { ok: true, output: res.stdout };
+		},
+
+		async reloadConfig(signal?: AbortSignal): Promise<RexSimpleResult> {
+			const res = await runRex(["config", "reload"], DEFAULT_REX_TIMEOUT_MS, signal);
+			return res.ok ? { ok: true } : { ok: false, error: res.error };
+		},
+
+		async checkTerminfo(signal?: AbortSignal): Promise<RexTerminfoStatusResult> {
+			const res = await runRex(["terminfo", "status", "--json"], DEFAULT_REX_TIMEOUT_MS, signal);
+			if (!res.ok) return { ok: false, error: res.error };
+			const obj = parseJsonObject(res.stdout);
+			if (obj) {
+				const conclusion = typeof obj.conclusion === "string" ? obj.conclusion : "";
+				const fix = typeof obj.fix === "string" ? obj.fix.trim() : "";
+				const ready =
+					fix.length === 0 && !/^\s*not ready\b|\bis not installed\b/im.test(conclusion);
+				return { ok: true, ready, output: res.stdout };
+			}
+			const ready = !/^\s*not ready\b|\bis not installed\b/im.test(res.stdout);
+			return { ok: true, ready, output: res.stdout };
+		},
+
+		async setupTerminfo(signal?: AbortSignal): Promise<RexSimpleResult> {
+			const res = await runRex(["terminfo", "setup"], SPAWN_REX_TIMEOUT_MS, signal);
+			return res.ok ? { ok: true } : { ok: false, error: res.error };
 		},
 	};
 }
