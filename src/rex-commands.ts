@@ -33,6 +33,7 @@ import {
 	writeOmpLuaFile,
 	type OmpLuaGenerationOptions,
 } from "./rex-lua.ts";
+import { runRexDoctor, runRexSetup } from "./rex-setup.ts";
 import {
 	buildFocusPickerItems,
 	buildLayoutPresetPickerItems,
@@ -94,7 +95,20 @@ export interface RexCommandDeps {
 		| "listForwards"
 		| "closeForwards"
 	> &
-		Partial<Pick<RexClient, "queryServerActions" | "createWindowLayout" | "waitBlock" | "captureBlock">>;
+		Partial<
+			Pick<
+				RexClient,
+				| "queryServerActions"
+				| "createWindowLayout"
+				| "waitBlock"
+				| "captureBlock"
+				| "listClients"
+				| "checkConfig"
+				| "reloadConfig"
+				| "checkTerminfo"
+				| "setupTerminfo"
+			>
+		>;
 	readonly registry: PaneRegistry;
 	/** Session-managed port forwards. Without it `/rex open` cannot forward a pane port and nothing is closed alongside the panes. */
 	readonly forwards?: ForwardManager;
@@ -135,6 +149,8 @@ export interface RexCommandDeps {
 		readonly path: string;
 		readonly initLuaPath: string;
 	};
+	readonly env?: Readonly<NodeJS.ProcessEnv>;
+	readonly homeDir?: string;
 }
 
 const SUBCOMMANDS = [
@@ -151,6 +167,8 @@ const SUBCOMMANDS = [
 	"open",
 	"forward",
 	"layout",
+	"doctor",
+	"setup",
 ] as const;
 const AGENTS_FLAGS = ["--all", "--blocked", "--self"] as const;
 const AGENTS_FLAG_SET: ReadonlySet<string> = new Set(AGENTS_FLAGS);
@@ -183,6 +201,13 @@ const FORWARD_USAGE = "/rex forward [ls | close [<id> | --all | --orphaned]]";
 const FORWARD_CLOSE_USAGE = "/rex forward close <id> | --all | --orphaned";
 const FORWARD_OPS = ["ls", "close"] as const;
 const FORWARD_CLOSE_FLAGS = ["--all", "--orphaned"] as const;
+const SETUP_FLAGS = ["--dry-run", "--apply"] as const;
+const SETUP_CONFLICTS: Readonly<Record<string, string>> = {
+	"--dry-run": "--apply",
+	"--apply": "--dry-run",
+};
+const DOCTOR_USAGE = "/rex doctor";
+const SETUP_USAGE = "/rex setup [--dry-run | --apply]";
 const URL_ONLY_FLAG = "--url-only";
 const UNSUPPORTED_OPEN_MESSAGE =
 	"Your Rex CLI does not support `rex open` yet; upgrade Rex CLI to >= 0.1.0-preview.27. Forwarding a pane port with /rex open <pane> still works.";
@@ -357,6 +382,16 @@ export function getRexArgumentCompletions(
 			.filter((name) => name.toLowerCase().startsWith(current))
 			.map((name) => ({ value: withPrefix(name), label: name }));
 		return out.length > 0 ? out : null;
+	}
+
+	if (sub === "setup") {
+		return completeExclusiveOptions(
+			SETUP_FLAGS,
+			SETUP_CONFLICTS,
+			leadingTokens.slice(1),
+			current,
+			withPrefix,
+		);
 	}
 
 	return null;
@@ -1080,7 +1115,7 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 		`  Tracked panes: ${ownedCount} owned, ${watchedCount} watched`,
 		...(remotePanes ? [`  Remote panes: ${remotePanes}`] : []),
 		...(managedForwards > 0 ? [`  Managed forwards: ${managedForwards}`] : []),
-		`  Config: sessionContext=${deps.config.sessionContext}, closeOwnedOnExit=${deps.config.closeOwnedOnExit}, defaultPlacement=${deps.config.defaultPlacement}, captureMaxLines=${deps.config.captureMaxLines}, wakeCooldownMs=${deps.config.wakeCooldownMs}, autoRename=${deps.config.autoRename}, statusBar=${deps.config.statusBar}`,
+		`  Config: sessionContext=${deps.config.sessionContext}, closeOwnedOnExit=${deps.config.closeOwnedOnExit}, defaultPlacement=${deps.config.defaultPlacement}, captureMaxLines=${deps.config.captureMaxLines}, wakeCooldownMs=${deps.config.wakeCooldownMs}, autoRename=${deps.config.autoRename}, statusBar=${deps.config.statusBar}, ambientRadar=${deps.config.ambientRadar}`,
 	];
 
 	if (deps.configWarning) {
@@ -1602,6 +1637,67 @@ async function handleLayout(tokens: readonly string[], deps: RexCommandDeps): Pr
 	return { level, message: launched.summary };
 }
 
+function buildDoctorDeps(deps: RexCommandDeps) {
+	return {
+		rex: deps.rex,
+		config: deps.config,
+		configWarning: deps.configWarning,
+		rexBlock: deps.rexBlock,
+		ownerPid: deps.ownerPid,
+		resolveSessionId: deps.resolveSessionId,
+		getSessionClients: deps.getSessionClients,
+		cwd: deps.cwd,
+		env: deps.env,
+		homeDir: deps.homeDir,
+	};
+}
+
+async function handleDoctor(
+	tokens: readonly string[],
+	deps: RexCommandDeps,
+): Promise<RexCommandResult> {
+	if (tokens.length > 1) {
+		return { level: "warning", message: `Usage: ${DOCTOR_USAGE}` };
+	}
+	const report = await runRexDoctor(buildDoctorDeps(deps));
+	const level: RexCommandResult["level"] =
+		report.failCount > 0 ? "error" : report.warnCount > 0 ? "warning" : "info";
+	return { level, message: report.summary };
+}
+
+async function handleSetup(
+	tokens: readonly string[],
+	deps: RexCommandDeps,
+): Promise<RexCommandResult> {
+	let dryRun = false;
+	let apply = false;
+	const seen = new Set<string>();
+	for (const arg of tokens.slice(1)) {
+		const normalized = arg.toLowerCase();
+		if (normalized !== "--dry-run" && normalized !== "--apply") {
+			return { level: "warning", message: `Unknown /rex setup option "${arg}". Usage: ${SETUP_USAGE}` };
+		}
+		if (seen.has(normalized)) {
+			return { level: "warning", message: `Duplicate option "${normalized}". Usage: ${SETUP_USAGE}` };
+		}
+		seen.add(normalized);
+		if (normalized === "--dry-run") dryRun = true;
+		else apply = true;
+	}
+	if (dryRun && apply) {
+		return { level: "warning", message: `Cannot combine --dry-run and --apply. Usage: ${SETUP_USAGE}` };
+	}
+	const res = await runRexSetup(
+		{
+			...buildDoctorDeps(deps),
+			select: deps.select,
+			writeOmpLua: deps.writeOmpLua,
+		},
+		{ dryRun, apply },
+	);
+	return { level: res.level, message: res.message };
+}
+
 export async function runRexCommand(
 	rawArgs: string,
 	deps: RexCommandDeps,
@@ -1635,12 +1731,16 @@ export async function runRexCommand(
 			return handleForward(tokens, deps);
 		case "layout":
 			return handleLayout(tokens, deps);
+		case "doctor":
+			return handleDoctor(tokens, deps);
+		case "setup":
+			return handleSetup(tokens, deps);
 		case "status":
 			return handleStatus(deps);
 		default:
 			return {
 				level: "warning",
-				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | panes | agents [--all] [--blocked] [--self] | focus <target> | focus [--all] | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | layout [list | <preset>] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
+				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | doctor | setup [--dry-run|--apply] | panes | agents [--all] [--blocked] [--self] | focus <target> | focus [--all] | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | layout [list | <preset>] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
 			};
 	}
 }

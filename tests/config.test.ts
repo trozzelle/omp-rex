@@ -55,6 +55,8 @@ describe("config v2", () => {
 			wakeCooldownMs: 0,
 			autoRename: "block",
 			statusBar: true,
+			ambientRadar: "off",
+			ambientRadarIntervalMs: 30_000,
 		});
 		expect(res.warning).toBeUndefined();
 	});
@@ -135,5 +137,34 @@ describe("config v2", () => {
 		const badRes = loadConfig(bad);
 		expect(badRes.config.autoRename).toBe("block");
 		expect(badRes.warning).toContain("autoRename");
+	});
+
+	test("loads valid ambientRadar modes and clamps ambientRadarIntervalMs", () => {
+		expect(DEFAULT_CONFIG.ambientRadar).toBe("off");
+		expect(DEFAULT_CONFIG.ambientRadarIntervalMs).toBe(30_000);
+		for (const mode of ["off", "session", "server"] as const) {
+			const file = path.join(mkTmpDir(), `cfg-ambient-${mode}.json`);
+			fs.writeFileSync(file, JSON.stringify({ ambientRadar: mode, ambientRadarIntervalMs: 45_000 }));
+			const res = loadConfig(file);
+			expect(res.config.ambientRadar).toBe(mode);
+			expect(res.config.ambientRadarIntervalMs).toBe(45_000);
+			expect(res.warning).toBeUndefined();
+		}
+
+		const low = path.join(mkTmpDir(), "cfg-ambient-low.json");
+		fs.writeFileSync(low, JSON.stringify({ ambientRadarIntervalMs: 500 }));
+		expect(loadConfig(low).config.ambientRadarIntervalMs).toBe(10_000);
+
+		const high = path.join(mkTmpDir(), "cfg-ambient-high.json");
+		fs.writeFileSync(high, JSON.stringify({ ambientRadarIntervalMs: 999_999 }));
+		expect(loadConfig(high).config.ambientRadarIntervalMs).toBe(300_000);
+
+		const bad = path.join(mkTmpDir(), "cfg-ambient-bad.json");
+		fs.writeFileSync(bad, JSON.stringify({ ambientRadar: "global", ambientRadarIntervalMs: "fast" }));
+		const badRes = loadConfig(bad);
+		expect(badRes.config.ambientRadar).toBe("off");
+		expect(badRes.config.ambientRadarIntervalMs).toBe(30_000);
+		expect(badRes.warning).toContain("ambientRadar");
+		expect(badRes.warning).toContain("ambientRadarIntervalMs");
 	});
 });

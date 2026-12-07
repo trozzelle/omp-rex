@@ -11,11 +11,11 @@ A Rex terminal multiplexer harness integration for [OMP (`oh-my-pi`)](https://gi
 - **Live terminal events:** Panes report their working directory (`pwd_changed`), title (`title_changed`), progress (`progress_report`), bells, and desktop notifications over the same event stream. The registry tracks them, tracked-pane summaries show title and progress, the status bar shows busy or percentage progress, and bells and notifications reach the agent as unread events (notifications also raise a rate-limited UI toast).
 - **Child agent status in Agent Radar:** OSC 7501 child records (sub-agents a program reports under its pane) are listed under their pane in `rex_pane` `agents` and `/rex agents`, and returned as `children` (with `rootless` for a pane that reports only children) in the tool's `details`.
 - **Client-platform awareness:** omp-rex reads which Rex clients are attached to your session (`rex client ls`). When only iOS apps are attached, `rex_pane` `spawn` and `worker` open a `window` instead of a split when you do not pass `placement`; `handoff` refuses to open a floating pane nobody can see when no interactive Rex app is attached (pass `allowDetached: true` to wait for one anyway). The attached clients appear in the injected context and in `/rex status`.
-- **Workspace lifecycle:** Automatically renames your Rex pane (or optionally session) from OMP's session title (`autoRename`), injects compact session topology (`REX_BLOCK`, session label, window count, tracked panes, untracked sibling panes), and persists tracked panes across restarts (`omp-rex:panes`).
+- **Workspace & OMP lifecycle bridges:** Automatically renames your Rex pane (or optionally session) from OMP's session title or active `/goal` objective (`goal: <objective>`, restoring the session name when the goal ends), isolates subagent contexts (`ctx.agent.kind === "sub"`) from parent pane/UI side effects, adds a non-blocking note on `before_subagent_spawn` only when a tracked pane is `blocked`, injects compact session topology, and persists tracked panes across restarts (`omp-rex:panes`).
 - **Interactive `/rex` pickers:** Run `/rex focus`, `/rex focus --all`, `/rex watch`, `/rex unwatch`, or `/rex open` without a target in the OMP UI to choose a pane from a list (tracked panes, sibling terminals, or agents across all Rex sessions; `/rex open` lists tracked panes, those with listening ports first).
 - **Workspace layout & project presets (`rex_pane` `layout`, `/rex layout`):** Zoom, resize, float, dock, move, swap, and park panes in the Rex layout, and launch a whole multi-pane window (with optional port or output ready checks) from `.omp/omp-rex.json`.
-- **Live status bar and wake cards:** A compact `rex: N panes · …` indicator in OMP's status line shows tracked pane counts and flags blocked, errored, or working panes (`statusBar`); opt-in failure wakes render as collapsible cards that expand to show the pane's output tail.
-- **Rex Command Palette actions (`/rex lua`):** Generates `~/.config/rex/omp.lua`, which combines the trust rule with Command Palette actions to jump to an agent pane, launch `omp` in a new pane, and send a pane's output tail to an `omp` pane.
+- **Live status bar, opt-in Ambient Agent Radar, and wake cards:** A compact `rex: N panes · …` indicator in OMP's status line shows tracked pane counts and flags blocked, errored, or working panes (`statusBar`); opt-in `ambientRadar` (`"session"` or `"server"`) watches untracked panes for `blocked`/`error` agents in the status bar with one deduplicated toast per newly blocked agent; opt-in failure wakes render as collapsible cards that expand to show the pane's output tail.
+- **Guided diagnostics & setup (`/rex doctor`, `/rex setup`, `/rex lua`):** `/rex doctor` checks your Rex server, config syntax, terminfo, Lua rule, Command Palette actions, resume records, and `.omp/omp-rex.json`; `/rex setup` interactively (or via `--dry-run` / `--apply`) writes `~/.config/rex/omp.lua`, wires `require("omp")` into `~/.config/rex/init.lua`, validates and reloads Rex config, and runs `rex terminfo setup` when needed.
 - **`omp >= 19.3.0` trust rule helper (`/rex rule`, `/rex lua` & `/rex status`):** Generates and drift-checks a `resume.trust.omp` rule matching `omp`'s native OSC 7577 Program Resume reports (`<abs-omp-path> --restore <session.jsonl>`), with automatic Rex Server `>= 0.1.0-preview.27` `env` keep-rule detection.
 
 Requires OMP v19.3.0+ (which handles OSC 7577 Program Resume and OSC 7501 Program Status natively) and Rex Server `0.1.0-preview.25` or newer. Outside Rex (`REX_BLOCK` unset), `rex_pane` and `rex_remote` are not registered and the extension stays inert. Opening a URL or file on the Rex client (`rex open`) needs Rex CLI `0.1.0-preview.27` or newer; older CLIs get an upgrade message, and forwarding a pane port still works. The `rex_remote` `url` accepts absolute `http:` and `https:` URLs only (use `path` for a file), and `host` accepts a configured host label (from `rex_remote` `hosts`) or a server address.
@@ -167,7 +167,9 @@ All `/rex` commands notify the UI only and are never written to the conversation
 
 | Command | What it does |
 | --- | --- |
-| `/rex` or `/rex status` | Shows `REX_BLOCK`, Rex session ID, Rex server version, watcher state, tracked pane counts (and how many run on each remote host), the managed port forward count, the attached Rex clients, config summary (including `statusBar`), `resume.trust.omp` rule + kept env + drift check, whether the `omp_*` Command Palette actions are loaded in Rex, and live Rex server resume trust status. |
+| `/rex` or `/rex status` | Shows `REX_BLOCK`, Rex session ID, Rex server version, watcher state, tracked pane counts (and how many run on each remote host), the managed port forward count, the attached Rex clients, config summary (including `statusBar` and `ambientRadar`), `resume.trust.omp` rule + kept env + drift check, whether the `omp_*` Command Palette actions are loaded in Rex, and live Rex server resume trust status. |
+| `/rex doctor` | Runs read-only health checks across Rex environment, server version, attached clients, `omp-rex` config, Lua rule & `init.lua` wiring, Command Palette actions, PID resume record, `rex config check`, `rex terminfo status`, and `.omp/omp-rex.json`, reporting `PASS`/`WARN`/`FAIL` with exact fixes. |
+| `/rex setup [--dry-run\|--apply]` | Guided setup that computes only missing/drifted steps: writes `~/.config/rex/omp.lua`, adds or upgrades `require("omp")` in `~/.config/rex/init.lua` (refusing symlinks), validates via `rex config check` before calling `rex config reload`, and runs `rex terminfo setup` if `xterm-rex` is not ready. Interactive mode confirms before mutating; `--dry-run` previews without changes; `--apply` executes non-interactively. |
 | `/rex panes` | Lists tracked owned/watched panes and untracked sibling terminal blocks in the current Rex session. |
 | `/rex agents [--all] [--blocked] [--self]` | Scans agents reporting OSC 7501 status in the current session (or across all Rex sessions with `--all`), optionally filtered to `--blocked` or including the current pane (`--self`). Warns when any agent is `blocked` or `error` without stealing focus. |
 | `/rex focus [<target>\|--all]` | Focuses a tracked pane, or any Rex block by label, short ID, or full ID: the current session is searched first, then the other sessions (so IDs shown by `/rex agents --all` work). A tracked pane on a remote host is focused on that host. With no target in the OMP UI it opens a picker over tracked panes and untracked sibling terminals; `--all` opens a picker over agents and panes across every Rex session. Without the OMP UI, pass a target. |
@@ -240,7 +242,9 @@ Optional config at `~/.omp/agent/omp-rex/config.json` (or `$PI_CODING_AGENT_DIR/
   "captureMaxLines": 200,
   "wakeCooldownMs": 3000,
   "autoRename": "block",
-  "statusBar": true
+  "statusBar": true,
+  "ambientRadar": "off",
+  "ambientRadarIntervalMs": 30000
 }
 ```
 
@@ -251,8 +255,10 @@ Optional config at `~/.omp/agent/omp-rex/config.json` (or `$PI_CODING_AGENT_DIR/
 | `defaultPlacement` | `"split-right"` | Default placement for `rex_pane` `spawn` and `worker`: `split-right`, `split-below`, `split-left`, `split-above`, `window`, or `float`. A session with only iOS apps attached uses `window` instead when `placement` is omitted. |
 | `captureMaxLines` | `200` | Default trailing line limit for `rex_pane` `read`/`handoff`/`wait`/`worker` (clamped `1..2000`). |
 | `wakeCooldownMs` | `3000` | Per-pane minimum interval in ms between opt-in failure wake messages (clamped `0..300000`). |
-| `autoRename` | `"block"` | Syncs OMP's session title to Rex: `"block"` renames only this OMP pane (`rex block rename`), `"session"` renames the Rex session (`rex session rename`), and `"off"` disables auto-renaming. |
-| `statusBar` | `true` | Shows the live `rex: N panes` indicator in OMP's status line while at least one pane is tracked; set to `false` to hide it. |
+| `autoRename` | `"block"` | Syncs OMP's session title (or active `/goal` objective as `goal: <objective>`) to Rex: `"block"` renames only this OMP pane (`rex block rename`), `"session"` renames the Rex session (`rex session rename`), and `"off"` disables auto-renaming. |
+| `statusBar` | `true` | Shows the live `rex: N panes` indicator in OMP's status line while at least one pane is tracked (or while `ambientRadar` sees blocked/errored agents); set to `false` to hide it. |
+| `ambientRadar` | `"off"` | Optional background Agent Radar for untracked local panes: `"off"`, `"session"`, or `"server"`. Surfaces other blocked/errored agents in the status bar and fires one deduplicated warning toast per newly blocked agent. |
+| `ambientRadarIntervalMs` | `30000` | Poll interval in ms when `ambientRadar` is enabled (clamped `10000..300000`). |
 
 ## Development
 

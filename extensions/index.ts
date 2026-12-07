@@ -4,11 +4,15 @@ import {
 	PANES_ENTRY_TYPE,
 	createPaneRegistry,
 	extractLatestPersistedPanes,
+	formatPaneRef,
 	paneKey,
 	refreshPaneMetadata,
+	shortBlockId,
 	type PersistedPaneItemV1,
 } from "../src/pane-registry.ts";
 import { createPaneWatcher } from "../src/pane-watcher.ts";
+import { normalizeProgramState } from "../src/program-status.ts";
+import { createAmbientRadar, type AmbientRadarTimerHandle } from "../src/rex-ambient-radar.ts";
 import { createSessionClientCache } from "../src/rex-clients.ts";
 import { closeOwnedPanes, getRexArgumentCompletions, runRexCommand } from "../src/rex-commands.ts";
 import {
@@ -45,6 +49,9 @@ import { clearUnrefTimer, setUnrefTimer } from "../src/timers.ts";
 export interface OmpExtensionContext {
 	hasUI?: boolean;
 	cwd?: string;
+	agent?: {
+		readonly kind?: "main" | "sub";
+	};
 	sessionManager?: {
 		getBranch?: () => readonly unknown[];
 		getEntries?: () => readonly unknown[];
@@ -105,6 +112,8 @@ export interface ExtensionOptions {
 	readonly argv?: readonly string[];
 	readonly rexProcess?: RexProcessPort;
 	readonly nowMs?: () => number;
+	readonly setAmbientTimer?: (fn: () => void, ms: number) => AmbientRadarTimerHandle;
+	readonly clearAmbientTimer?: (handle: AmbientRadarTimerHandle) => void;
 }
 
 const SHUTDOWN_CLOSE_TIMEOUT_MS = 1500;
@@ -182,13 +191,19 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		let lastAppliedRename: string | null = null;
 		let sessionRenameEpoch = 0;
 		let renameQueue: Promise<void> = Promise.resolve();
+		let activeGoalObjective: string | null = null;
 		const shutdownAbort = new AbortController();
 		let latestNotify: ((message: string, level: "info" | "warning" | "error") => void) | null =
 			null;
 		let latestUi: OmpExtensionContext["ui"] | null = null;
 		let latestCwd: string | undefined;
 
+		function isSubagent(ctx: OmpExtensionContext | undefined): boolean {
+			return ctx?.agent?.kind === "sub";
+		}
+
 		function rememberUi(ctx: OmpExtensionContext | undefined): void {
+			if (isSubagent(ctx)) return;
 			if (typeof ctx?.cwd === "string" && ctx.cwd.length > 0) {
 				latestCwd = ctx.cwd;
 			}
@@ -208,7 +223,10 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					ui.setStatus("omp-rex", undefined);
 					return;
 				}
-				ui.setStatus("omp-rex", formatRexStatusBar(registry.list(), watcher.status(), ui.theme));
+				ui.setStatus(
+					"omp-rex",
+					formatRexStatusBar(registry.list(), watcher.status(), ui.theme, ambientRadar?.snapshot()),
+				);
 			} catch {
 				// Status bar rendering is cosmetic; never disrupt registry or watcher flows.
 			}
@@ -302,6 +320,21 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			nowMs,
 		});
 
+		const ambientRadar =
+			loaded.config.ambientRadar !== "off" && rexBlock
+				? createAmbientRadar({
+						rex,
+						registry,
+						currentBlockId: rexBlock,
+						scope: loaded.config.ambientRadar,
+						intervalMs: loaded.config.ambientRadarIntervalMs,
+						notify: notifyUi,
+						onStateChanged: refreshStatusBar,
+						setTimer: options.setAmbientTimer,
+						clearTimer: options.clearAmbientTimer,
+					})
+				: null;
+
 		async function resolveSessionId(): Promise<string | null> {
 			if (!rexBlock) return null;
 			if (cachedSessionId) return cachedSessionId;
@@ -312,6 +345,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 						if (res.ok) {
 							cachedSessionId = res.sessionId;
 							watcher.setSessionId(res.sessionId);
+							ambientRadar?.setSessionId(res.sessionId);
 							return res.sessionId;
 						}
 						return null;
@@ -330,7 +364,9 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		): Promise<void> {
 			if (shutdownAbort.signal.aborted) return;
 			try {
-				const rawName = ctx.sessionManager?.getSessionName?.() ?? pi.getSessionName?.();
+				const rawName = activeGoalObjective
+					? `goal: ${activeGoalObjective}`
+					: (ctx.sessionManager?.getSessionName?.() ?? pi.getSessionName?.());
 				if (!rawName) return;
 				const label = sanitizeRexLabel(rawName);
 				if (!label) return;
@@ -439,6 +475,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		}
 
 		async function reconcileSession(ctx: OmpExtensionContext): Promise<void> {
+			if (isSubagent(ctx)) return;
 			const generation = ++reconcileGeneration;
 			reconcileAbort?.abort();
 			commandAbort.abort();
@@ -446,7 +483,9 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			const abortController = new AbortController();
 			reconcileAbort = abortController;
 			rememberUi(ctx);
+			activeGoalObjective = null;
 			watcher.resetSession();
+			ambientRadar?.resetSession();
 			clientCache.clear();
 			registry.clear();
 			unresolvedRemote = [];
@@ -515,6 +554,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			}
 
 			watcher.sync();
+			ambientRadar?.start();
 			refreshStatusBar();
 			await syncAutoRename(ctx);
 		}
@@ -526,12 +566,41 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		}
 
 		pi.on("agent_end", async (_event, ctx) => {
+			if (isSubagent(ctx)) return;
 			rememberUi(ctx);
 			refreshStatusBar();
 			await syncAutoRename(ctx);
 		});
 
+		pi.on("goal_updated", (event, ctx) => {
+			if (isSubagent(ctx)) return;
+			rememberUi(ctx);
+			const rec = asRecord(event);
+			const state = asRecord(rec?.state);
+			const goal = asRecord(rec?.goal);
+			const objective = typeof goal?.objective === "string" ? goal.objective.trim() : "";
+			activeGoalObjective = state?.enabled === true && objective.length > 0 ? objective : null;
+			void syncAutoRename(ctx);
+		});
+
+		pi.on("before_subagent_spawn", (_event, ctx) => {
+			if (isSubagent(ctx) || !rexBlock) return undefined;
+			const blocked = registry
+				.list()
+				.filter((entry) => entry.programStatus && normalizeProgramState(entry.programStatus.state) === "blocked");
+			if (blocked.length === 0) return undefined;
+			const summary = blocked
+				.slice(0, 3)
+				.map((entry) => `${formatPaneRef(entry.label, entry.blockId)} (/rex focus ${shortBlockId(entry.blockId)})`)
+				.join(", ");
+			const extra = blocked.length > 3 ? ` (+${blocked.length - 3} more)` : "";
+			return {
+				note: `Note: ${blocked.length} tracked Rex ${blocked.length === 1 ? "pane is" : "panes are"} currently blocked waiting for input: ${summary}${extra}.`,
+			};
+		});
+
 		pi.on("before_agent_start", (event, ctx) => {
+			if (isSubagent(ctx)) return;
 			rememberUi(ctx);
 			refreshStatusBar();
 			const eventRec = asRecord(event);
@@ -566,15 +635,17 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		});
 
 		pi.on("session_shutdown", async (_event, ctx) => {
+			if (isSubagent(ctx)) return;
 			shutdownAbort.abort();
 			reconcileGeneration++;
 			reconcileAbort?.abort();
 			commandAbort.abort();
 			reconcileAbort = null;
+			activeGoalObjective = null;
 			rememberUi(ctx);
+			ambientRadar?.stop();
 			refreshStatusBar();
 			watcher.stop();
-			// Forwards are child processes of this session, so they close whatever closeOwnedOnExit says;
 			// owned panes close only when asked. Both are bounded and run side by side.
 			const bound = new AbortController();
 			const boundTimer = setUnrefTimer(() => bound.abort(), SHUTDOWN_CLOSE_TIMEOUT_MS);
@@ -654,7 +725,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 
 		pi.registerCommand("rex", {
 			description:
-				"Inspect Rex status, manage watched/companion panes, scan running agents, focus panes, list Rex hosts, open URLs and pane ports on the Rex client, manage port forwards, launch project layout presets, and manage resume trust rules",
+				"Inspect Rex status, run diagnostics and guided setup, manage watched/companion panes, scan running agents, focus panes, list Rex hosts, open URLs and pane ports on the Rex client, manage port forwards, launch project layout presets, and manage resume trust rules",
 			getArgumentCompletions(prefix: string) {
 				return getRexArgumentCompletions(prefix, registry, forwards, latestCwd);
 			},
@@ -683,6 +754,8 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					recordProbedStatus: watcher.recordProbedStatus,
 					nowMs,
 					select,
+					env,
+					homeDir: options.homeDir,
 					renderOmpLua: (luaOptions) =>
 						renderOmpLua({ ompBinPath, env, homeDir: options.homeDir, ...luaOptions }),
 					writeOmpLua: (luaOptions) =>

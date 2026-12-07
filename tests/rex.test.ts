@@ -19,6 +19,7 @@ import {
 	resolveOmpBinPath,
 	OMP_TRUST_ENV_VARS,
 	resolveOmpSessionsDir,
+	resolveRexConfigDir,
 	sameRexHost,
 	supportsResumeEnvRules,
 	supportsSpawnEnv,
@@ -2004,5 +2005,129 @@ describe("Rex layout API", () => {
 		const client = createRexClient({ processPort: okProc("not json") });
 		expect(await client.swapBlocks("s1", "b1", "b2")).toEqual({ ok: false, error: "invalid_rex_json" });
 		expect(await client.detachBlock("s1", "b1")).toEqual({ ok: false, error: "invalid_rex_json" });
+	});
+});
+
+describe("Rex config and terminfo CLI wrappers", () => {
+	test("resolveRexConfigDir honors absolute REX_CONFIG and writeRexLuaFileAtomic rejects symlinked parent dir", () => {
+		expect(resolveRexConfigDir({ REX_CONFIG: "/custom/rex/my-init.lua" }, "/home/u")).toBe(
+			"/custom/rex",
+		);
+		expect(resolveRexConfigDir({ REX_CONFIG: "relative.lua" }, "/home/u")).toBe(
+			"/home/u/.config/rex",
+		);
+
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-dirsym-"));
+		tmpDirs.push(tmp);
+		const realDir = path.join(tmp, "real");
+		fs.mkdirSync(realDir);
+		const symDir = path.join(tmp, "sym-rex");
+		fs.symlinkSync(realDir, symDir);
+		expect(() => writeRexLuaFileAtomic(path.join(symDir, "omp.lua"), "-- test\n")).toThrow(
+			/symlink/i,
+		);
+	});
+
+	test("checkConfig runs rex config check --json and surfaces structured diagnostics on failure", async () => {
+		const okProc = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: true, stdout: JSON.stringify({ exists: true, diagnostics: [] }) }),
+		});
+		const okRes = await createRexClient({ processPort: okProc }).checkConfig();
+		expect(okRes.ok).toBe(true);
+		expect(okProc.calls[0]?.args).toEqual(["config", "check", "--json"]);
+
+		const jsonDiagProc = createMemoryRexProcessAdapter({
+			exec: () => ({
+				ok: false,
+				error: "Error: the configuration has errors",
+				stdout: JSON.stringify({
+					diagnostics: [{ severity: "error", message: "init.lua:4: syntax error near 'end'" }],
+				}),
+			}),
+		});
+		const diagRes = await createRexClient({ processPort: jsonDiagProc }).checkConfig();
+		expect(diagRes).toEqual({
+			ok: false,
+			error: "init.lua:4: syntax error near 'end'",
+			output: JSON.stringify({
+				diagnostics: [{ severity: "error", message: "init.lua:4: syntax error near 'end'" }],
+			}),
+		});
+
+		const plainErrProc = createMemoryRexProcessAdapter({
+			exec: () => ({
+				ok: false,
+				error: "Error: the configuration has errors",
+				stdout: "error init.lua:9: unexpected symbol\n",
+			}),
+		});
+		const plainRes = await createRexClient({ processPort: plainErrProc }).checkConfig();
+		expect(plainRes.ok).toBe(false);
+		if (!plainRes.ok) expect(plainRes.error).toBe("error init.lua:9: unexpected symbol");
+	});
+
+	test("reloadConfig runs rex config reload", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: true, stdout: "reloaded\n" }),
+		});
+		expect(await createRexClient({ processPort: proc }).reloadConfig()).toEqual({ ok: true });
+		expect(proc.calls[0]?.args).toEqual(["config", "reload"]);
+
+		const errProc = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: false, error: "no_server" }),
+		});
+		expect(await createRexClient({ processPort: errProc }).reloadConfig()).toEqual({
+			ok: false,
+			error: "no_server",
+		});
+	});
+
+	test("checkTerminfo parses JSON and plain-text ready vs not-ready output", async () => {
+		const notReadyJsonProc = createMemoryRexProcessAdapter({
+			exec: () => ({
+				ok: true,
+				stdout: JSON.stringify({
+					conclusion: "Not ready: the xterm-rex entry is not installed for this account.",
+					fix: "rex terminfo setup",
+				}),
+			}),
+		});
+		const notReadyJson = await createRexClient({ processPort: notReadyJsonProc }).checkTerminfo();
+		expect(notReadyJson.ok).toBe(true);
+		if (notReadyJson.ok) expect(notReadyJson.ready).toBe(false);
+		expect(notReadyJsonProc.calls[0]?.args).toEqual(["terminfo", "status", "--json"]);
+
+		const readyJsonProc = createMemoryRexProcessAdapter({
+			exec: () => ({
+				ok: true,
+				stdout: JSON.stringify({
+					term: "xterm-rex",
+					conclusion: "Ready.",
+					fix: "",
+				}),
+			}),
+		});
+		const readyJson = await createRexClient({ processPort: readyJsonProc }).checkTerminfo();
+		expect(readyJson.ok).toBe(true);
+		if (readyJson.ok) expect(readyJson.ready).toBe(true);
+
+		// Plain-text fallback
+		const plainNotReadyProc = createMemoryRexProcessAdapter({
+			exec: () => ({
+				ok: true,
+				stdout: "Not ready: the xterm-rex entry is not installed for this account.\n",
+			}),
+		});
+		const plainNotReady = await createRexClient({ processPort: plainNotReadyProc }).checkTerminfo();
+		expect(plainNotReady.ok).toBe(true);
+		if (plainNotReady.ok) expect(plainNotReady.ready).toBe(false);
+	});
+
+	test("setupTerminfo runs rex terminfo setup", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: true, stdout: "installed xterm-rex\n" }),
+		});
+		expect(await createRexClient({ processPort: proc }).setupTerminfo()).toEqual({ ok: true });
+		expect(proc.calls[0]?.args).toEqual(["terminfo", "setup"]);
 	});
 });
