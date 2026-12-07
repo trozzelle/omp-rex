@@ -183,9 +183,33 @@ All `/rex` commands notify the UI only and are never written to the conversation
 | `/rex rule [full\|minimal] [--write] [--env\|--no-env]` | Prints or atomically writes (`0600`) `~/.config/rex/omp-resume.lua` for `omp >= 19.3.0`. Automatically includes `PI_CODING_AGENT_DIR` / `OMP_PROFILE` env keep rules on Rex Server `>= 0.1.0-preview.27` (or override with `--env` / `--no-env`). |
 | `/rex lua [full\|minimal] [--write] [--env\|--no-env] [--no-actions]` | Prints or atomically writes (`0600`) `~/.config/rex/omp.lua`: the same trust rule as `/rex rule` plus the Rex Command Palette actions below (`--no-actions` emits the rule only). Env keep-rule detection works like `/rex rule`. |
 
+## Guided Setup & Diagnostics (`/rex doctor`, `/rex setup`)
+
+After installing `omp-rex`, run `/rex doctor` to inspect your Rex integration or `/rex setup` to configure it automatically:
+
+```text
+/rex doctor
+/rex setup [--dry-run | --apply]
+```
+
+- **`/rex doctor`:** Runs read-only health checks across `REX_BLOCK`/session resolution, Rex server version, attached clients, `omp-rex` config, Rex Lua trust rule and `init.lua` wiring, Command Palette actions (`omp_agents`, `omp_launch`, `omp_send_tail`), PID resume trust records, `rex config check --json`, `rex terminfo status --json`, and `.omp/omp-rex.json` presets. Each `WARN` or `FAIL` includes the exact fix.
+- **`/rex setup`:** Computes only the missing or drifted steps from `/rex doctor`:
+  1. Writes `omp.lua` (full trust rule + Command Palette actions, including kept-env rules on Rex Server `>= 0.1.0-preview.27`).
+  2. Wires `require("omp")` into `init.lua` (creating it if absent, upgrading an active `require("omp-resume")` while preserving comments/formatting, or appending `require("omp")`; skips strings/comments and refuses symlinked config directories or files).
+  3. Validates with `rex config check --json` and applies with `rex config reload` (never reloads if validation fails).
+  4. Runs `rex terminfo setup` when `xterm-rex` is not ready.
+- **Modes & paths:** Interactive mode asks whether to apply all steps, confirm each step individually, or cancel. Use `/rex setup --dry-run` to preview planned steps without modifying anything, or `/rex setup --apply` for headless/non-interactive execution. Config paths follow `REX_CONFIG` when set to an absolute path, otherwise `$XDG_CONFIG_HOME/rex/` or `~/.config/rex/`.
+
+## OMP Lifecycle Bridges & Ambient Agent Radar
+
+- **Subagent isolation:** Hooks ignore subagent contexts (`ctx.agent.kind === "sub"`), so subagents running inside the same `REX_BLOCK` never overwrite the parent session's status bar, pane label, unread event queue, or watcher lifecycle.
+- **`/goal` auto-rename (`goal_updated`):** When `autoRename` is `"block"` or `"session"` and a `/goal` is active, `omp-rex` renames the Rex pane or session to `goal: <objective>`, restoring OMP's session name once the goal finishes or clears.
+- **Subagent spawn awareness (`before_subagent_spawn`):** Strictly non-blocking. When one or more tracked Rex panes are in OSC 7501 `blocked` state, returns a concise note naming up to three blocked panes and their `/rex focus <id>` commands; otherwise stays silent.
+- **Opt-in Ambient Agent Radar (`ambientRadar`):** Disabled by default (`"off"`). Set `"ambientRadar": "session"` or `"server"` in `~/.omp/agent/omp-rex/config.json` to periodically scan untracked local panes (never overlapping in-flight scans; aborted on session switch and shutdown), surface other blocked/errored agents in the status bar (`rex: 1 other blocked!`), and raise one deduplicated warning toast per newly blocked agent.
+
 ## Rex Command Palette Actions (`/rex lua`)
 
-`/rex lua --write` writes `~/.config/rex/omp.lua` (or `$XDG_CONFIG_HOME/rex/omp.lua`), which bundles the `resume.trust.omp` rule with three Command Palette actions:
+`/rex setup` (or `/rex lua --write` manually) writes `~/.config/rex/omp.lua` (or sibling to `REX_CONFIG` / under `$XDG_CONFIG_HOME/rex/`), which bundles the `resume.trust.omp` rule with three Command Palette actions:
 
 | Action | What it does |
 | --- | --- |
@@ -193,7 +217,7 @@ All `/rex` commands notify the UI only and are never written to the conversation
 | `omp_launch` | **OMP: Launch Here…** opens `omp` in a split, new window, or floating pane in the focused pane's directory. |
 | `omp_send_tail` | **OMP: Send Pane Tail to OMP…** pastes the tail of a pane's output, with an optional note, into an `omp` pane. |
 
-To enable them, replace `require("omp-resume")` with `require("omp")` in `~/.config/rex/init.lua` (`omp.lua` already contains the trust rule), then run `rex config check && rex config reload`. `/rex status` reports `Rex actions: loaded (...)` once Rex sees them, or `none loaded (run /rex lua --write)` otherwise. `/rex rule` and `omp-resume.lua` keep working unchanged for setups that only want the trust rule.
+Running `/rex setup` writes `omp.lua`, replaces `require("omp-resume")` with `require("omp")` (or appends it) in `init.lua`, checks config syntax, and reloads Rex. To wire it manually, load `require("omp")` in `init.lua` and run `rex config check && rex config reload`. Both `/rex status` and `/rex doctor` verify whether the actions are loaded. `/rex rule` and `omp-resume.lua` keep working unchanged for setups that only want the trust rule.
 
 ## Rex Trust Rule Setup (`omp >= 19.3.0`)
 
@@ -203,14 +227,14 @@ To enable them, replace `require("omp-resume")` with `require("omp")` in `~/.con
 /path/to/omp [kept flags] --restore /path/to/.omp/agent/sessions/.../*.jsonl
 ```
 
-To let Rex trust those reports:
+The fastest way is `/rex setup`, which installs `omp.lua` (including the trust rule and Command Palette actions), wires `init.lua`, and validates/reloads Rex. To install **only** the trust rule manually:
 
 1. Inside OMP, run:
    ```text
    /rex rule --write
    ```
-   This writes `~/.config/rex/omp-resume.lua` (or `$XDG_CONFIG_HOME/rex/omp-resume.lua`) with your resolved `omp` path and `rex.match.under("~/.omp/agent/sessions")`. On Rex Server `>= 0.1.0-preview.27`, it also keeps `PI_CODING_AGENT_DIR` and `OMP_PROFILE`.
-2. Load it from `~/.config/rex/init.lua`:
+   This writes `~/.config/rex/omp-resume.lua` (or sibling to `REX_CONFIG` / under `$XDG_CONFIG_HOME/rex/`) with your resolved `omp` path and `rex.match.under("~/.omp/agent/sessions")`. On Rex Server `>= 0.1.0-preview.27`, it also keeps `PI_CODING_AGENT_DIR` and `OMP_PROFILE`.
+2. Load it from `init.lua` (or `$REX_CONFIG`):
    ```lua
    require("omp-resume")
    ```
@@ -219,7 +243,7 @@ To let Rex trust those reports:
    rex config check && rex config reload
    ```
 
-Put customizations in `init.lua` **after** `require("omp-resume")` so `/rex rule --write` doesn't overwrite them:
+Put customizations in `init.lua` **after** `require("omp")` / `require("omp-resume")` so `/rex setup` and `/rex rule --write` don't overwrite them:
 
 ```lua
 rex.set("resume.trust.omp.dir", { "~/code", "~/Development" })
@@ -228,7 +252,7 @@ rex.set("resume.trust.omp.flags.--yolo", "drop")
 
 ### Upgrading from `omp-rex` v0.1.x
 
-`omp-rex` v0.1.x generated `command = { "omp", { "--resume", "--restore" }, rex.match.uuid }` for plugin-side reporting. On `omp >= 19.3.0`, `/rex status` detects this as rule drift—run `/rex rule --write` and `rex config check && rex config reload` to update your rule. Legacy config keys `resumeMode` and `allowEnvVars` are ignored with a deprecation notice in `/rex status`.
+`omp-rex` v0.1.x generated `command = { "omp", { "--resume", "--restore" }, rex.match.uuid }` for plugin-side reporting. On `omp >= 19.3.0`, `/rex status` and `/rex doctor` detect this as rule drift—run `/rex setup` (or `/rex rule --write` followed by `rex config check && rex config reload`) to update your rule. Legacy config keys `resumeMode` and `allowEnvVars` are ignored with a deprecation notice in `/rex status` and `/rex doctor`.
 
 ## Configuration
 

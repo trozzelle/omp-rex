@@ -24,7 +24,7 @@ export function buildCatalog({ version, ref, sha }) {
 			{
 				name: PLUGIN_NAME,
 				description:
-					"Rex terminal multiplexer harness integration for OMP: managed companion panes, event-driven /rex watch, Rex context injection, and omp 19.3+ trust rule management.",
+					"Rex terminal multiplexer harness integration for OMP: managed companion panes, multi-host remote panes/forwards/cp, workspace layouts & presets, Agent Radar, live events & client awareness, OMP lifecycle bridges, and guided /rex doctor & setup.",
 				version: bare,
 				source: { source: "github", repo: REPO, ref, sha },
 				homepage: `https://github.com/${REPO}#readme`,
