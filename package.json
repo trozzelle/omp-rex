@@ -1,6 +1,6 @@
 {
   "name": "omp-rex",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Rex terminal multiplexer harness integration for OMP: managed companion panes, multi-host remote panes/forwards/cp, workspace layouts & presets, Agent Radar, live events & client awareness, OMP lifecycle bridges, and guided /rex doctor & setup.",
   "type": "module",
   "private": true,
