@@ -242,6 +242,7 @@ export interface PaneRegistry {
 	recordDispatched(blockId: string, at: number, scope?: PaneHostScope): void;
 	recordPorts(blockId: string, ports: readonly RexListeningPort[], scope?: PaneHostScope): void;
 	recordReadCursor(blockId: string, cursor: PaneReadCursor, scope?: PaneHostScope): void;
+	clearReadCursor(blockId: string, scope?: PaneHostScope): void;
 	drainUnreadEvents(): readonly DrainedPaneEvent[];
 	toPersistedEntry(sessionId: string): PersistedPanesEntryV1;
 	/**
@@ -904,6 +905,13 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 			const prev = find(blockId, scope);
 			if (!prev) return;
 			replace(prev, { ...prev, readCursor: cursor });
+		},
+
+		clearReadCursor(blockId: string, scope?: PaneHostScope): void {
+			const prev = find(blockId, scope);
+			if (!prev || prev.readCursor === undefined) return;
+			const { readCursor: _dropped, ...rest } = prev;
+			replace(prev, rest);
 		},
 
 		drainUnreadEvents(): readonly DrainedPaneEvent[] {

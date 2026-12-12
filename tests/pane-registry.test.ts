@@ -1852,4 +1852,23 @@ describe("PaneRegistry parked state", () => {
 		reg.recordParked("block:o1", false);
 		expect(formatPaneSummary(reg.get("block:o1")!)).not.toContain("parked");
 	});
+
+	test("clearReadCursor removes in-memory readCursor for the matching host scope only", () => {
+		const reg = setup();
+		reg.addOwned({
+			blockId: "block:o1",
+			label: "remote",
+			host: "studio",
+			sessionId: "session:rs1",
+			placement: "window",
+			createdAt: 2,
+		});
+		const cursor = { totalLines: 10, tailAnchor: ["line 10"], truncated: false };
+		reg.recordReadCursor("block:o1", cursor, { host: undefined });
+		reg.recordReadCursor("block:o1", cursor, { host: "studio" });
+
+		reg.clearReadCursor("block:o1", { host: undefined });
+		expect(reg.get("block:o1", { host: undefined })?.readCursor).toBeUndefined();
+		expect(reg.get("block:o1", { host: "studio" })?.readCursor).toEqual(cursor);
+	});
 });
