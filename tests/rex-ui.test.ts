@@ -5,6 +5,7 @@ import type { LayoutPreset } from "../src/rex-layout.ts";
 import {
 	buildFocusPickerItems,
 	buildLayoutPresetPickerItems,
+	buildRemoteWatchPickerItems,
 	buildServerFocusPickerItems,
 	buildUnwatchPickerItems,
 	buildWatchPickerItems,
@@ -751,5 +752,56 @@ describe("pane picker state text with terminal progress", () => {
 	test("program status text wins over OSC progress", () => {
 		const label = labelOf(withStatus("block:a1", "working", { progress: { state: "set", progress: 42 } }));
 		expect(label).not.toContain("42%");
+	});
+});
+
+describe("buildRemoteWatchPickerItems", () => {
+	test("lists untracked remote candidates with host and optional session label, falling back to watched panes", () => {
+		const items = buildRemoteWatchPickerItems(
+			"gpu-box",
+			[
+				{ block: sibling("block:01a2-rem111", "train"), sessionId: "session:rs1", sessionLabel: "ml" },
+				{ block: sibling("block:01a2-rem222", "logs"), sessionId: "session:rs2", sessionLabel: "ops" },
+			],
+			[pane("block:01a2-old111", { label: "old", role: "watched", host: "gpu-box", sessionId: "session:rs1" })],
+			true,
+		);
+		expect(items).toEqual([
+			{
+				id: "block:01a2-rem111",
+				label: "train [rem111] (untracked, session ml, host: gpu-box)",
+				host: "gpu-box",
+				sessionId: "session:rs1",
+			},
+			{
+				id: "block:01a2-rem222",
+				label: "logs [rem222] (untracked, session ops, host: gpu-box)",
+				host: "gpu-box",
+				sessionId: "session:rs2",
+			},
+		]);
+
+		const fallback = buildRemoteWatchPickerItems(
+			"gpu-box",
+			[],
+			[pane("block:01a2-old111", { label: "old", role: "watched", host: "gpu-box", sessionId: "session:rs1" })],
+			false,
+		);
+		expect(fallback).toEqual([
+			{
+				id: "block:01a2-old111",
+				label: "old [old111] (watched, ro, host: gpu-box)",
+				host: "gpu-box",
+				sessionId: "session:rs1",
+			},
+		]);
+
+		const sanitized = buildRemoteWatchPickerItems(
+			"gpu-box",
+			[{ block: sibling("block:01a2-rem333", "job"), sessionId: "session:\x1b[31mbad\nid", sessionLabel: "" }],
+			[],
+			true,
+		);
+		expect(sanitized[0]?.label).toBe("job [rem333] (untracked, session session: bad id, host: gpu-box)");
 	});
 });

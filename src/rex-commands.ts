@@ -35,8 +35,14 @@ import {
 } from "./rex-lua.ts";
 import { runRexDoctor, runRexSetup } from "./rex-setup.ts";
 import {
+	listRemoteHostBlocks,
+	parseHostSessionFlags,
+	resolveRemoteSessionsForHost,
+} from "./rex-remote-commands.ts";
+import {
 	buildFocusPickerItems,
 	buildLayoutPresetPickerItems,
+	buildRemoteWatchPickerItems,
 	buildServerFocusPickerItems,
 	buildUnwatchPickerItems,
 	buildWatchPickerItems,
@@ -53,6 +59,7 @@ import {
 	REX_TERMINAL_CREATOR,
 	isValidRexBlock,
 	normalizeRexHost,
+	sameRexHost,
 	supportsResumeEnvRules,
 	type RexBlockInfo,
 	type RexClient,
@@ -194,7 +201,10 @@ const RULE_USAGE = "/rex rule [full|minimal] [--write] [--env|--no-env]";
 const LUA_USAGE = "/rex lua [full|minimal] [--write] [--env|--no-env] [--no-actions]";
 const FOCUS_USAGE = "Usage: /rex focus <target> | /rex focus [--all]";
 const LAYOUT_USAGE = "Usage: /rex layout [list | <preset>]";
-const WATCH_USAGE = "Usage: /rex watch <target> [--writable|--readonly] [--wake|--no-wake]";
+const WATCH_USAGE =
+	"Usage: /rex watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake]";
+const PANES_USAGE = "/rex panes [--host <host> [--session <session>]]";
+const AGENTS_USAGE = "/rex agents [--all] [--blocked] [--self] [--host <host> [--session <session>]]";
 const HOSTS_USAGE = "/rex hosts [--check]";
 const OPEN_USAGE = "/rex open [<target|url|path>] [--url-only]";
 const FORWARD_USAGE = "/rex forward [ls | close [<id> | --all | --orphaned]]";
@@ -284,24 +294,66 @@ export function getRexArgumentCompletions(
 	const leadingPrefix = leadingTokens.join(" ");
 	const withPrefix = (candidate: string): string => `${leadingPrefix} ${candidate}`;
 
+	const prevToken = leadingTokens[leadingTokens.length - 1]?.toLowerCase();
+	const expectsHostOrSessionValue = prevToken === "--host" || prevToken === "--session";
+	const hasHostFlag = leadingTokens
+		.slice(1)
+		.some((t) => {
+			const lower = t.toLowerCase();
+			return lower === "--host" || lower.startsWith("--host=");
+		});
+	const hasSessionFlag = leadingTokens
+		.slice(1)
+		.some((t) => {
+			const lower = t.toLowerCase();
+			return lower === "--session" || lower.startsWith("--session=");
+		});
+
+	if (sub === "panes") {
+		if (expectsHostOrSessionValue) return null;
+		const candidates: string[] = [];
+		if (!hasHostFlag) candidates.push("--host");
+		else if (!hasSessionFlag) candidates.push("--session");
+		return completeExclusiveOptions(candidates, {}, [], current, withPrefix);
+	}
+
 	if (sub === "agents") {
-		return completeExclusiveOptions(AGENTS_FLAGS, {}, leadingTokens.slice(1), current, withPrefix);
+		if (expectsHostOrSessionValue) return null;
+		const used = leadingTokens.slice(1).map((t) => t.toLowerCase());
+		const candidates: string[] = [...AGENTS_FLAGS];
+		if (!hasHostFlag) candidates.push("--host");
+		else if (!hasSessionFlag && !used.includes("--all")) candidates.push("--session");
+		const conflicts: Readonly<Record<string, string>> = {
+			"--host": "--self",
+			"--self": "--host",
+			"--all": "--session",
+			"--session": "--all",
+		};
+		const normalizedUsed = used.map((t) =>
+			t.startsWith("--host=") ? "--host" : t.startsWith("--session=") ? "--session" : t,
+		);
+		return completeExclusiveOptions(candidates, conflicts, normalizedUsed, current, withPrefix);
 	}
 
 	if (sub === "watch") {
+		if (expectsHostOrSessionValue) return null;
 		if (leadingTokens.length >= 2 || current.startsWith("-")) {
-			const flagStart = leadingTokens[1]?.startsWith("-") ? 1 : 2;
-			return completeExclusiveOptions(
-				WATCH_FLAGS,
-				WATCH_CONFLICTS,
-				leadingTokens.slice(flagStart),
-				current,
-				withPrefix,
-			);
+			const candidates: string[] = [...WATCH_FLAGS];
+			if (!hasHostFlag) candidates.push("--host");
+			else if (!hasSessionFlag) candidates.push("--session");
+			const normalizedUsed = leadingTokens
+				.slice(1)
+				.filter((t) => t.startsWith("-"))
+				.map((t) => {
+					const lower = t.toLowerCase();
+					if (lower.startsWith("--host=")) return "--host";
+					if (lower.startsWith("--session=")) return "--session";
+					return lower;
+				});
+			return completeExclusiveOptions(candidates, WATCH_CONFLICTS, normalizedUsed, current, withPrefix);
 		}
 		return null;
 	}
-
 	if (sub === "focus" || (sub === "unwatch" && registry)) {
 		if (leadingTokens.length > 1) return null;
 		const out: Array<{ value: string; label: string }> = [];
@@ -528,7 +580,68 @@ async function pickItem(
 	}
 }
 
-async function handlePanes(deps: RexCommandDeps): Promise<RexCommandResult> {
+async function handlePanes(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
+	const parsed = parseHostSessionFlags(tokens.slice(1));
+	if (!parsed.ok) {
+		return { level: "warning", message: `${parsed.error} Usage: ${PANES_USAGE}` };
+	}
+	if (parsed.rest.length > 0) {
+		return {
+			level: "warning",
+			message: `Unknown /rex panes argument(s): ${parsed.rest.join(" ")}. Usage: ${PANES_USAGE}`,
+		};
+	}
+
+	if (parsed.host !== undefined) {
+		const host = parsed.host;
+		const hostRef = display(host, MAX_HOST_CHARS);
+		const listed = await listRemoteHostBlocks(deps.rex, host, parsed.session, deps.signal);
+		if (deps.signal?.aborted) return CANCELLED;
+		if (!listed.ok) {
+			return { level: "error", message: listed.error };
+		}
+		const matchedSessionId =
+			parsed.session !== undefined ? listed.sessions[0]?.sessionId : undefined;
+		const tracked = deps.registry
+			.list()
+			.filter(
+				(entry) =>
+					sameRexHost(entry.host, host) &&
+					(matchedSessionId === undefined || entry.sessionId === matchedSessionId),
+			);
+		const lines: string[] = [];
+		if (tracked.length === 0) {
+			lines.push(`Tracked panes on ${hostRef}: none`);
+		} else {
+			lines.push(`Tracked panes on ${hostRef} (${tracked.length}):`);
+			for (const entry of tracked) {
+				lines.push(formatPaneSummary(entry, "  "));
+			}
+		}
+		const untracked = listed.blocks.filter(
+			(item) =>
+				item.block.creatorName === REX_TERMINAL_CREATOR &&
+				!deps.registry.has(item.block.blockId, { host }),
+		);
+		const showSession = listed.sessions.length > 1;
+		if (untracked.length > 0) {
+			lines.push(`Untracked terminal blocks on ${hostRef} (${untracked.length}):`);
+			for (const item of untracked) {
+				const sessionSuffix = showSession
+					? ` [session ${display(item.sessionLabel, MAX_PANE_LABEL_CHARS) || display(item.sessionId, MAX_PANE_LABEL_CHARS)}]`
+					: "";
+				lines.push(`${formatSiblingTerminalSummary(item.block, "  ")}${sessionSuffix}`);
+			}
+			lines.push(`Run \`/rex watch --host ${hostRef} <id> [--writable] [--wake]\` to attach one.`);
+		} else if (listed.sessions.length === 0) {
+			lines.push(`No Rex sessions found on ${hostRef}.`);
+		}
+		for (const warn of listed.warnings) {
+			lines.push(`Warning: ${warn}`);
+		}
+		return { level: listed.warnings.length > 0 ? "warning" : "info", message: lines.join("\n") };
+	}
+
 	if (!deps.rexBlock) {
 		return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
 	}
@@ -567,12 +680,16 @@ async function handleAgents(
 	deps: RexCommandDeps,
 	nowMs: () => number,
 ): Promise<RexCommandResult> {
-	const extraArgs = tokens.slice(1);
+	const parsed = parseHostSessionFlags(tokens.slice(1));
+	if (!parsed.ok) {
+		return { level: "error", message: `${parsed.error} Usage: ${AGENTS_USAGE}` };
+	}
+	const extraArgs = parsed.rest;
 	const unknown = extraArgs.find((arg) => !AGENTS_FLAG_SET.has(arg));
 	if (unknown !== undefined) {
 		return {
 			level: "error",
-			message: `Unknown /rex agents option "${unknown}". Usage: /rex agents [--all] [--blocked] [--self]`,
+			message: `Unknown /rex agents option "${unknown}". Usage: ${AGENTS_USAGE}`,
 		};
 	}
 
@@ -581,11 +698,68 @@ async function handleAgents(
 	const hasBlocked = flags.has("--blocked");
 	const hasSelf = flags.has("--self");
 
+	if (parsed.host !== undefined) {
+		if (hasSelf) {
+			return {
+				level: "error",
+				message: "Cannot use --self with --host; remote Rex hosts do not contain this OMP pane.",
+			};
+		}
+		if (hasAll && parsed.session !== undefined) {
+			return {
+				level: "error",
+				message: "Cannot combine --all and --session with --host.",
+			};
+		}
+		let remoteSessionId: string | undefined;
+		if (parsed.session !== undefined) {
+			const resolved = await resolveRemoteSessionsForHost(
+				deps.rex,
+				parsed.host,
+				parsed.session,
+				deps.signal,
+			);
+			if (deps.signal?.aborted) return CANCELLED;
+			if (!resolved.ok) {
+				return { level: "error", message: resolved.error };
+			}
+			remoteSessionId = resolved.sessions[0]?.sessionId;
+		}
+		const res = await scanAgents(
+			{
+				rex: deps.rex,
+				registry: deps.registry,
+				currentSessionId: null,
+				currentBlockId: null,
+			},
+			{
+				host: parsed.host,
+				scope: remoteSessionId ? "session" : "server",
+				...(remoteSessionId ? { sessionId: remoteSessionId } : {}),
+				state: hasBlocked ? "blocked" : "all",
+				includeSelf: false,
+				signal: deps.signal,
+			},
+		);
+		if (deps.signal?.aborted) return CANCELLED;
+		if (!res.ok) {
+			return {
+				level: "error",
+				message: `Failed to scan Rex agents on ${display(parsed.host, MAX_HOST_CHARS)}: ${res.error}`,
+			};
+		}
+		const hasAlert = res.agents.some((agent) => agent.state === "blocked" || agent.state === "error");
+		return {
+			level: hasAlert ? "warning" : "info",
+			message: `Rex host: ${display(parsed.host, MAX_HOST_CHARS)}\n${formatAgentRadar(res, nowMs())}`,
+		};
+	}
+
 	if (!hasAll && !deps.rexBlock) {
 		return {
 			level: "warning",
 			message:
-				"Not running inside a Rex pane (REX_BLOCK unset). Use /rex agents --all to scan across Rex sessions.",
+				"Not running inside a Rex pane (REX_BLOCK unset). Use /rex agents --all or --host <host> to scan across Rex sessions.",
 		};
 	}
 
@@ -836,13 +1010,29 @@ async function handleWatch(
 	if (!deps.rexBlock) {
 		return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
 	}
-	const explicitTarget = tokens[1] !== undefined && !tokens[1].startsWith("-") ? tokens[1] : undefined;
+	const parsedHost = parseHostSessionFlags(tokens.slice(1));
+	if (!parsedHost.ok) {
+		return { level: "warning", message: `${parsedHost.error} ${WATCH_USAGE}` };
+	}
+
+	const positionals: string[] = [];
+	const rawFlags: string[] = [];
+	for (const token of parsedHost.rest) {
+		if (token.startsWith("-")) rawFlags.push(token);
+		else positionals.push(token);
+	}
+	if (positionals.length > 1) {
+		return {
+			level: "warning",
+			message: `Unexpected argument(s): ${positionals.slice(1).join(" ")}. ${WATCH_USAGE}`,
+		};
+	}
+	const explicitTarget = positionals[0];
 	const select = deps.select;
 	if (explicitTarget === undefined && !select) {
 		return { level: "warning", message: WATCH_USAGE };
 	}
 
-	const rawFlags = tokens.slice(explicitTarget === undefined ? 1 : 2);
 	const unknownFlags = rawFlags.filter((f) => !WATCH_FLAG_SET.has(f));
 	if (unknownFlags.length > 0) {
 		return {
@@ -864,13 +1054,141 @@ async function handleWatch(
 		};
 	}
 
+	const writable = flags.has("--writable") ? true : flags.has("--readonly") ? false : undefined;
+	const wakeOnFail = flags.has("--wake") ? true : flags.has("--no-wake") ? false : undefined;
+
+	if (parsedHost.host !== undefined) {
+		const host = parsedHost.host;
+		const hostRef = display(host, MAX_HOST_CHARS);
+		const listed = await listRemoteHostBlocks(deps.rex, host, parsedHost.session, deps.signal);
+		if (deps.signal?.aborted) return CANCELLED;
+		if (!listed.ok) {
+			return { level: "error", message: listed.error };
+		}
+		const matchedSessionId =
+			parsedHost.session !== undefined ? listed.sessions[0]?.sessionId : undefined;
+
+		let chosenBlock: RexBlockInfo | undefined;
+		let chosenSessionId: string | undefined;
+
+		if (explicitTarget === undefined) {
+			const untracked = listed.blocks.filter(
+				(item) =>
+					item.block.creatorName === REX_TERMINAL_CREATOR &&
+					!deps.registry.has(item.block.blockId, { host }),
+			);
+			const watchedOnHost = deps.registry
+				.list()
+				.filter(
+					(e) =>
+						e.role === "watched" &&
+						sameRexHost(e.host, host) &&
+						(matchedSessionId === undefined || e.sessionId === matchedSessionId),
+				);
+			const items = buildRemoteWatchPickerItems(
+				host,
+				untracked,
+				watchedOnHost,
+				listed.sessions.length > 1,
+			);
+			if (items.length === 0) {
+				if (listed.warnings.length > 0) {
+					return {
+						level: "warning",
+						message: `No Rex panes available to watch on ${hostRef} (${listed.warnings.join("; ")}).`,
+					};
+				}
+				return { level: "info", message: `No Rex panes available to watch on ${hostRef}.` };
+			}
+			const outcome = select ? await pickItem(select, `Watch Rex pane on ${hostRef}`, items) : {};
+			if (deps.signal?.aborted) return CANCELLED;
+			if (outcome.failure) return outcome.failure;
+			if (!outcome.item) return CANCELLED;
+			const picked = outcome.item;
+			const hit = listed.blocks.find(
+				(item) =>
+					item.block.blockId === picked.id &&
+					(picked.sessionId === undefined || item.sessionId === picked.sessionId),
+			);
+			if (!hit) {
+				return {
+					level: "warning",
+					message: `Block ${shortBlockId(picked.id)} is no longer open on ${hostRef}.`,
+				};
+			}
+			chosenBlock = hit.block;
+			chosenSessionId = hit.sessionId;
+		} else {
+			const resolved = resolveBlockTarget(
+				explicitTarget,
+				listed.blocks.map((item) => item.block),
+				(trimmed) =>
+					`Block "${trimmed}" not found on Rex host ${hostRef}. Run /rex panes --host ${hostRef} to see available blocks.`,
+			);
+			if (!resolved.ok) {
+				let suffix = "";
+				if (
+					resolved.reason === "ambiguous" &&
+					parsedHost.session === undefined &&
+					listed.sessions.length > 1
+				) {
+					suffix = " Pass --session <session> to narrow the host.";
+				} else if (resolved.reason === "not_found" && listed.warnings.length > 0) {
+					suffix = ` (partial session failures: ${listed.warnings.join("; ")})`;
+				}
+				return { level: "warning", message: `${resolved.error}${suffix}` };
+			}
+			const hit = listed.blocks.find((item) => item.block === resolved.item);
+			if (!hit) {
+				return {
+					level: "warning",
+					message: `Block "${explicitTarget}" not found on Rex host ${hostRef}.`,
+				};
+			}
+			chosenBlock = hit.block;
+			chosenSessionId = hit.sessionId;
+		}
+
+		if (chosenBlock.creatorName !== REX_TERMINAL_CREATOR) {
+			return {
+				level: "warning",
+				message: `Block ${shortBlockId(chosenBlock.blockId)} on ${hostRef} is not a terminal block (${chosenBlock.creatorName}).`,
+			};
+		}
+		const existing = deps.registry.get(chosenBlock.blockId, { host });
+		if (existing?.role === "owned" && writable === false) {
+			return {
+				level: "warning",
+				message: `${formatPaneRef(existing.label, chosenBlock.blockId)} on ${hostRef} is an owned companion pane and cannot be set --readonly.`,
+			};
+		}
+		if (deps.signal?.aborted) return CANCELLED;
+		const entry = deps.registry.upsertWatched({
+			blockId: chosenBlock.blockId,
+			label: chosenBlock.label || shortBlockId(chosenBlock.blockId),
+			host,
+			sessionId: chosenSessionId,
+			...(writable !== undefined ? { writable } : {}),
+			...(wakeOnFail !== undefined ? { wakeOnFail } : {}),
+			createdAt: nowMs(),
+		});
+
+		await refreshPaneMetadata(deps.rex, deps.registry, chosenBlock.blockId, nowMs(), deps.signal, {
+			host,
+		});
+		if (deps.signal?.aborted) return CANCELLED;
+		deps.onRegistryChanged();
+		const note =
+			existing?.role === "owned"
+				? `Updated owned pane ${formatPaneRef(entry.label, entry.blockId)} on ${hostRef} (wake=${entry.wakeOnFail}).`
+				: `Watching ${formatPaneRef(entry.label, entry.blockId)} on ${hostRef} (${entry.writable ? "rw" : "ro"}, wake=${entry.wakeOnFail}).`;
+		return { level: "info", message: note };
+	}
+
 	const sessionId = await deps.resolveSessionId();
 	if (!sessionId) {
 		return { level: "error", message: "Could not resolve current Rex session ID." };
 	}
-
-	const writable = flags.has("--writable") ? true : flags.has("--readonly") ? false : undefined;
-	const wakeOnFail = flags.has("--wake") ? true : flags.has("--no-wake") ? false : undefined;
 
 	const listed = await deps.rex.listBlocks(sessionId);
 	if (!listed.ok) {
@@ -1712,7 +2030,7 @@ export async function runRexCommand(
 		case "rule":
 			return handleRule(tokens, deps);
 		case "panes":
-			return handlePanes(deps);
+			return handlePanes(tokens, deps);
 		case "agents":
 			return handleAgents(tokens, deps, nowMs);
 		case "focus":
@@ -1740,7 +2058,7 @@ export async function runRexCommand(
 		default:
 			return {
 				level: "warning",
-				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | doctor | setup [--dry-run|--apply] | panes | agents [--all] [--blocked] [--self] | focus <target> | focus [--all] | watch <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | layout [list | <preset>] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
+				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | doctor | setup [--dry-run|--apply] | panes [--host <host> [--session <session>]] | agents [--all] [--blocked] [--self] [--host <host> [--session <session>]] | focus <target> | focus [--all] | watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | layout [list | <preset>] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
 			};
 	}
 }

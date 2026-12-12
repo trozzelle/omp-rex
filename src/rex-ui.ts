@@ -29,8 +29,15 @@ export interface PickerItem {
 	readonly label: string;
 	/** The Rex host of a pane tracked on one; absent for blocks of the local server. A block ID names a pane only together with its host. */
 	readonly host?: string;
+	/** Optional Rex session ID on `host` (set for remote watch candidates so duplicate block IDs across sessions resolve unambiguously). */
+	readonly sessionId?: string;
 }
 
+export interface RemoteWatchCandidate {
+	readonly block: RexBlockInfo;
+	readonly sessionId: string;
+	readonly sessionLabel: string;
+}
 export interface AmbientRadarSummary {
 	readonly otherBlocked: number;
 	readonly otherErrored: number;
@@ -371,6 +378,50 @@ export function buildWatchPickerItems(
 	return dedupeByPane(watched).map((entry) => watchedPaneItem(entry, unique));
 }
 
+function remoteCandidateLabel(
+	candidate: RemoteWatchCandidate,
+	host: string,
+	showSession: boolean,
+): string {
+	const name = sanitizeSingleLine(candidate.block.label, MAX_LABEL_CHARS) || "(unlabeled)";
+	const meta: string[] = ["untracked"];
+	if (showSession) {
+		const session =
+			sanitizeSingleLine(candidate.sessionLabel, 40) || sanitizeSingleLine(candidate.sessionId, 40);
+		meta.push(`session ${session}`);
+	}
+	meta.push(`host: ${sanitizeSingleLine(host, MAX_HOST_CHARS)}`);
+	return `${name} [${shortBlockId(candidate.block.blockId)}] (${meta.join(", ")})`;
+}
+
+export function buildRemoteWatchPickerItems(
+	host: string,
+	untracked: readonly RemoteWatchCandidate[],
+	watched: readonly PaneEntry[],
+	showSession: boolean,
+): PickerItem[] {
+	const unique = createLabelAllocator();
+	if (untracked.length > 0) {
+		const seen = new Set<string>();
+		const items: PickerItem[] = [];
+		for (const candidate of untracked) {
+			const key = `${candidate.sessionId}\0${candidate.block.blockId}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			items.push({
+				id: candidate.block.blockId,
+				label: unique(remoteCandidateLabel(candidate, host, showSession), candidate.block.blockId),
+				host,
+				sessionId: candidate.sessionId,
+			});
+		}
+		return items;
+	}
+	return dedupeByPane(watched).map((entry) => ({
+		...watchedPaneItem(entry, unique),
+		...(entry.sessionId !== undefined ? { sessionId: entry.sessionId } : {}),
+	}));
+}
 export function buildUnwatchPickerItems(watched: readonly PaneEntry[]): PickerItem[] {
 	const unique = createLabelAllocator();
 	return dedupeByPane(watched)
