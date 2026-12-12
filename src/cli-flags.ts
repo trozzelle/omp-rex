@@ -22,6 +22,7 @@ export const OMP_FLAG_SPECS: readonly OmpFlagSpec[] = [
 	{ name: "--models", category: "keep", values: 1 },
 	{ name: "--tools", category: "keep", values: 1 },
 	{ name: "--skills", category: "keep", values: 1 },
+	{ name: "--skill", category: "keep", values: 1 },
 	{ name: "--config", category: "keep", values: 1 },
 	{ name: "--add-dir", category: "keep", values: 1 },
 	{ name: "--extension", category: "keep", values: 1 },

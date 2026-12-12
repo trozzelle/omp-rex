@@ -13,6 +13,10 @@ describe("cli-flags catalog", () => {
 		expect(getOmpFlagSpec("--only-mcp")).toMatchObject({ category: "keep", values: 1 });
 	});
 
+	test("includes omp 19.4.10 --skill flag as keep with arity 1", () => {
+		expect(getOmpFlagSpec("--skill")).toMatchObject({ category: "keep", values: 1 });
+	});
+
 	test("contains unique flag names", () => {
 		const names = OMP_FLAG_SPECS.map((s) => s.name);
 		expect(new Set(names).size).toBe(names.length);
