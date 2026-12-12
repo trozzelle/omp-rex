@@ -20,6 +20,8 @@ export const MAC_APP_REX_BIN =
 	"/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
 export const REX_TERMINAL_CREATOR = "com.superlogical.terminal";
 export const OMP_TRUST_ENV_VARS = ["PI_CODING_AGENT_DIR", "OMP_PROFILE"] as const;
+export const DEFAULT_CLIPBOARD_READ_BYTES = 49_152;
+export const MAX_CLIPBOARD_READ_BYTES = 983_040;
 
 const REX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SAFE_PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -353,6 +355,52 @@ export type RexBlockProgramStatusResult =
 			readonly root: RexProgramStatus | null;
 			readonly children?: readonly RexProgramStatus[];
 	  }
+	| { readonly ok: false; readonly error: string };
+
+export interface RexTerminalInputMode {
+	readonly echo: boolean;
+	readonly canonical: boolean;
+	readonly signals: boolean;
+}
+
+export type RexBlockInputModeResult =
+	| { readonly ok: true; readonly inputMode: RexTerminalInputMode }
+	| { readonly ok: false; readonly error: string };
+
+export type RexTerminalScreen = "primary" | "alternate";
+
+export interface RexTerminalModeEntry {
+	readonly name: string;
+	readonly number: number;
+	readonly set: boolean;
+	readonly ansi?: boolean;
+	readonly default?: boolean;
+}
+
+export interface RexTerminalModes {
+	readonly screen: RexTerminalScreen;
+	readonly modes: readonly RexTerminalModeEntry[];
+}
+
+export type RexBlockModesResult =
+	| { readonly ok: true; readonly modes: RexTerminalModes }
+	| { readonly ok: false; readonly error: string };
+
+export interface RexClipboardReadOptions {
+	readonly id?: number;
+	readonly offset?: number;
+	readonly maxBytes?: number;
+}
+
+export interface RexClipboardRead {
+	readonly id: number;
+	readonly data: string;
+	readonly total: number;
+	readonly eof: boolean;
+}
+
+export type RexBlockClipboardResult =
+	| { readonly ok: true; readonly clipboard: RexClipboardRead }
 	| { readonly ok: false; readonly error: string };
 
 export type RexTerminalProgressState = "set" | "indeterminate" | "pause" | "error" | "remove";
@@ -1821,6 +1869,31 @@ export interface RexClient {
 		signal?: AbortSignal,
 		scope?: RexServerScope,
 	): Promise<RexBlockProgramStatusResult>;
+	queryBlockInputMode(
+		sessionId: string,
+		blockId: string,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexBlockInputModeResult>;
+	queryBlockModes(
+		sessionId: string,
+		blockId: string,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexBlockModesResult>;
+	resetBlock(
+		sessionId: string,
+		blockId: string,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexSimpleResult>;
+	readBlockClipboard(
+		sessionId: string,
+		blockId: string,
+		opts?: RexClipboardReadOptions,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<RexBlockClipboardResult>;
 	subscribeSessionEvents(sessionId: string, scope?: RexServerScope): RexEventStreamHandle;
 	listHosts(signal?: AbortSignal): Promise<RexHostListResult>;
 	checkHosts(labels?: readonly string[], signal?: AbortSignal): Promise<RexHostCheckResult>;
@@ -1996,6 +2069,31 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 		const data = parseJsonObject(res.stdout);
 		if (!data) return { ok: false, error: "invalid_rex_json" };
 		return { ok: true, data };
+	}
+
+	async function callTerminalApi(
+		sessionId: string,
+		blockId: string,
+		methodSuffix: string,
+		args: Record<string, unknown>,
+		signal?: AbortSignal,
+		scope?: RexServerScope,
+	): Promise<
+		| { readonly ok: true; readonly data: Record<string, unknown> }
+		| { readonly ok: false; readonly error: string }
+	> {
+		if (!isValidRexBlock(sessionId)) {
+			return { ok: false, error: "invalid_rex_session" };
+		}
+		if (!isValidRexBlock(blockId)) {
+			return { ok: false, error: "invalid_rex_block" };
+		}
+		return callSessionApi(
+			`${REX_TERMINAL_CREATOR}.${methodSuffix}`,
+			{ session_id: sessionId, block_id: blockId, args },
+			signal,
+			scope,
+		);
 	}
 
 	function spawnEventStream(args: readonly string[]): RexEventStreamHandle {
@@ -2508,6 +2606,120 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				else root ??= parsed;
 			}
 			return { ok: true, root, children };
+		},
+
+		async queryBlockInputMode(
+			sessionId: string,
+			blockId: string,
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexBlockInputModeResult> {
+			const res = await callTerminalApi(sessionId, blockId, "input_mode", {}, signal, scope);
+			if (!res.ok) return res;
+			const { echo, canonical, signals } = res.data;
+			if (
+				typeof echo !== "boolean" ||
+				typeof canonical !== "boolean" ||
+				typeof signals !== "boolean"
+			) {
+				return { ok: false, error: "invalid_input_mode_response" };
+			}
+			return { ok: true, inputMode: { echo, canonical, signals } };
+		},
+
+		async queryBlockModes(
+			sessionId: string,
+			blockId: string,
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexBlockModesResult> {
+			const res = await callTerminalApi(sessionId, blockId, "modes", {}, signal, scope);
+			if (!res.ok) return res;
+			if (typeof res.data.screen !== "string") {
+				return { ok: false, error: "invalid_modes_response" };
+			}
+			if (res.data.modes !== null && !Array.isArray(res.data.modes)) {
+				return { ok: false, error: "invalid_modes_response" };
+			}
+			const screen: RexTerminalScreen =
+				res.data.screen === "alternate" ? "alternate" : "primary";
+			const modes: RexTerminalModeEntry[] = [];
+			if (Array.isArray(res.data.modes)) {
+				for (const raw of res.data.modes) {
+					const rec = asRecord(raw);
+					if (
+						!rec ||
+						typeof rec.name !== "string" ||
+						typeof rec.number !== "number" ||
+						!Number.isInteger(rec.number) ||
+						typeof rec.set !== "boolean"
+					) {
+						continue;
+					}
+					modes.push({
+						name: rec.name,
+						number: rec.number,
+						set: rec.set,
+						...(typeof rec.ansi === "boolean" ? { ansi: rec.ansi } : {}),
+						...(typeof rec.default === "boolean" ? { default: rec.default } : {}),
+					});
+				}
+			}
+			return { ok: true, modes: { screen, modes } };
+		},
+
+		async resetBlock(
+			sessionId: string,
+			blockId: string,
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexSimpleResult> {
+			const res = await callTerminalApi(sessionId, blockId, "reset", {}, signal, scope);
+			return res.ok ? { ok: true } : res;
+		},
+
+		async readBlockClipboard(
+			sessionId: string,
+			blockId: string,
+			opts: RexClipboardReadOptions = {},
+			signal?: AbortSignal,
+			scope?: RexServerScope,
+		): Promise<RexBlockClipboardResult> {
+			const args: Record<string, unknown> = {};
+			if (opts.id !== undefined) {
+				if (!Number.isInteger(opts.id) || opts.id < 0) {
+					return { ok: false, error: "invalid_clipboard_id" };
+				}
+				args.id = opts.id;
+			}
+			if (opts.offset !== undefined) {
+				if (!Number.isInteger(opts.offset) || opts.offset < 0) {
+					return { ok: false, error: "invalid_clipboard_offset" };
+				}
+				args.offset = opts.offset;
+			}
+			if (opts.maxBytes !== undefined) {
+				if (!Number.isInteger(opts.maxBytes) || opts.maxBytes < 0) {
+					return { ok: false, error: "invalid_clipboard_max_bytes" };
+				}
+				args.max_bytes = Math.min(opts.maxBytes, MAX_CLIPBOARD_READ_BYTES);
+			}
+			const res = await callTerminalApi(sessionId, blockId, "clipboard_read", args, signal, scope);
+			if (!res.ok) return res;
+			const { id, data, total, eof } = res.data;
+			if (
+				typeof id !== "number" ||
+				!Number.isInteger(id) ||
+				id < 0 ||
+				typeof data !== "string" ||
+				typeof total !== "number" ||
+				!Number.isInteger(total) ||
+				total < 0 ||
+				typeof eof !== "boolean"
+			) {
+				return { ok: false, error: "invalid_clipboard_response" };
+			}
+			return { ok: true, clipboard: { id, data, total, eof } };
 		},
 
 		subscribeSessionEvents(sessionId: string, scope?: RexServerScope): RexEventStreamHandle {

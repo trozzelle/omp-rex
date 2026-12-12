@@ -2131,3 +2131,133 @@ describe("Rex config and terminfo CLI wrappers", () => {
 		expect(proc.calls[0]?.args).toEqual(["terminfo", "setup"]);
 	});
 });
+
+describe("Rex terminal introspection and control APIs", () => {
+	test("queryBlockInputMode calls com.superlogical.terminal.input_mode with host scoping and validates fields", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({
+				ok: true,
+				stdout: JSON.stringify({ echo: false, canonical: true, signals: true }),
+			}),
+		});
+		const res = await createRexClient({ processPort: proc }).queryBlockInputMode(
+			"session:s1",
+			"block:b1",
+			undefined,
+			{ server: "studio" },
+		);
+		expect(res).toEqual({
+			ok: true,
+			inputMode: { echo: false, canonical: true, signals: true },
+		});
+		expect(proc.calls[0]?.args).toEqual([
+			"-S",
+			"studio",
+			"api",
+			"call",
+			"com.superlogical.terminal.input_mode",
+			JSON.stringify({ session_id: "session:s1", block_id: "block:b1", args: {} }),
+		]);
+
+		const badProc = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: true, stdout: JSON.stringify({ echo: "yes" }) }),
+		});
+		expect(
+			await createRexClient({ processPort: badProc }).queryBlockInputMode("session:s1", "block:b1"),
+		).toEqual({ ok: false, error: "invalid_input_mode_response" });
+
+		expect(
+			await createRexClient({ processPort: proc }).queryBlockInputMode("-bad", "block:b1"),
+		).toEqual({ ok: false, error: "invalid_rex_session" });
+	});
+
+	test("queryBlockModes parses screen and modes, normalizing unknown screen values to primary", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({
+				ok: true,
+				stdout: JSON.stringify({
+					screen: "alternate",
+					modes: [
+						{ name: "bracketed_paste", number: 2004, set: true },
+						{ name: "auto_wrap", number: 7, set: true, default: true },
+						{ name: "insert", number: 4, set: false, ansi: true },
+						{ broken: true },
+					],
+				}),
+			}),
+		});
+		const res = await createRexClient({ processPort: proc }).queryBlockModes("session:s1", "block:b1");
+		expect(res).toEqual({
+			ok: true,
+			modes: {
+				screen: "alternate",
+				modes: [
+					{ name: "bracketed_paste", number: 2004, set: true },
+					{ name: "auto_wrap", number: 7, set: true, default: true },
+					{ name: "insert", number: 4, set: false, ansi: true },
+				],
+			},
+		});
+
+		const nullModesProc = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: true, stdout: JSON.stringify({ screen: "future_screen", modes: null }) }),
+		});
+		expect(
+			await createRexClient({ processPort: nullModesProc }).queryBlockModes("session:s1", "block:b1"),
+		).toEqual({ ok: true, modes: { screen: "primary", modes: [] } });
+	});
+
+	test("resetBlock calls com.superlogical.terminal.reset with host scope", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: true, stdout: "{}" }),
+		});
+		expect(
+			await createRexClient({ processPort: proc }).resetBlock("session:s1", "block:b1", undefined, {
+				server: "gpu",
+			}),
+		).toEqual({ ok: true });
+		expect(proc.calls[0]?.args.slice(0, 5)).toEqual([
+			"-S",
+			"gpu",
+			"api",
+			"call",
+			"com.superlogical.terminal.reset",
+		]);
+	});
+
+	test("readBlockClipboard validates options, clamps maxBytes, and parses response", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({
+				ok: true,
+				stdout: JSON.stringify({ id: 7, data: "hello world", total: 11, eof: true }),
+			}),
+		});
+		const client = createRexClient({ processPort: proc });
+		const res = await client.readBlockClipboard("session:s1", "block:b1", {
+			id: 7,
+			offset: 0,
+			maxBytes: 2_000_000,
+		});
+		expect(res).toEqual({
+			ok: true,
+			clipboard: { id: 7, data: "hello world", total: 11, eof: true },
+		});
+		const sentPayload = JSON.parse(proc.calls[0]?.args[3] ?? "{}") as {
+			args?: { id?: number; offset?: number; max_bytes?: number };
+		};
+		expect(sentPayload.args).toEqual({ id: 7, offset: 0, max_bytes: 983_040 });
+
+		expect(await client.readBlockClipboard("session:s1", "block:b1", { id: -1 })).toEqual({
+			ok: false,
+			error: "invalid_clipboard_id",
+		});
+		expect(await client.readBlockClipboard("session:s1", "block:b1", { offset: 1.5 })).toEqual({
+			ok: false,
+			error: "invalid_clipboard_offset",
+		});
+		expect(await client.readBlockClipboard("session:s1", "block:b1", { maxBytes: -5 })).toEqual({
+			ok: false,
+			error: "invalid_clipboard_max_bytes",
+		});
+	});
+});

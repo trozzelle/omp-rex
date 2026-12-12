@@ -18,7 +18,12 @@ import {
 	type SessionClientSummary,
 } from "../src/rex-clients.ts";
 import { createRexPaneTool, type RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
-import { REX_TERMINAL_CREATOR, createRexClient, type RexClient } from "../src/rex.ts";
+import {
+	REX_TERMINAL_CREATOR,
+	createRexClient,
+	type ProcessExecResult,
+	type RexClient,
+} from "../src/rex.ts";
 import { createMemoryRexProcessAdapter, type MemoryRexProcessAdapter } from "./adapters.ts";
 import { blockClosedLine, blockEventLine, flushAsync } from "./helpers.ts";
 
@@ -5051,5 +5056,381 @@ describe("rex_pane layout presets", () => {
 			const [key] = Object.keys(extra);
 			await expectLayoutError(h, { op: "presets", ...extra }, new RegExp(`presets does not accept ${key}`));
 		}
+	});
+});
+
+describe("rex_pane Phase 7 terminal safety and introspection (send guard, inspect, reset, clipboard)", () => {
+	function makeToolWithState(opts: {
+		inputMode?: ProcessExecResult;
+		modes?: ProcessExecResult;
+		reset?: ProcessExecResult;
+		clipboard?: ProcessExecResult;
+		capture?: ProcessExecResult;
+	} = {}) {
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				const method = args[0] === "-S" ? args[4] : args[2];
+				const cmd = args[0] === "-S" ? args[2] : args[0];
+				if (cmd === "api" && method === "com.superlogical.terminal.input_mode") {
+					return (
+						opts.inputMode ?? {
+							ok: true,
+							stdout: JSON.stringify({ canonical: true, echo: true, signals: true }),
+						}
+					);
+				}
+				if (cmd === "api" && method === "com.superlogical.terminal.modes") {
+					return (
+						opts.modes ?? {
+							ok: true,
+							stdout: JSON.stringify({ screen: "primary", modes: [] }),
+						}
+					);
+				}
+				if (cmd === "api" && method === "com.superlogical.terminal.reset") {
+					return opts.reset ?? { ok: true, stdout: "{}" };
+				}
+				if (cmd === "api" && method === "com.superlogical.terminal.clipboard_read") {
+					return (
+						opts.clipboard ?? {
+							ok: true,
+							stdout: JSON.stringify({ id: 3, data: "copied text", total: 11, eof: true }),
+						}
+					);
+				}
+				if (cmd === "api" && method === "com.superlogical.terminal.program_status") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ records: [{ state: "working", app: "sudo", title: "Auth" }] }),
+					};
+				}
+				if (cmd === "block" && (args[1] === "call" || args[3] === "call")) {
+					const subMethod = args[args.length - 1];
+					if (subMethod === "process") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({ foreground: { pid: 99, name: "sudo", cwd: "/repo" } }),
+						};
+					}
+					if (subMethod === "ports") {
+						return { ok: true, stdout: JSON.stringify({ ports: [] }) };
+					}
+				}
+				if (cmd === "capture") {
+					return opts.capture ?? { ok: true, stdout: "line 1\nline 2\n" };
+				}
+				if (cmd === "send" || cmd === "send-key") {
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-own1",
+			label: "dev",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		registry.upsertWatched({
+			blockId: "block:01a2-ro1",
+			label: "logs",
+			writable: false,
+			createdAt: 2,
+		});
+		registry.upsertWatched({
+			blockId: "block:01a2-rw1",
+			label: "shell",
+			writable: true,
+			createdAt: 3,
+		});
+		registry.addOwned({
+			blockId: "block:01a2-rem1",
+			label: "gpu-job",
+			host: "studio",
+			sessionId: "session:rs1",
+			placement: "window",
+			createdAt: 4,
+		});
+
+		const tool = createRexPaneTool({
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
+		});
+		return { tool, proc, registry };
+	}
+
+	test("send blocks text on cooked no-echo password prompt, allows keys, allows override, and warns on alt_screen", async () => {
+		const { tool, proc } = makeToolWithState({
+			inputMode: {
+				ok: true,
+				stdout: JSON.stringify({ canonical: true, echo: false, signals: true }),
+			},
+		});
+
+		const blocked = await tool.execute("1", { action: "send", target: "dev", text: "secret\n" });
+		expect(blocked.isError).toBe(true);
+		expect(blocked.content[0]!.text).toContain("echo disabled in canonical mode");
+		expect(blocked.details).toMatchObject({ reason: "password_prompt" });
+		expect(proc.calls.some((c) => c.args[0] === "send")).toBe(false);
+
+		// Keys-only (e.g. ctrl+c) is allowed even during password prompt
+		const cancel = await tool.execute("2", { action: "send", target: "dev", keys: ["ctrl+c"] });
+		expect(cancel.isError).toBeFalsy();
+		expect(proc.calls.some((c) => c.args[0] === "send-key")).toBe(true);
+
+		// Explicit allowHiddenInput overrides password prompt guard
+		const override = await tool.execute("3", {
+			action: "send",
+			target: "dev",
+			text: "input\n",
+			allowHiddenInput: true,
+		});
+		expect(override.isError).toBeFalsy();
+		expect(proc.calls.some((c) => c.args[0] === "send")).toBe(true);
+
+		// Raw-mode alternate screen TUI allows text and attaches advisory note
+		const tui = makeToolWithState({
+			inputMode: {
+				ok: true,
+				stdout: JSON.stringify({ canonical: false, echo: false, signals: false }),
+			},
+			modes: {
+				ok: true,
+				stdout: JSON.stringify({ screen: "alternate", modes: [] }),
+			},
+		});
+		const tuiSend = await tui.tool.execute("4", { action: "send", target: "dev", text: "q" });
+		expect(tuiSend.isError).toBeFalsy();
+		expect(tuiSend.content[0]!.text).toContain("alternate-screen mode");
+		expect(tuiSend.details).toMatchObject({ screen: "alternate" });
+	});
+
+	test("inspect returns refreshed metadata, inputMode, screen, and active modes without moving readCursor", async () => {
+		const { tool, registry } = makeToolWithState({
+			inputMode: {
+				ok: true,
+				stdout: JSON.stringify({ canonical: true, echo: false, signals: true }),
+			},
+			modes: {
+				ok: true,
+				stdout: JSON.stringify({
+					screen: "alternate",
+					modes: [
+						{ name: "auto_wrap", number: 7, set: true, default: true },
+						{ name: "bracketed_paste", number: 2004, set: true },
+					],
+				}),
+			},
+		});
+
+		const res = await tool.execute("1", { action: "inspect", target: "dev" });
+		expect(res.isError).toBeFalsy();
+		expect(res.content[0]!.text).toContain("cwd: /repo");
+		expect(res.content[0]!.text).toContain("[password prompt]");
+		expect(res.content[0]!.text).toContain("screen: alternate");
+		expect(res.content[0]!.text).toContain("active modes: bracketed_paste");
+		expect(res.details).toMatchObject({
+			action: "inspect",
+			passwordPrompt: true,
+			screen: "alternate",
+			activeModes: ["bracketed_paste"],
+		});
+		expect(registry.get("block:01a2-own1")?.readCursor).toBeUndefined();
+
+		// Remote pane inspect routes with -S studio
+		const rem = await tool.execute("2", { action: "inspect", target: "gpu-job" });
+		expect(rem.isError).toBeFalsy();
+		expect(rem.details).toMatchObject({ host: "studio" });
+	});
+
+	test("reset clears screen/scrollback and readCursor on writable panes and refuses read-only watched panes", async () => {
+		const { tool, registry } = makeToolWithState();
+
+		// Establish a read cursor via read
+		await tool.execute("1", { action: "read", target: "dev", includeMeta: false });
+		expect(registry.get("block:01a2-own1")?.readCursor).toBeDefined();
+
+		// Reset clears readCursor so next sinceLastRead starts fresh as baseline
+		const reset = await tool.execute("2", { action: "reset", target: "dev" });
+		expect(reset.isError).toBeFalsy();
+		expect(reset.content[0]!.text).toContain("Reset terminal screen and scrollback");
+		expect(registry.get("block:01a2-own1")?.readCursor).toBeUndefined();
+
+		const after = await tool.execute("3", {
+			action: "read",
+			target: "dev",
+			sinceLastRead: true,
+			includeMeta: false,
+		});
+		expect(after.details).toMatchObject({ cursorKind: "first" });
+
+		// Writable watched pane succeeds; read-only watched pane is refused
+		expect((await tool.execute("4", { action: "reset", target: "shell" })).isError).toBeFalsy();
+		const ro = await tool.execute("5", { action: "reset", target: "logs" });
+		expect(ro.isError).toBe(true);
+		expect(ro.content[0]!.text).toContain("read-only");
+	});
+
+	test("clipboard reads OSC 52 copies on readable panes, handles not_found, and rejects misplaced params", async () => {
+		const { tool } = makeToolWithState();
+
+		const clip = await tool.execute("1", {
+			action: "clipboard",
+			target: "logs",
+			clipboardId: 3,
+			offset: 0,
+			maxBytes: 1024,
+		});
+		expect(clip.isError).toBeFalsy();
+		expect(clip.content[0]!.text).toContain("Clipboard copy #3");
+		expect(clip.content[0]!.text).toContain("copied text");
+		expect(clip.details).toMatchObject({
+			action: "clipboard",
+			id: 3,
+			total: 11,
+			bytesRead: 11,
+			eof: true,
+			truncated: false,
+		});
+
+		// Clipboard not-found returns friendly error, while block-not-found stays a real failure
+		const missing = makeToolWithState({
+			clipboard: { ok: false, error: "not found: no clipboard write is stored" },
+		});
+		const missRes = await missing.tool.execute("2", { action: "clipboard", target: "dev" });
+		expect(missRes.isError).toBe(true);
+		expect(missRes.content[0]!.text).toContain("No recent clipboard copy");
+		expect(missRes.details).toMatchObject({ reason: "not_found" });
+
+		const blockMissing = makeToolWithState({
+			clipboard: { ok: false, error: "block not found: block:01a2-own1 (status=404 code=not_found)" },
+		});
+		const blockMissRes = await blockMissing.tool.execute("2b", { action: "clipboard", target: "dev" });
+		expect(blockMissRes.isError).toBe(true);
+		expect(blockMissRes.content[0]!.text).toContain("Failed to read clipboard");
+		expect(blockMissRes.content[0]!.text).not.toContain("No recent clipboard copy");
+
+		// maxBytes=0 is rejected
+		const zeroMax = await tool.execute("2c", { action: "clipboard", target: "dev", maxBytes: 0 });
+		expect(zeroMax.isError).toBe(true);
+		expect(zeroMax.content[0]!.text).toContain("positive integer");
+
+		// Misplaced option checks (default allowHiddenInput=false is accepted; non-default rejected)
+		const defaultAllow = await tool.execute("3a", {
+			action: "read",
+			target: "dev",
+			allowHiddenInput: false,
+			includeMeta: false,
+		});
+		expect(defaultAllow.isError).toBeFalsy();
+
+		const badAllow = await tool.execute("3b", {
+			action: "read",
+			target: "dev",
+			allowHiddenInput: true,
+		});
+		expect(badAllow.isError).toBe(true);
+		expect(badAllow.content[0]!.text).toContain("allowHiddenInput");
+
+		const badClip = await tool.execute("4", {
+			action: "inspect",
+			target: "dev",
+			maxBytes: 100,
+		});
+		expect(badClip.isError).toBe(true);
+		expect(badClip.content[0]!.text).toContain("maxBytes");
+	});
+
+	test("send blocks both text and keys together on password prompt and honors abort during safety probe", async () => {
+		const { tool, proc } = makeToolWithState({
+			inputMode: {
+				ok: true,
+				stdout: JSON.stringify({ canonical: true, echo: false, signals: true }),
+			},
+		});
+		const combined = await tool.execute("1", {
+			action: "send",
+			target: "dev",
+			text: "secret",
+			keys: ["enter"],
+		});
+		expect(combined.isError).toBe(true);
+		expect(proc.calls.some((c) => c.args[0] === "send" || c.args[0] === "send-key")).toBe(false);
+
+		// Abort during probe prevents sending
+		const ac = new AbortController();
+		const abortProc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[2] === "com.superlogical.terminal.input_mode") {
+					ac.abort();
+					return { ok: false, error: "aborted" };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+		const reg = createPaneRegistry("block:self");
+		reg.addOwned({ blockId: "block:01a2-own1", label: "dev", placement: "split-right", createdAt: 1 });
+		const abortTool = createRexPaneTool({
+			rex: createRexClient({ processPort: abortProc }),
+			registry: reg,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			subscribeBlockEvents: noEventTap,
+			recordProbedStatus: noProbeSink,
+		});
+		const aborted = await abortTool.execute(
+			"2",
+			{ action: "send", target: "dev", text: "hi" },
+			ac.signal,
+		);
+		expect(aborted.isError).toBe(true);
+		expect(aborted.content[0]!.text).toContain("aborted");
+		expect(abortProc.calls.some((c) => c.args[0] === "send")).toBe(false);
+	});
+
+	test("remote inspect/reset/clipboard route with -S <host> and reject remote panes missing a recorded session", async () => {
+		const { tool, proc, registry } = makeToolWithState();
+
+		await tool.execute("1", { action: "inspect", target: "gpu-job" });
+		await tool.execute("2", { action: "reset", target: "gpu-job" });
+		await tool.execute("3", { action: "clipboard", target: "gpu-job" });
+
+		const remoteApiCalls = proc.calls
+			.filter((c) => c.args[0] === "-S" && c.args[1] === "studio" && c.args[2] === "api")
+			.map((c) => c.args[4]);
+		expect(remoteApiCalls).toContain("com.superlogical.terminal.input_mode");
+		expect(remoteApiCalls).toContain("com.superlogical.terminal.modes");
+		expect(remoteApiCalls).toContain("com.superlogical.terminal.reset");
+		expect(remoteApiCalls).toContain("com.superlogical.terminal.clipboard_read");
+
+		// Remote pane without a recorded sessionId never falls back to local session
+		registry.addOwned({
+			blockId: "block:01a2-nosess",
+			label: "orphan-remote",
+			host: "studio",
+			placement: "window",
+			createdAt: 5,
+		});
+		const resetNoSess = await tool.execute("4", { action: "reset", target: "orphan-remote" });
+		expect(resetNoSess.isError).toBe(true);
+		expect(resetNoSess.content[0]!.text).toContain("has no recorded Rex session");
+
+		const clipNoSess = await tool.execute("5", { action: "clipboard", target: "orphan-remote" });
+		expect(clipNoSess.isError).toBe(true);
+		expect(clipNoSess.content[0]!.text).toContain("has no recorded Rex session");
+
+		const inspectNoSess = await tool.execute("6", { action: "inspect", target: "orphan-remote" });
+		expect(inspectNoSess.isError).toBeFalsy();
+		expect(inspectNoSess.content[0]!.text).toContain("no recorded Rex session on host studio");
 	});
 });

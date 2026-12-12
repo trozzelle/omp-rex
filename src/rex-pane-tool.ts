@@ -16,6 +16,13 @@ import {
 	type CompiledOutputPattern,
 } from "./pane-output.ts";
 import {
+	checkSendSafety,
+	formatPaneInspection,
+	getActiveNonDefaultModes,
+	isPasswordPrompt,
+	type PaneInspectionProbe,
+} from "./pane-introspection.ts";
+import {
 	WORKER_MODES,
 	formatPaneRef,
 	formatPaneSummary,
@@ -83,6 +90,8 @@ import {
 	type LayoutOp,
 } from "./rex-layout.ts";
 import {
+	DEFAULT_CLIPBOARD_READ_BYTES,
+	MAX_CLIPBOARD_READ_BYTES,
 	asRecord,
 	isValidRexBlock,
 	isValidRexHost,
@@ -105,11 +114,26 @@ const VALID_SHELL_MODES: ReadonlySet<string> = new Set(SHELL_MODES);
 const VALID_WAIT_FOR_MODES: ReadonlySet<string> = new Set(WAIT_FOR_MODES);
 const VALID_RETURN_WHEN_MODES: ReadonlySet<string> = new Set(RETURN_WHEN_MODES);
 
-const REX_PANE_ACTIONS = ["spawn", "list", "read", "send", "close", "handoff", "wait", "agents", "worker", "layout"] as const;
+const REX_PANE_ACTIONS = [
+	"spawn",
+	"list",
+	"read",
+	"send",
+	"close",
+	"handoff",
+	"wait",
+	"agents",
+	"worker",
+	"layout",
+	"inspect",
+	"reset",
+	"clipboard",
+] as const;
 type RexPaneAction = (typeof REX_PANE_ACTIONS)[number];
 const VALID_ACTIONS: ReadonlySet<string> = new Set(REX_PANE_ACTIONS);
 /** Actions that take `host`/`session` themselves (handoff rejects them); every other action follows a tracked pane to its host. */
 const HOST_OPTION_ACTIONS: Readonly<Record<string, true>> = { spawn: true, worker: true, agents: true, handoff: true };
+const CLIPBOARD_ONLY_PARAMS = ["clipboardId", "offset", "maxBytes"] as const;
 
 export interface RexPaneToolParams {
 	readonly action: RexPaneAction;
@@ -165,6 +189,14 @@ export interface RexPaneToolParams {
 	readonly side?: RexLayoutSide;
 	/** For layout zoom: force zoom on or off (omit to toggle). */
 	readonly zoom?: boolean;
+	/** For send: override the password-prompt guard when terminal echo is disabled in canonical mode. */
+	readonly allowHiddenInput?: boolean;
+	/** For clipboard: specific clipboard copy ID (omit or 0 for newest copy). */
+	readonly clipboardId?: number;
+	/** For clipboard: byte offset to start reading from. */
+	readonly offset?: number;
+	/** For clipboard: max bytes to return (default 49152, max 983040). */
+	readonly maxBytes?: number;
 }
 
 export interface RexPaneToolResult {
@@ -210,7 +242,21 @@ export interface RexPaneToolDeps {
 		| "queryServerStatus"
 		| "createSession"
 	> &
-		Partial<Pick<RexClient, "zoomBlock" | "resizePane" | "floatBlock" | "moveBlock" | "swapBlocks" | "detachBlock">>;
+		Partial<
+			Pick<
+				RexClient,
+				| "zoomBlock"
+				| "resizePane"
+				| "floatBlock"
+				| "moveBlock"
+				| "swapBlocks"
+				| "detachBlock"
+				| "queryBlockInputMode"
+				| "queryBlockModes"
+				| "resetBlock"
+				| "readBlockClipboard"
+			>
+		>;
 	readonly registry: PaneRegistry;
 	readonly config: OmpRexConfig;
 	readonly rexBlock: string;
@@ -251,8 +297,8 @@ const MAX_ERROR_CHARS = 300;
 const MAX_CWD_DISPLAY_CHARS = 4096;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/;
 
-function errorResult(message: string): RexPaneToolResult {
-	return { content: [{ type: "text", text: message }], isError: true };
+function errorResult(message: string, details?: Record<string, unknown>): RexPaneToolResult {
+	return { content: [{ type: "text", text: message }], ...(details ? { details } : {}), isError: true };
 }
 
 function okResult(text: string, details?: Record<string, unknown>): RexPaneToolResult {
@@ -335,6 +381,7 @@ const PARAM_DEFAULTS: Readonly<Record<string, unknown>> = {
 	sinceLastRead: false,
 	returnWhen: "all",
 	allowDetached: false,
+	allowHiddenInput: false,
 };
 
 /** True when `key` is set to something other than its no-op default. */
@@ -1064,6 +1111,9 @@ async function handleSend(
 	) {
 		return errorResult("send keys must be an array of non-empty strings.");
 	}
+	if (!isOptionalBoolean(raw.allowHiddenInput)) {
+		return errorResult("send allowHiddenInput must be a boolean.");
+	}
 
 	const target = resolveTrackedTarget(raw.target, "send", deps.registry);
 	if (!target.ok) return target.result;
@@ -1082,6 +1132,40 @@ async function handleSend(
 	if (!text && !keys) {
 		return errorResult("send requires non-empty text and/or keys.");
 	}
+
+	let screen: string | undefined;
+	let safetyWarning: string | undefined;
+	if (deps.rex.queryBlockInputMode && deps.rex.queryBlockModes) {
+		const safety = await checkSendSafety(
+			{
+				rex: {
+					queryBlockInputMode: deps.rex.queryBlockInputMode.bind(deps.rex),
+					queryBlockModes: deps.rex.queryBlockModes.bind(deps.rex),
+				},
+				resolveSessionId: deps.resolveSessionId,
+			},
+			entry,
+			{
+				hasText: Boolean(text),
+				allowHiddenInput: raw.allowHiddenInput === true,
+				signal,
+			},
+		);
+		if (signal?.aborted) return errorResult("rex_pane send aborted.");
+		if (!safety.allowed) {
+			return errorResult(safety.message, {
+				action: "send",
+				blockId: entry.blockId,
+				label: entry.label,
+				reason: safety.reason,
+				inputMode: safety.inputMode,
+				...(safety.screen ? { screen: safety.screen } : {}),
+			});
+		}
+		screen = safety.screen;
+		safetyWarning = safety.warning;
+	}
+
 	if (text) {
 		const res = await deps.rex.sendText(entry.blockId, text, signal, paneServerScope(entry));
 		if (!res.ok) return errorResult(`Failed to send text: ${display(res.error)}`);
@@ -1095,7 +1179,224 @@ async function handleSend(
 		}
 	}
 	deps.registry.recordDispatched(entry.blockId, nowMs(), where);
-	return okResult(`Sent input to ${paneRef}.`);
+	const confirmation = safetyWarning ? `Sent input to ${paneRef}.\n${safetyWarning}` : `Sent input to ${paneRef}.`;
+	const details =
+		screen || safetyWarning
+			? {
+					blockId: entry.blockId,
+					label: entry.label,
+					...(screen ? { screen } : {}),
+					...(safetyWarning ? { warning: safetyWarning } : {}),
+				}
+			: undefined;
+	return okResult(confirmation, details);
+}
+
+function isOptionalNonNegInt(value: unknown): value is number | undefined {
+	return value === undefined || (typeof value === "number" && Number.isInteger(value) && value >= 0);
+}
+
+async function handleInspect(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	nowMs: () => number,
+	signal?: AbortSignal,
+): Promise<RexPaneToolResult> {
+	const target = resolveTrackedTarget(raw.target, "inspect", deps.registry);
+	if (!target.ok) return target.result;
+	const entry = target.entry;
+	const paneRef = formatPaneRef(entry.label, entry.blockId);
+	const where: PaneHostScope = { host: entry.host };
+	if (!deps.registry.canRead(entry.blockId, where)) {
+		return errorResult(`Pane ${paneRef} cannot be inspected.`);
+	}
+
+	const scope = paneServerScope(entry);
+	const missingRemoteSession = entry.host !== undefined && entry.sessionId === undefined;
+	const sessionId =
+		entry.host !== undefined ? (entry.sessionId ?? null) : (await deps.resolveSessionId());
+	if (signal?.aborted) return errorResult("rex_pane inspect aborted.");
+
+	const [, statusRes, inputModeRes, modesRes] = await Promise.all([
+		refreshPaneMetadata(deps.rex, deps.registry, entry.blockId, nowMs(), signal, where),
+		sessionId
+			? deps.rex.queryBlockProgramStatus(sessionId, entry.blockId, signal, scope)
+			: Promise.resolve(null),
+		sessionId && deps.rex.queryBlockInputMode
+			? deps.rex.queryBlockInputMode(sessionId, entry.blockId, signal, scope)
+			: Promise.resolve(null),
+		sessionId && deps.rex.queryBlockModes
+			? deps.rex.queryBlockModes(sessionId, entry.blockId, signal, scope)
+			: Promise.resolve(null),
+	]);
+	if (signal?.aborted) return errorResult("rex_pane inspect aborted.");
+
+	if (statusRes?.ok) {
+		deps.recordProbedStatus?.(entry.blockId, statusRes.root, where);
+	}
+
+	const fresh = deps.registry.get(entry.blockId, where) ?? entry;
+	const inputMode = inputModeRes?.ok ? inputModeRes.inputMode : undefined;
+	const modes = modesRes?.ok ? modesRes.modes : undefined;
+	const activeModes = modes ? getActiveNonDefaultModes(modes) : undefined;
+	const missingSessionReason = missingRemoteSession
+		? `no recorded Rex session on host ${display(entry.host!)}`
+		: undefined;
+	const probe: PaneInspectionProbe = {
+		...(inputMode
+			? { inputMode }
+			: inputModeRes && !inputModeRes.ok
+				? { inputModeError: inputModeRes.error }
+				: missingSessionReason
+					? { inputModeError: missingSessionReason }
+					: {}),
+		...(modes
+			? { modes, activeModes }
+			: modesRes && !modesRes.ok
+				? { modesError: modesRes.error }
+				: missingSessionReason
+					? { modesError: missingSessionReason }
+					: {}),
+	};
+	return okResult(formatPaneInspection(fresh, probe), {
+		action: "inspect",
+		blockId: fresh.blockId,
+		label: fresh.label,
+		role: fresh.role,
+		...(fresh.host ? { host: fresh.host } : {}),
+		state: fresh.state,
+		...(fresh.cwd ? { cwd: fresh.cwd } : {}),
+		...(fresh.foreground ? { foreground: fresh.foreground } : {}),
+		ports: fresh.ports,
+		...(fresh.programStatus ? { programStatus: fresh.programStatus } : {}),
+		...(inputMode ? { inputMode, passwordPrompt: isPasswordPrompt(inputMode) } : {}),
+		...(modes ? { screen: modes.screen, activeModes } : {}),
+	});
+}
+
+async function handleReset(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	signal?: AbortSignal,
+): Promise<RexPaneToolResult> {
+	const target = resolveTrackedTarget(raw.target, "reset", deps.registry);
+	if (!target.ok) return target.result;
+	const entry = target.entry;
+	const paneRef = formatPaneRef(entry.label, entry.blockId);
+	const where: PaneHostScope = { host: entry.host };
+	if (!deps.registry.canWrite(entry.blockId, where)) {
+		const shortId = shortBlockId(entry.blockId);
+		return errorResult(
+			`Pane ${paneRef} is read-only. Run /rex watch ${shortId} --writable to allow reset.`,
+		);
+	}
+	if (!deps.rex.resetBlock) {
+		return errorResult("Rex terminal reset is unavailable.");
+	}
+	if (entry.host !== undefined && entry.sessionId === undefined) {
+		return errorResult(
+			`Pane ${paneRef} runs on Rex host ${display(entry.host)} and has no recorded Rex session; cannot reset it.`,
+		);
+	}
+	const sessionId =
+		entry.host !== undefined ? entry.sessionId! : (await deps.resolveSessionId());
+	if (signal?.aborted) return errorResult("rex_pane reset aborted.");
+	if (!sessionId) {
+		return errorResult("Could not resolve Rex session ID for reset.");
+	}
+	const res = await deps.rex.resetBlock(sessionId, entry.blockId, signal, paneServerScope(entry));
+	if (!res.ok) {
+		return errorResult(`Failed to reset pane ${paneRef}: ${display(res.error)}`);
+	}
+	deps.registry.clearReadCursor(entry.blockId, where);
+	return okResult(`Reset terminal screen and scrollback for ${paneRef}.`, {
+		action: "reset",
+		blockId: entry.blockId,
+		label: entry.label,
+		...(entry.host ? { host: entry.host } : {}),
+	});
+}
+
+async function handleClipboard(
+	raw: Record<string, unknown>,
+	deps: RexPaneToolDeps,
+	signal?: AbortSignal,
+): Promise<RexPaneToolResult> {
+	if (!isOptionalNonNegInt(raw.clipboardId)) {
+		return errorResult("clipboard clipboardId must be a non-negative integer.");
+	}
+	if (!isOptionalNonNegInt(raw.offset)) {
+		return errorResult("clipboard offset must be a non-negative integer.");
+	}
+	if (
+		raw.maxBytes !== undefined &&
+		(typeof raw.maxBytes !== "number" || !Number.isInteger(raw.maxBytes) || raw.maxBytes < 1)
+	) {
+		return errorResult("clipboard maxBytes must be a positive integer.");
+	}
+	const target = resolveTrackedTarget(raw.target, "clipboard", deps.registry);
+	if (!target.ok) return target.result;
+	const entry = target.entry;
+	const paneRef = formatPaneRef(entry.label, entry.blockId);
+	const where: PaneHostScope = { host: entry.host };
+	if (!deps.registry.canRead(entry.blockId, where)) {
+		return errorResult(`Pane ${paneRef} cannot be read.`);
+	}
+	if (!deps.rex.readBlockClipboard) {
+		return errorResult("Rex clipboard read is unavailable.");
+	}
+	if (entry.host !== undefined && entry.sessionId === undefined) {
+		return errorResult(
+			`Pane ${paneRef} runs on Rex host ${display(entry.host)} and has no recorded Rex session; cannot read its clipboard.`,
+		);
+	}
+	const sessionId =
+		entry.host !== undefined ? entry.sessionId! : (await deps.resolveSessionId());
+	if (signal?.aborted) return errorResult("rex_pane clipboard aborted.");
+	if (!sessionId) {
+		return errorResult("Could not resolve Rex session ID for clipboard read.");
+	}
+	const res = await deps.rex.readBlockClipboard(
+		sessionId,
+		entry.blockId,
+		{
+			...(raw.clipboardId !== undefined ? { id: raw.clipboardId } : {}),
+			...(raw.offset !== undefined ? { offset: raw.offset } : {}),
+			...(raw.maxBytes !== undefined ? { maxBytes: raw.maxBytes } : {}),
+		},
+		signal,
+		paneServerScope(entry),
+	);
+	if (!res.ok) {
+		if (/not found:\s*(?:no clipboard write|clipboard write\b)/i.test(res.error)) {
+			return errorResult(`No recent clipboard copy available for pane ${paneRef}.`, {
+				action: "clipboard",
+				blockId: entry.blockId,
+				label: entry.label,
+				reason: "not_found",
+			});
+		}
+		return errorResult(`Failed to read clipboard for pane ${paneRef}: ${display(res.error)}`);
+	}
+	const { id, data, total, eof } = res.clipboard;
+	const bytesRead = Buffer.byteLength(data, "utf8");
+	const effectiveOffset = raw.offset ?? 0;
+	const truncated = !eof;
+	const offsetNote = effectiveOffset > 0 ? `, offset ${effectiveOffset}` : "";
+	const moreNote = truncated ? ", more available" : "";
+	const header = `Clipboard copy #${id} from ${paneRef} (${bytesRead}/${total} bytes${offsetNote}${moreNote}):`;
+	return okResult(data.length > 0 ? `${header}\n${data}` : header, {
+		action: "clipboard",
+		blockId: entry.blockId,
+		label: entry.label,
+		...(entry.host ? { host: entry.host } : {}),
+		id,
+		total,
+		offset: effectiveOffset,
+		bytesRead,
+		eof,
+		truncated,
+	});
 }
 
 async function handleClose(
@@ -1882,7 +2183,7 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 		name: "rex_pane",
 		label: "Rex Pane",
 		description:
-			"Manage visible companion Rex terminal panes owned by this OMP session (or on a configured remote Rex host), scan active Rex agents, spawn visible omp workers, and read user-watched Rex panes. Supports spawn/list/read/send/close, blocking floating handoff, wait (exit, status, listening port, or output pattern; one pane or a fan-in over several), incremental or regex-filtered read, agents radar, and visible omp worker orchestration. Pass host to spawn, worker, or agents to work on a remote host; its panes are then read, sent to, waited on, and closed like local ones. The layout action arranges tracked panes and this OMP pane (zoom, resize, float, dock, move, swap, park) and lists the project's layout presets (presets; a user launches one with /rex layout <name>).",
+			"Manage visible companion Rex terminal panes owned by this OMP session (or on a configured remote Rex host), scan active Rex agents, spawn visible omp workers, and read user-watched Rex panes. Supports spawn/list/read/send/close/inspect/reset/clipboard, blocking floating handoff, wait (exit, status, listening port, or output pattern; one pane or a fan-in over several), incremental or regex-filtered read, agents radar, and visible omp worker orchestration. Send guards against typing text into password prompts (canonical mode with echo off) unless allowHiddenInput=true. Pass host to spawn, worker, or agents to work on a remote host; its panes are then read, inspected, sent to, reset, waited on, and closed like local ones. The layout action arranges tracked panes and this OMP pane (zoom, resize, float, dock, move, swap, park) and lists the project's layout presets (presets; a user launches one with /rex layout <name>).",
 		parameters: {
 			type: "object",
 			properties: {
@@ -1959,7 +2260,7 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				target: {
 					type: "string",
 					description:
-						"For read/send/close/wait: full block ID, short ID suffix, or unique pane label. For wait, pass either target or targets.",
+						"For read/send/close/wait/inspect/reset/clipboard: full block ID, short ID suffix, or unique pane label. For wait, pass either target or targets.",
 				},
 				targets: {
 					type: "array",
@@ -2114,6 +2415,28 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 					type: "boolean",
 					description: "For layout zoom: true zooms, false unzooms; omit to toggle.",
 				},
+				allowHiddenInput: {
+					type: "boolean",
+					description:
+						"For send: allow sending literal text even when the terminal has echo disabled in canonical mode (password/passphrase prompt). Default false.",
+				},
+				clipboardId: {
+					type: "integer",
+					minimum: 0,
+					description:
+						"For clipboard: specific OSC 52 copy ID to read (omit or 0 for the newest copy).",
+				},
+				offset: {
+					type: "integer",
+					minimum: 0,
+					description: "For clipboard: byte offset to start reading from (default 0).",
+				},
+				maxBytes: {
+					type: "integer",
+					minimum: 1,
+					maximum: MAX_CLIPBOARD_READ_BYTES,
+					description: `For clipboard: maximum bytes to return (default ${DEFAULT_CLIPBOARD_READ_BYTES}, max ${MAX_CLIPBOARD_READ_BYTES}).`,
+				},
 			},
 			required: ["action"],
 		},
@@ -2158,6 +2481,20 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				}
 			}
 
+			if (typeof raw.action === "string" && VALID_ACTIONS.has(raw.action) && raw.action !== "send") {
+				if (isExplicit(raw, "allowHiddenInput")) {
+					return errorResult(`${raw.action} does not accept allowHiddenInput; it applies only to send.`);
+				}
+			}
+
+			if (typeof raw.action === "string" && VALID_ACTIONS.has(raw.action) && raw.action !== "clipboard") {
+				const misplaced = CLIPBOARD_ONLY_PARAMS.filter((key) => raw[key] !== undefined);
+				if (misplaced.length > 0) {
+					const verb = misplaced.length === 1 ? "it applies" : "they apply";
+					return errorResult(`${raw.action} does not accept ${misplaced.join(", ")}; ${verb} only to clipboard.`);
+				}
+			}
+
 			switch (raw.action) {
 				case "spawn":
 					return handleSpawn(raw, deps, timers, signal, ctx);
@@ -2179,9 +2516,15 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 					return handleWorker(raw, deps, timers, signal, ctx);
 				case "layout":
 					return handleLayout(raw, deps, signal, ctx);
+				case "inspect":
+					return handleInspect(raw, deps, nowMs, signal);
+				case "reset":
+					return handleReset(raw, deps, signal);
+				case "clipboard":
+					return handleClipboard(raw, deps, signal);
 				default:
 					return errorResult(
-						`Unknown rex_pane action "${String(raw.action)}". Expected spawn, list, read, send, close, handoff, wait, agents, worker, or layout.`,
+						`Unknown rex_pane action "${String(raw.action)}". Expected spawn, list, read, send, close, handoff, wait, agents, worker, layout, inspect, reset, or clipboard.`,
 					);
 			}
 		},
