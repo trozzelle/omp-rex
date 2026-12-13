@@ -274,12 +274,18 @@ export function createAmbientRadar(deps: AmbientRadarDeps): AmbientRadarControll
 	function replaceBlocksFromScan(
 		agents: readonly AgentRadarEntry[],
 		blockLabels?: ReadonlyMap<string, string>,
-		authoritativeBlockIds?: ReadonlySet<string>,
+		preserve?: {
+			readonly unverifiedBlockIds?: ReadonlySet<string>;
+			readonly failedSessionIds?: ReadonlySet<string>;
+		},
 	): void {
-		if (authoritativeBlockIds) {
-			// Partial/truncated scan: only blocks that were actually probed are authoritative.
-			for (const blockId of [...blocks.keys()]) {
-				if (authoritativeBlockIds.has(blockId)) blocks.delete(blockId);
+		if (preserve && ((preserve.unverifiedBlockIds?.size ?? 0) > 0 || (preserve.failedSessionIds?.size ?? 0) > 0)) {
+			// Keep only blocks we could not verify; anything else absent from a successful listing is gone.
+			for (const [blockId, entry] of [...blocks]) {
+				const keep =
+					preserve.unverifiedBlockIds?.has(blockId) ||
+					(entry.sessionId !== undefined && preserve.failedSessionIds?.has(entry.sessionId));
+				if (!keep) blocks.delete(blockId);
 			}
 		} else {
 			blocks.clear();
@@ -586,7 +592,7 @@ export function createAmbientRadar(deps: AmbientRadarDeps): AmbientRadarControll
 		clearScheduledTimer();
 		if (stopped || !started || myGen !== generation || activeStream === null) return;
 		const delay = hydrationBackoffMs;
-		hydrationBackoffMs = Math.min(hydrationBackoffMs * 2, MAX_RECONNECT_BACKOFF_MS);
+		hydrationBackoffMs = Math.min(hydrationBackoffMs * 2, Math.max(MAX_RECONNECT_BACKOFF_MS, intervalMs));
 		timer = setTimer(() => {
 			timer = null;
 			if (stopped || !started || myGen !== generation || activeStream === null || activeAbort !== null) {
@@ -627,7 +633,7 @@ export function createAmbientRadar(deps: AmbientRadarDeps): AmbientRadarControll
 				replaceBlocksFromScan(
 					res.agents,
 					res.blockLabels,
-					incomplete ? (res.probedBlockIds ?? new Set<string>()) : undefined,
+					incomplete ? { unverifiedBlockIds: res.unverifiedBlockIds, failedSessionIds: res.failedSessionIds } : undefined,
 				);
 				if (!partial) hydrationBackoffMs = INITIAL_RECONNECT_BACKOFF_MS;
 				if (replayBuffered && activeStream !== null) streamHydratedOk = true;

@@ -988,12 +988,14 @@ describe("createAmbientRadar event-driven mode", () => {
 
 	function createServerHarness(opts: {
 		listSessions?: () => Promise<RexSessionListResult>;
-		listBlocks?: (sessionId: string) => Promise<{ ok: true; blocks: RexBlockInfo[] }>;
+		listBlocks?: (
+			sessionId: string,
+		) => Promise<{ ok: true; blocks: RexBlockInfo[] } | { ok: false; error: string }>;
 		queryBlockProgramStatus?: (
 			sessionId: string,
 			blockId: string,
 		) => Promise<{ ok: true; root: RexProgramStatus | null } | { ok: false; error: string }>;
-	}) {
+	}, intervalMs = 15_000) {
 		const streams: FakeStream[] = [];
 		const timers: Array<{ fn: () => void; ms: number; cleared: boolean }> = [];
 		const notifications: string[] = [];
@@ -1017,7 +1019,7 @@ describe("createAmbientRadar event-driven mode", () => {
 			registry: createPaneRegistry("block:self"),
 			currentBlockId: "block:self",
 			scope: "server",
-			intervalMs: 15_000,
+			intervalMs,
 			notify: (message) => notifications.push(message),
 			onStateChanged: () => {},
 			now: () => clock.now,
@@ -1079,6 +1081,87 @@ describe("createAmbientRadar event-driven mode", () => {
 		expect(h.timers.length).toBe(timerCount);
 		expect(h.radar.snapshot().otherBlocked).toBe(2);
 		// Clean scan: no further retry timer is pending.
+		h.radar.stop();
+	});
+
+	test("partial scan prunes vanished blocks but keeps failed-session and truncated-tail blocks", async () => {
+		let failS2 = false;
+		let s1Blocks = ["block:aaaa", "block:bbbb"];
+		const h = createServerHarness({
+			listSessions: async () => ({
+				ok: true,
+				sessions: [
+					{ sessionId: "session:s1", label: "one" },
+					{ sessionId: "session:s2", label: "two" },
+				],
+			}),
+			listBlocks: async (sid) =>
+				sid === "session:s1"
+					? { ok: true, blocks: s1Blocks.map((b) => makeBlock(b, b)) }
+					: failS2
+						? { ok: false, error: "rex_timeout" }
+						: { ok: true, blocks: [makeBlock("block:cccc", "c")] },
+			queryBlockProgramStatus: async (_sid, blockId) => ({ ok: true, root: blockedRecord(blockId) }),
+		});
+		h.radar.start();
+		await flushAsync();
+		expect(h.radar.snapshot().otherBlocked).toBe(3);
+
+		failS2 = true;
+		s1Blocks = ["block:aaaa"];
+		h.streams[0]!.close(1, "dropped");
+		h.timers.at(-1)!.fn();
+		await flushAsync();
+		// bbbb vanished from a successful listing; cccc lives in the failed session and is kept.
+		expect(h.radar.snapshot().otherBlocked).toBe(2);
+		h.radar.stop();
+	});
+
+	test("truncated scan keeps the unscanned tail but prunes blocks absent from the listing", async () => {
+		const ids = Array.from({ length: 70 }, (_, i) => `block:t${String(i).padStart(2, "0")}`);
+		const h = createServerHarness({
+			listBlocks: async () => ({ ok: true, blocks: ids.map((b) => makeBlock(b, b)) }),
+			queryBlockProgramStatus: async (_sid, blockId) => ({ ok: true, root: blockedRecord(blockId) }),
+		});
+		h.radar.start();
+		await flushAsync();
+		expect(h.radar.snapshot().otherBlocked).toBe(64);
+		const blockedEvent = (blockId: string) =>
+			serverBlockEventLine("session:s1", blockId, "program_status_changed", {
+				id: "",
+				record: { state: "blocked", app: "claude", updated_at: "2026-12-12T10:00:00Z" },
+			});
+		h.streams[0]!.emitLine(blockedEvent("block:t69"));
+		h.streams[0]!.emitLine(blockedEvent("block:gone"));
+		expect(h.radar.snapshot().otherBlocked).toBe(66);
+
+		h.streams[0]!.close(1, "dropped");
+		h.timers.at(-1)!.fn();
+		await flushAsync();
+		expect(h.radar.snapshot().otherBlocked).toBe(65);
+		h.radar.stop();
+	});
+
+	test("persistent partial scans back off up to the configured interval", async () => {
+		const h = createServerHarness(
+			{
+				listBlocks: async () => ({ ok: true, blocks: [makeBlock("block:aaaa", "a")] }),
+				queryBlockProgramStatus: async () => ({ ok: false, error: "rex_timeout" }),
+			},
+			30_000,
+		);
+		h.radar.start();
+		await flushAsync();
+		const delays: number[] = [];
+		for (let i = 0; i < 9; i++) {
+			const t = h.timers.at(-1)!;
+			delays.push(t.ms);
+			t.fn();
+			await flushAsync();
+		}
+		expect(delays.some((d) => d > 10_000)).toBe(true);
+		expect(Math.max(...delays)).toBe(30_000);
+		expect(h.timers.at(-1)!.ms).toBe(30_000);
 		h.radar.stop();
 	});
 

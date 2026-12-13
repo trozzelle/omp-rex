@@ -126,8 +126,10 @@ export type ScanAgentsResult =
 			readonly warnings: readonly string[];
 			/** Per-block status probes that failed (omitted when 0). */
 			readonly failedProbes?: number;
-			/** Blocks whose status probe succeeded (omitted when empty). */
-			readonly probedBlockIds?: ReadonlySet<string>;
+			/** Blocks listed but not successfully probed: failed probes or truncated tail (omitted when empty). */
+			readonly unverifiedBlockIds?: ReadonlySet<string>;
+			/** Sessions in scope whose block listing failed (omitted when empty). */
+			readonly failedSessionIds?: ReadonlySet<string>;
 	  }
 	| { readonly ok: false; readonly error: string };
 
@@ -268,6 +270,7 @@ export async function scanAgents(
 
 	const warnings: string[] = [];
 	const rawCandidates: CandidateBlock[] = [];
+	const failedSessionIds = new Set<string>();
 	let sawAborted = false;
 	const isAborted = (): boolean => Boolean(signal?.aborted || sawAborted);
 
@@ -332,6 +335,7 @@ export async function scanAgents(
 		for (const item of listed.listings) {
 			if (!item.res.ok) {
 				failedSessions++;
+				failedSessionIds.add(item.session.sessionId);
 				const sessionName =
 					sanitizeSingleLine(item.session.label, 40) || shortSessionId(item.session.sessionId);
 				const reason = sanitizeSingleLine(item.res.error, 120) || "unknown error";
@@ -402,15 +406,18 @@ export async function scanAgents(
 	}
 
 	const agents: AgentRadarEntry[] = [];
-	const probedBlockIds = new Set<string>();
+	const unverifiedBlockIds = new Set<string>();
+	for (const candidate of orderedCandidates.slice(toScan.length)) {
+		unverifiedBlockIds.add(candidate.block.blockId);
+	}
 	let failedProbes = 0;
 	for (const item of statusResults) {
 		if (!item) continue;
 		if (!item.res.ok) {
 			failedProbes++;
+			unverifiedBlockIds.add(item.candidate.block.blockId);
 			continue;
 		}
-		probedBlockIds.add(item.candidate.block.blockId);
 		const root = item.res.root;
 		const rawChildren = item.res.children ?? [];
 		if (!root && rawChildren.length === 0) continue;
@@ -476,7 +483,8 @@ export async function scanAgents(
 		skippedBlocks,
 		warnings,
 		...(failedProbes > 0 ? { failedProbes } : {}),
-		...(probedBlockIds.size > 0 ? { probedBlockIds } : {}),
+		...(unverifiedBlockIds.size > 0 ? { unverifiedBlockIds } : {}),
+		...(failedSessionIds.size > 0 ? { failedSessionIds } : {}),
 	};
 }
 
