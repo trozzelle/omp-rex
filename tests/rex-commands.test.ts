@@ -154,6 +154,7 @@ describe("/rex commands", () => {
 			"--readonly",
 			"--wake",
 			"--no-wake",
+			"--host",
 		]);
 		expect(getRexArgumentCompletions("watch ")).toBeNull();
 
@@ -163,13 +164,14 @@ describe("/rex commands", () => {
 
 		// Mutually exclusive flags are suppressed
 		const afterWritable = getRexArgumentCompletions("watch abc --writable ");
-		expect(afterWritable?.map((f) => f.label)).toEqual(["--wake", "--no-wake"]);
+		expect(afterWritable?.map((f) => f.label)).toEqual(["--wake", "--no-wake", "--host"]);
 		const afterWake = getRexArgumentCompletions("watch abc --wake ");
-		expect(afterWake?.map((f) => f.label)).toEqual(["--writable", "--readonly"]);
+		expect(afterWake?.map((f) => f.label)).toEqual(["--writable", "--readonly", "--host"]);
 		// Targetless: already-typed flags and their conflicts are not re-offered
 		expect(getRexArgumentCompletions("watch --writable ")?.map((f) => f.label)).toEqual([
 			"--wake",
 			"--no-wake",
+			"--host",
 		]);
 		expect(getRexArgumentCompletions("watch --wake --w")?.map((f) => f.label)).toEqual([
 			"--writable",
@@ -611,12 +613,14 @@ describe("/rex commands", () => {
 			{ value: "agents --all", label: "--all" },
 			{ value: "agents --blocked", label: "--blocked" },
 			{ value: "agents --self", label: "--self" },
+			{ value: "agents --host", label: "--host" },
 		]);
 
 		const agentsAfterAll = getRexArgumentCompletions("agents --all ");
 		expect(agentsAfterAll).toEqual([
 			{ value: "agents --all --blocked", label: "--blocked" },
 			{ value: "agents --all --self", label: "--self" },
+			{ value: "agents --all --host", label: "--host" },
 		]);
 
 		const agentsPartial = getRexArgumentCompletions("agents --all --b");
@@ -804,15 +808,14 @@ describe("/rex commands", () => {
 		expect(badFlag).toEqual({
 			level: "error",
 			message:
-				'Unknown /rex agents option "--bogus". Usage: /rex agents [--all] [--blocked] [--self]',
+				'Unknown /rex agents option "--bogus". Usage: /rex agents [--all] [--blocked] [--self] [--host <host> [--session <session>]]',
 		});
 		const badPositional = await runRexCommand("agents extra", baseDeps);
 		expect(badPositional).toEqual({
 			level: "error",
 			message:
-				'Unknown /rex agents option "extra". Usage: /rex agents [--all] [--blocked] [--self]',
+				'Unknown /rex agents option "extra". Usage: /rex agents [--all] [--blocked] [--self] [--host <host> [--session <session>]]',
 		});
-
 		// Default session scope: working only -> level "info", excludes self
 		const sessionRes = await runRexCommand("agents", baseDeps);
 		expect(sessionRes.level).toBe("info");
@@ -1676,7 +1679,8 @@ describe("interactive /rex pickers", () => {
 
 		const usage: RexCommandResult = {
 			level: "warning",
-			message: "Usage: /rex watch <target> [--writable|--readonly] [--wake|--no-wake]",
+			message:
+				"Usage: /rex watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake]",
 		};
 		expect(await runRexCommand("watch", deps)).toEqual(usage);
 		expect(await runRexCommand("watch --writable", deps)).toEqual(usage);
@@ -3839,5 +3843,451 @@ describe("/rex doctor and /rex setup", () => {
 		expect(fs.readFileSync(path.join(home, ".config", "rex", "init.lua"), "utf8")).toBe(
 			'require("omp")\n',
 		);
+	});
+});
+
+describe("/rex remote --host and --session commands", () => {
+	function remoteFixtures() {
+		const calls: Array<{ bin: string; args: readonly string[] }> = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (bin, args) => {
+				calls.push({ bin, args: [...args] });
+				if (args[0] === "-S" && args[1] === "studio") {
+					const rest = args.slice(2);
+					if (rest[0] === "ls") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								sessions: [
+									{ session_id: "session:rs1", label: "train", window_count: 1 },
+									{ session_id: "session:rs2", label: "serve", window_count: 1 },
+								],
+							}),
+						};
+					}
+					if (rest[0] === "block" && rest[1] === "ls") {
+						const sid = rest[3];
+						if (sid === "session:rs1") {
+							return {
+								ok: true,
+								stdout: JSON.stringify({
+									blocks: [
+										{
+											block_id: "block:01a2-rem100",
+											label: "trainer",
+											creator_name: "com.superlogical.terminal",
+											flavor: "terminal",
+											placement: "placed",
+										},
+										{
+											block_id: "block:01a2-dup001",
+											label: "shell",
+											creator_name: "com.superlogical.terminal",
+											flavor: "terminal",
+											placement: "placed",
+										},
+										{
+											block_id: "block:01a2-nont1",
+											label: "notes",
+											creator_name: "com.superlogical.browser",
+											flavor: "browser",
+											placement: "placed",
+										},
+									],
+								}),
+							};
+						}
+						if (sid === "session:rs2") {
+							return {
+								ok: true,
+								stdout: JSON.stringify({
+									blocks: [
+										{
+											block_id: "block:01a2-rem200",
+											label: "api",
+											creator_name: "com.superlogical.terminal",
+											flavor: "terminal",
+											placement: "placed",
+										},
+										{
+											block_id: "block:01a2-dup002",
+											label: "shell",
+											creator_name: "com.superlogical.terminal",
+											flavor: "terminal",
+											placement: "placed",
+										},
+									],
+								}),
+							};
+						}
+					}
+					if (rest[0] === "block" && rest[1] === "call" && rest[4] === "process") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								foreground: { pid: 901, name: "python3", command: "python3 train.py" },
+							}),
+						};
+					}
+					if (rest[0] === "block" && rest[1] === "call" && rest[4] === "ports") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								ports: [{ port: 8080, protocol: "tcp", address: "127.0.0.1" }],
+							}),
+						};
+					}
+					if (rest[0] === "api" && rest[2] === "com.superlogical.terminal.program_status") {
+						const body = JSON.parse(rest[3] ?? "{}") as { block_id?: string };
+						if (body.block_id === "block:01a2-rem100") {
+							return {
+								ok: true,
+								stdout: JSON.stringify({
+									records: [
+										{
+											state: "blocked",
+											kind: "approval",
+											title: "Approve checkpoint overwrite",
+											updated_at: "2026-12-12T10:00:00Z",
+										},
+									],
+								}),
+							};
+						}
+						if (body.block_id === "block:01a2-rem200") {
+							return {
+								ok: true,
+								stdout: JSON.stringify({
+									records: [
+										{
+											state: "working",
+											title: "Serving traffic",
+											updated_at: "2026-12-12T10:00:00Z",
+										},
+									],
+								}),
+							};
+						}
+						return { ok: true, stdout: JSON.stringify({ records: [] }) };
+					}
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+		return { rex: createRexClient({ processPort: proc }), calls };
+	}
+
+	test("completes --host and --session across panes, agents, and watch while pausing on flag values", () => {
+		expect(getRexArgumentCompletions("panes ")?.map((c) => c.value)).toEqual(["panes --host"]);
+		expect(getRexArgumentCompletions("panes --host ")).toBeNull();
+		expect(getRexArgumentCompletions("panes --host studio ")?.map((c) => c.value)).toEqual([
+			"panes --host studio --session",
+		]);
+		expect(getRexArgumentCompletions("panes --host studio --session ")).toBeNull();
+		expect(getRexArgumentCompletions("panes --host studio --session train ")).toBeNull();
+
+		expect(getRexArgumentCompletions("agents --host ")).toBeNull();
+		expect(getRexArgumentCompletions("agents --host studio ")?.map((c) => c.label)).toEqual([
+			"--all",
+			"--blocked",
+			"--session",
+		]);
+		expect(
+			getRexArgumentCompletions("agents --host studio --session train ")?.map((c) => c.label),
+		).toEqual(["--blocked"]);
+		expect(getRexArgumentCompletions("agents --host studio --all ")?.map((c) => c.label)).toEqual([
+			"--blocked",
+		]);
+		expect(getRexArgumentCompletions("agents --self ")?.map((c) => c.label)).toEqual([
+			"--all",
+			"--blocked",
+		]);
+
+		expect(getRexArgumentCompletions("watch --host ")).toBeNull();
+		expect(getRexArgumentCompletions("watch --host studio ")?.map((c) => c.label)).toEqual([
+			"--writable",
+			"--readonly",
+			"--wake",
+			"--no-wake",
+			"--session",
+		]);
+		expect(getRexArgumentCompletions("watch --host studio --session ")).toBeNull();
+	});
+
+	test("/rex panes --host works outside REX_BLOCK, lists tracked and untracked remote blocks, and honors --session", async () => {
+		const { rex } = remoteFixtures();
+		const registry = createPaneRegistry();
+		registry.upsertWatched({
+			blockId: "block:01a2-rem200",
+			label: "api",
+			host: "studio",
+			sessionId: "session:rs2",
+			createdAt: 1,
+		});
+		const deps = {
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: null,
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => null,
+			onRegistryChanged: () => {},
+		};
+
+		const allHost = await runRexCommand("panes --host studio", deps);
+		expect(allHost.level).toBe("info");
+		expect(allHost.message).toContain("Tracked panes on studio (1):");
+		expect(allHost.message).toContain("api [rem200]");
+		expect(allHost.message).toContain("Untracked terminal blocks on studio (3):");
+		expect(allHost.message).toContain("trainer [rem100]");
+		expect(allHost.message).toContain("[session train]");
+		expect(allHost.message).toContain("[session serve]");
+		expect(allHost.message).not.toContain("notes [nont1]");
+		expect(allHost.message).toContain("/rex watch --host studio <id>");
+
+		const scoped = await runRexCommand("panes --host studio --session train", deps);
+		expect(scoped.level).toBe("info");
+		expect(scoped.message).toContain("Tracked panes on studio: none");
+		expect(scoped.message).toContain("trainer [rem100]");
+		expect(scoped.message).not.toContain("api [rem200]");
+		expect(scoped.message).not.toContain("[session train]");
+
+		const badExtra = await runRexCommand("panes --host studio extra", deps);
+		expect(badExtra.level).toBe("warning");
+		expect(badExtra.message).toContain("Unknown /rex panes argument(s)");
+
+		const missingHost = await runRexCommand("panes --session train", deps);
+		expect(missingHost.level).toBe("warning");
+		expect(missingHost.message).toContain("--session requires --host");
+	});
+
+	test("/rex agents --host works outside REX_BLOCK, scans server or session scope, and rejects invalid combinations", async () => {
+		const { rex } = remoteFixtures();
+		const registry = createPaneRegistry();
+		const fixedNow = Date.parse("2026-12-12T10:01:00Z");
+		const deps = {
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: null,
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => null,
+			onRegistryChanged: () => {},
+			nowMs: () => fixedNow,
+		};
+
+		const badSelf = await runRexCommand("agents --host studio --self", deps);
+		expect(badSelf.level).toBe("error");
+		expect(badSelf.message).toContain("Cannot use --self with --host");
+
+		const badAllSession = await runRexCommand("agents --host studio --all --session train", deps);
+		expect(badAllSession.level).toBe("error");
+		expect(badAllSession.message).toContain("Cannot combine --all and --session");
+
+		const serverScan = await runRexCommand("agents --host studio", deps);
+		expect(serverScan.level).toBe("warning");
+		expect(serverScan.message).toContain("Rex host: studio");
+		expect(serverScan.message).toContain("trainer");
+		expect(serverScan.message).toContain("api");
+
+		const blockedOnly = await runRexCommand("agents --host studio --blocked", deps);
+		expect(blockedOnly.level).toBe("warning");
+		expect(blockedOnly.message).toContain("trainer");
+		expect(blockedOnly.message).not.toContain("api");
+
+		const sessionScan = await runRexCommand("agents --host studio --session serve", deps);
+		expect(sessionScan.level).toBe("info");
+		expect(sessionScan.message).toContain("Rex host: studio");
+		expect(sessionScan.message).toContain("api");
+		expect(sessionScan.message).not.toContain("trainer");
+	});
+
+	test("/rex watch --host attaches remote terminal blocks with host+sessionId, isolates local collisions, and supports picker/ambiguity/guards", async () => {
+		const { rex, calls } = remoteFixtures();
+		const registry = createPaneRegistry("block:self");
+		// Local pane with the exact same blockId as a remote block must remain untouched.
+		registry.addOwned({
+			blockId: "block:01a2-rem100",
+			label: "local-pane",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		let changed = 0;
+		const deps = {
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:local",
+			onRegistryChanged: () => {
+				changed++;
+			},
+			nowMs: () => 5000,
+		};
+
+		// Explicit attach on remote host does not collide with local block:01a2-rem100
+		const attached = await runRexCommand("watch --host studio trainer --writable --wake", deps);
+		expect(attached.level).toBe("info");
+		expect(attached.message).toContain('Watching "trainer" [rem100] on studio (rw, wake=true).');
+		expect(changed).toBe(1);
+
+		const localEntry = registry.get("block:01a2-rem100", { host: undefined });
+		const remoteEntry = registry.get("block:01a2-rem100", { host: "studio" });
+		expect(localEntry?.label).toBe("local-pane");
+		expect(localEntry?.role).toBe("owned");
+		expect(remoteEntry).toMatchObject({
+			blockId: "block:01a2-rem100",
+			label: "trainer",
+			role: "watched",
+			host: "studio",
+			sessionId: "session:rs1",
+			writable: true,
+			wakeOnFail: true,
+			foreground: { pid: 901, name: "python3" },
+			ports: [{ port: 8080, protocol: "tcp", address: "127.0.0.1" }],
+		});
+		expect(
+			calls.some(
+				(c) =>
+					c.args[0] === "-S" &&
+					c.args[1] === "studio" &&
+					c.args[2] === "block" &&
+					c.args[3] === "call" &&
+					c.args[6] === "process",
+			),
+		).toBe(true);
+
+		// Ambiguous label across remote sessions suggests --session
+		const ambig = await runRexCommand("watch --host studio shell", deps);
+		expect(ambig.level).toBe("warning");
+		expect(ambig.message).toContain("Pass --session <session> to narrow the host.");
+
+		// Narrowing with --session resolves cleanly
+		const narrowed = await runRexCommand("watch --host studio --session serve shell", deps);
+		expect(narrowed.level).toBe("info");
+		expect(narrowed.message).toContain('Watching "shell" [dup002] on studio');
+		expect(registry.get("block:01a2-dup002", { host: "studio" })?.sessionId).toBe("session:rs2");
+
+		// Non-terminal remote block is rejected
+		const nonTerm = await runRexCommand("watch --host studio notes", deps);
+		expect(nonTerm.level).toBe("warning");
+		expect(nonTerm.message).toContain("is not a terminal block");
+
+		// Owned remote pane cannot be downgraded to --readonly
+		registry.addOwned({
+			blockId: "block:01a2-rem200",
+			label: "api",
+			host: "studio",
+			sessionId: "session:rs2",
+			placement: "split-right",
+			createdAt: 2,
+		});
+		const roOwned = await runRexCommand("watch --host studio api --readonly", deps);
+		expect(roOwned.level).toBe("warning");
+		expect(roOwned.message).toContain("is an owned companion pane and cannot be set --readonly");
+
+		// Targetless watch opens interactive picker scoped to the remote host
+		const seenPicker: Array<{ title: string; options: string[] }> = [];
+		const picked = await runRexCommand("watch --host studio --wake", {
+			...deps,
+			select: async (title, options) => {
+				seenPicker.push({ title, options });
+				return options.find((opt) => opt.includes("dup001"));
+			},
+		});
+		expect(seenPicker).toHaveLength(1);
+		expect(seenPicker[0]!.title).toBe("Watch Rex pane on studio");
+		expect(
+			seenPicker[0]!.options.some(
+				(opt) => opt.includes("dup001") && opt.includes("session train") && opt.includes("host: studio"),
+			),
+		).toBe(true);
+		expect(picked.level).toBe("info");
+		expect(picked.message).toContain('Watching "shell" [dup001] on studio (ro, wake=true).');
+		expect(registry.get("block:01a2-dup001", { host: "studio" })?.sessionId).toBe("session:rs1");
+	});
+
+	test("/rex watch --host surfaces partial session warnings on not_found and honors abort after metadata refresh", async () => {
+		const controller = new AbortController();
+		let changed = 0;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "-S" && args[1] === "studio") {
+					const rest = args.slice(2);
+					if (rest[0] === "ls") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								sessions: [
+									{ session_id: "session:ok", label: "ok" },
+									{ session_id: "session:bad", label: "bad" },
+								],
+							}),
+						};
+					}
+					if (rest[0] === "block" && rest[1] === "ls") {
+						if (rest[3] === "session:bad") return { ok: false, error: "timeout" };
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								blocks: [
+									{
+										block_id: "block:01a2-ok1",
+										label: "worker",
+										creator_name: "com.superlogical.terminal",
+										flavor: "terminal",
+										placement: "placed",
+									},
+								],
+							}),
+						};
+					}
+					if (rest[0] === "block" && rest[1] === "call" && rest[4] === "process") {
+						controller.abort();
+						return { ok: true, stdout: JSON.stringify({}) };
+					}
+					if (rest[0] === "block" && rest[1] === "call" && rest[4] === "ports") {
+						return { ok: true, stdout: JSON.stringify({ ports: [] }) };
+					}
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+		const deps = {
+			rex: createRexClient({ processPort: proc }),
+			registry: createPaneRegistry("block:self"),
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:local",
+			onRegistryChanged: () => {
+				changed++;
+			},
+			signal: controller.signal,
+		};
+
+		const missing = await runRexCommand("watch --host studio ghost", deps);
+		expect(missing.level).toBe("warning");
+		expect(missing.message).toContain("partial session failures");
+		expect(missing.message).toContain("timeout");
+
+		const abortedWatch = await runRexCommand("watch --host studio worker", deps);
+		expect(abortedWatch).toEqual({ level: "info", message: "Cancelled." });
+		expect(changed).toBe(0);
+
+		// Already-aborted signal returns Cancelled for panes --host and agents --host too
+		expect(await runRexCommand("panes --host studio", deps)).toEqual({
+			level: "info",
+			message: "Cancelled.",
+		});
+		expect(await runRexCommand("agents --host studio", deps)).toEqual({
+			level: "info",
+			message: "Cancelled.",
+		});
 	});
 });

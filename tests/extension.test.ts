@@ -4264,3 +4264,137 @@ describe("omp-rex Phase 6 lifecycle bridges and ambient radar", () => {
 		await fake.handlers.get("session_shutdown")?.({}, ctx);
 	});
 });
+
+describe("omp-rex Phase 8 remote /rex watch integration", () => {
+	test("/rex watch --host attaches remote block, persists host+sessionId, starts lazy remote watcher stream, and supports rex_pane read and /rex unwatch", async () => {
+		const fake = createFakePi();
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "-S" && args[1] === "studio") {
+					const rest = args.slice(2);
+					if (rest[0] === "ls") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								sessions: [{ session_id: "session:rs1", label: "train" }],
+							}),
+						};
+					}
+					if (rest[0] === "block" && rest[1] === "ls") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								blocks: [
+									{
+										block_id: "block:01a2-rem100",
+										label: "trainer",
+										creator_name: "com.superlogical.terminal",
+										flavor: "terminal",
+										placement: "placed",
+									},
+								],
+							}),
+						};
+					}
+					if (rest[0] === "block" && rest[1] === "call" && rest[4] === "process") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({ foreground: { pid: 901, name: "python3" } }),
+						};
+					}
+					if (rest[0] === "block" && rest[1] === "call" && rest[4] === "ports") {
+						return { ok: true, stdout: JSON.stringify({ ports: [] }) };
+					}
+					if (rest[0] === "capture") {
+						return { ok: true, stdout: "epoch 1 loss=0.42\n" };
+					}
+					return { ok: true, stdout: "{}" };
+				}
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:local",
+							block: {
+								block_id: "block:main",
+								label: "main",
+								creator_name: "com.superlogical.terminal",
+								flavor: "terminal",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return { ok: true, stdout: JSON.stringify({ session_id: "session:local", label: "main", window_count: 1 }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks: [] }) };
+				}
+				if (args[0] === "client" && args[1] === "list") {
+					return { ok: true, stdout: JSON.stringify({ clients: [] }) };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:main" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(fake.pi);
+
+		const notices: Array<{ message: string; level?: string }> = [];
+		const ctx: OmpExtensionContext = {
+			hasUI: true,
+			ui: {
+				setStatus: () => {},
+				notify: (message, level) => notices.push({ message, level }),
+			},
+		};
+
+		await fake.handlers.get("session_start")?.({}, ctx);
+		await fake.commands.get("rex")!.handler("watch --host studio trainer --wake", ctx);
+		await flushAsync();
+
+		expect(notices.at(-1)?.message).toContain('Watching "trainer" [rem100] on studio (ro, wake=true).');
+
+		// Persisted snapshot includes host and sessionId
+		const persisted = fake.appended.filter((e) => e.customType === PANES_ENTRY_TYPE).at(-1);
+		expect(persisted?.data).toMatchObject({
+			panes: [
+				expect.objectContaining({
+					blockId: "block:01a2-rem100",
+					label: "trainer",
+					role: "watched",
+					host: "studio",
+					sessionId: "session:rs1",
+					wakeOnFail: true,
+				}),
+			],
+		});
+
+		// Lazy remote watcher stream spawned for -S studio -s session:rs1
+		expect(
+			proc.eventStreams.some(
+				(s) =>
+					s.args.includes("-S") &&
+					s.args.includes("studio") &&
+					s.args.includes("events") &&
+					s.args.includes("session:rs1"),
+			),
+		).toBe(true);
+
+		// rex_pane read reads from the watched remote pane
+		const paneTool = fake.tools.get("rex_pane")!;
+		const readRes = await paneTool.execute("tc-1", { action: "read", target: "rem100" });
+		expect(readRes.content[0]?.text).toContain("epoch 1 loss=0.42");
+
+		// /rex unwatch stops tracking the remote pane
+		await fake.commands.get("rex")!.handler("unwatch rem100", ctx);
+		expect(notices.at(-1)?.message).toContain("Stopped watching");
+
+		await fake.handlers.get("session_shutdown")?.({}, ctx);
+	});
+});
