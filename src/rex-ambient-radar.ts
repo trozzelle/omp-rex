@@ -83,7 +83,8 @@ function blockedDedupKey(
 	children: readonly RexProgramStatus[],
 	primary: RexProgramStatus,
 ): string {
-	const base = root ?? primary;
+	const rootBlocked = root !== null && normalizeProgramState(root.state) === "blocked";
+	const base = rootBlocked ? root : primary;
 	const rootKey =
 		base.updatedAt !== undefined
 			? `u:${base.updatedAt}`
@@ -140,6 +141,7 @@ export function createAmbientRadar(deps: AmbientRadarDeps): AmbientRadarControll
 	let consecutiveStreamFailures = 0;
 	let reconnectBackoffMs = INITIAL_RECONNECT_BACKOFF_MS;
 	let hydrationBackoffMs = INITIAL_RECONNECT_BACKOFF_MS;
+	let streamHydratedOk = false;
 	let metadataRefreshQueued = false;
 	let metadataRefreshInFlight = false;
 	let activeProbeInvalidatedBlocks: Set<string> | null = null;
@@ -272,8 +274,16 @@ export function createAmbientRadar(deps: AmbientRadarDeps): AmbientRadarControll
 	function replaceBlocksFromScan(
 		agents: readonly AgentRadarEntry[],
 		blockLabels?: ReadonlyMap<string, string>,
+		authoritativeBlockIds?: ReadonlySet<string>,
 	): void {
-		blocks.clear();
+		if (authoritativeBlockIds) {
+			// Partial/truncated scan: only blocks that were actually probed are authoritative.
+			for (const blockId of [...blocks.keys()]) {
+				if (authoritativeBlockIds.has(blockId)) blocks.delete(blockId);
+			}
+		} else {
+			blocks.clear();
+		}
 		if (blockLabels) {
 			for (const [blockId, label] of blockLabels) {
 				if (blockId !== deps.currentBlockId) {
@@ -330,7 +340,11 @@ export function createAmbientRadar(deps: AmbientRadarDeps): AmbientRadarControll
 		) {
 			pendingViewRefreshSessions.add(targetSessionId);
 		}
-		if (createdBlockId && createdBlockId !== deps.currentBlockId) {
+		if (
+			createdBlockId &&
+			createdBlockId !== deps.currentBlockId &&
+			pendingViewRefreshSessions.has(targetSessionId)
+		) {
 			let createdSet = pendingCreatedBlocks.get(targetSessionId);
 			if (!createdSet) {
 				createdSet = new Set();
@@ -607,9 +621,16 @@ export function createAmbientRadar(deps: AmbientRadarDeps): AmbientRadarControll
 				},
 			);
 			if (stopped || myGen !== generation || controller.signal.aborted) return;
+			const partial = res.ok && (res.warnings.length > 0 || (res.failedProbes ?? 0) > 0);
 			if (res.ok) {
-				replaceBlocksFromScan(res.agents, res.blockLabels);
-				hydrationBackoffMs = INITIAL_RECONNECT_BACKOFF_MS;
+				const incomplete = partial || res.truncated;
+				replaceBlocksFromScan(
+					res.agents,
+					res.blockLabels,
+					incomplete ? (res.probedBlockIds ?? new Set<string>()) : undefined,
+				);
+				if (!partial) hydrationBackoffMs = INITIAL_RECONNECT_BACKOFF_MS;
+				if (replayBuffered && activeStream !== null) streamHydratedOk = true;
 				if (replayBuffered && activeStream !== null && transportMode === "reconnecting") {
 					transportMode = "events";
 				}
@@ -626,18 +647,20 @@ export function createAmbientRadar(deps: AmbientRadarDeps): AmbientRadarControll
 				recompute(true);
 				if (res.ok) {
 					if (overflowed && activeStream !== null) {
-						// Re-hydrate once if a burst exceeded the buffer cap during baseline scan.
+						// Re-hydrate if a burst exceeded the buffer cap during baseline scan.
 						hydrating = true;
 						queueMicrotask(() => {
 							if (!stopped && started && myGen === generation && activeStream !== null) {
 								void runScan(true);
 							}
 						});
-					} else if (activeStream !== null && pendingViewRefreshSessions.size > 0) {
-						scheduleMetadataRefresh();
+					} else if (activeStream !== null) {
+						if (partial) scheduleRehydrate(myGen);
+						if (pendingViewRefreshSessions.size > 0) scheduleMetadataRefresh();
 					}
 				} else if (activeStream !== null) {
 					scheduleRehydrate(myGen);
+					if (pendingViewRefreshSessions.size > 0) scheduleMetadataRefresh();
 				}
 			} else if (res.ok) {
 				recompute(true);
@@ -715,12 +738,14 @@ export function createAmbientRadar(deps: AmbientRadarDeps): AmbientRadarControll
 		const myGen = generation;
 		transportMode = reconnecting ? "reconnecting" : "events";
 		hydrationBackoffMs = INITIAL_RECONNECT_BACKOFF_MS;
+		streamHydratedOk = false;
 		hydrating = true;
 		pendingEvents = [];
 		pendingOverflow = false;
 
 		const openedAt = now();
 		let closed = false;
+		let sawLine = false;
 		const stream =
 			deps.scope === "server"
 				? deps.rex.subscribeServerEvents!()
@@ -730,7 +755,10 @@ export function createAmbientRadar(deps: AmbientRadarDeps): AmbientRadarControll
 		stream.onLine((line) => {
 			if (closed || stream !== activeStream || stopped || myGen !== generation) return;
 			const ev = parseServerEventLine(line);
-			if (!ev || ev.kind === "other") return;
+			if (!ev) return;
+			sawLine = true;
+			if (transportMode === "reconnecting") transportMode = "events";
+			if (ev.kind === "other") return;
 			if (hydrating) {
 				if (pendingEvents.length < MAX_PENDING_EVENTS) {
 					pendingEvents.push(ev);
@@ -757,7 +785,7 @@ export function createAmbientRadar(deps: AmbientRadarDeps): AmbientRadarControll
 				return;
 			}
 			const uptimeMs = now() - openedAt;
-			if (uptimeMs >= STREAM_STABLE_MS) {
+			if (uptimeMs >= STREAM_STABLE_MS && (sawLine || streamHydratedOk)) {
 				consecutiveStreamFailures = 0;
 				reconnectBackoffMs = INITIAL_RECONNECT_BACKOFF_MS;
 			} else {

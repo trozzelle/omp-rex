@@ -985,4 +985,190 @@ describe("createAmbientRadar event-driven mode", () => {
 		expect(notifications).toHaveLength(0);
 		radar.stop();
 	});
+
+	function createServerHarness(opts: {
+		listSessions?: () => Promise<RexSessionListResult>;
+		listBlocks?: (sessionId: string) => Promise<{ ok: true; blocks: RexBlockInfo[] }>;
+		queryBlockProgramStatus?: (
+			sessionId: string,
+			blockId: string,
+		) => Promise<{ ok: true; root: RexProgramStatus | null } | { ok: false; error: string }>;
+	}) {
+		const streams: FakeStream[] = [];
+		const timers: Array<{ fn: () => void; ms: number; cleared: boolean }> = [];
+		const notifications: string[] = [];
+		const clock = { now: 10_000 };
+		const radar = createAmbientRadar({
+			rex: {
+				listSessions:
+					opts.listSessions ?? (async () => ({ ok: true, sessions: [{ sessionId: "session:s1", label: "main" }] })),
+				inspectSession: async (sessionId) => ({ ok: true, sessionId, label: "main", windowCount: 1 }),
+				listBlocks: async (sid) => (opts.listBlocks ? opts.listBlocks(sid) : { ok: true, blocks: [] }),
+				queryBlockProgramStatus: async (sid, blockId) =>
+					opts.queryBlockProgramStatus
+						? opts.queryBlockProgramStatus(sid, blockId)
+						: { ok: true, root: null },
+				subscribeServerEvents: () => {
+					const st = createFakeStream();
+					streams.push(st);
+					return st;
+				},
+			},
+			registry: createPaneRegistry("block:self"),
+			currentBlockId: "block:self",
+			scope: "server",
+			intervalMs: 15_000,
+			notify: (message) => notifications.push(message),
+			onStateChanged: () => {},
+			now: () => clock.now,
+			setTimer: (fn, ms) => {
+				const h = { fn, ms, cleared: false };
+				timers.push(h);
+				return h as unknown as AmbientRadarTimerHandle;
+			},
+			clearTimer: (h) => {
+				(h as unknown as { cleared: boolean }).cleared = true;
+			},
+		});
+		return { radar, streams, timers, notifications, clock };
+	}
+
+	const blockedRecord = (title: string): RexProgramStatus => ({
+		state: "blocked",
+		app: "claude",
+		title,
+		updatedAt: `2026-12-12T10:00:00Z#${title}`,
+	});
+
+	test("partial baseline scan preserves unprobed blocks and retries hydration with backoff", async () => {
+		let failB = false;
+		const h = createServerHarness({
+			listBlocks: async () => ({
+				ok: true,
+				blocks: [makeBlock("block:aaaa", "a"), makeBlock("block:bbbb", "b")],
+			}),
+			queryBlockProgramStatus: async (_sid, blockId) =>
+				blockId === "block:bbbb" && failB
+					? { ok: false, error: "rex_timeout" }
+					: { ok: true, root: blockedRecord(blockId) },
+		});
+		h.radar.start();
+		await flushAsync();
+		expect(h.radar.snapshot().otherBlocked).toBe(2);
+
+		failB = true;
+		h.streams[0]!.close(1, "dropped");
+		h.timers.at(-1)!.fn();
+		await flushAsync();
+		// Failed probe for B must not wipe B; a rehydrate retry is scheduled.
+		expect(h.radar.snapshot().otherBlocked).toBe(2);
+		const retry1 = h.timers.at(-1)!;
+		expect(retry1.cleared).toBe(false);
+		expect(retry1.ms).toBe(500);
+
+		retry1.fn();
+		await flushAsync();
+		expect(h.radar.snapshot().otherBlocked).toBe(2);
+		expect(h.timers.at(-1)!.ms).toBe(1000);
+
+		failB = false;
+		const lastRetry = h.timers.at(-1)!;
+		const timerCount = h.timers.length;
+		lastRetry.fn();
+		await flushAsync();
+		expect(h.timers.length).toBe(timerCount);
+		expect(h.radar.snapshot().otherBlocked).toBe(2);
+		// Clean scan: no further retry timer is pending.
+		h.radar.stop();
+	});
+
+	test("non-blocked root updates do not re-toast an already-toasted blocked child", async () => {
+		const h = createServerHarness({});
+		h.radar.start();
+		await flushAsync();
+		const root = (state: string, at: string) =>
+			serverBlockEventLine("session:s1", "block:cccc", "program_status_changed", {
+				id: "",
+				record: { state, app: "claude", updated_at: at },
+			});
+		h.streams[0]!.emitLine(root("working", "2026-12-12T10:00:00Z"));
+		h.streams[0]!.emitLine(
+			serverBlockEventLine("session:s1", "block:cccc", "program_status_changed", {
+				id: "sub-1",
+				record: { id: "sub-1", state: "blocked", app: "codex", title: "Confirm", updated_at: "2026-12-12T10:00:01Z" },
+			}),
+		);
+		expect(h.notifications).toHaveLength(1);
+		h.streams[0]!.emitLine(root("working", "2026-12-12T10:00:05Z"));
+		h.streams[0]!.emitLine(root("idle", "2026-12-12T10:00:09Z"));
+		expect(h.notifications).toHaveLength(1);
+		expect(h.radar.snapshot().otherBlocked).toBe(1);
+		h.radar.stop();
+	});
+
+	test("slow stream timeouts with no lines and failed hydration still count as failures", async () => {
+		const h = createServerHarness({ listSessions: async () => ({ ok: false, error: "rex_timeout" }) });
+		h.radar.start();
+		await flushAsync();
+		for (let i = 0; i < 3; i++) {
+			h.clock.now += 6_000;
+			h.streams[i]!.close(1, "timeout");
+			if (i < 2) {
+				h.timers.at(-1)!.fn();
+				await flushAsync();
+			}
+		}
+		await flushAsync();
+		expect(h.radar.mode()).toBe("polling");
+		expect(h.streams).toHaveLength(3);
+		h.radar.stop();
+	});
+
+	test("a reconnected stream that delivers an event flips reconnecting to events even if hydration failed", async () => {
+		const h = createServerHarness({ listSessions: async () => ({ ok: false, error: "rex_timeout" }) });
+		h.radar.start();
+		await flushAsync();
+		h.streams[0]!.close(1, "dropped");
+		expect(h.radar.mode()).toBe("reconnecting");
+		h.timers.at(-1)!.fn();
+		await flushAsync();
+		expect(h.radar.mode()).toBe("reconnecting");
+		h.streams[1]!.emitLine(
+			JSON.stringify({
+				type: "session_event",
+				payload: { session_id: "session:s1", event: { type: "client_connected", payload: { client_id: "c" } } },
+			}),
+		);
+		expect(h.radar.mode()).toBe("events");
+		h.radar.stop();
+	});
+
+	test("block_created beyond the queued-session cap is ignored without failing the refresh", async () => {
+		const probed: string[] = [];
+		const h = createServerHarness({
+			listSessions: async () => ({ ok: true, sessions: [] }),
+			queryBlockProgramStatus: async (_sid, blockId) => {
+				probed.push(blockId);
+				return { ok: true, root: blockedRecord(blockId) };
+			},
+		});
+		h.radar.start();
+		await flushAsync();
+		for (let i = 0; i < 40; i++) {
+			h.streams[0]!.emitLine(
+				JSON.stringify({
+					type: "session_event",
+					payload: {
+						session_id: `session:s${i}`,
+						event: { type: "block_created", payload: { block_id: `block:n${i}` } },
+					},
+				}),
+			);
+		}
+		await flushAsync();
+		expect(probed).toHaveLength(32);
+		expect(probed).not.toContain("block:n32");
+		expect(h.radar.snapshot().otherBlocked).toBe(32);
+		h.radar.stop();
+	});
 });

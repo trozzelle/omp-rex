@@ -124,6 +124,10 @@ export type ScanAgentsResult =
 			readonly truncated: boolean;
 			readonly skippedBlocks: number;
 			readonly warnings: readonly string[];
+			/** Per-block status probes that failed (omitted when 0). */
+			readonly failedProbes?: number;
+			/** Blocks whose status probe succeeded (omitted when empty). */
+			readonly probedBlockIds?: ReadonlySet<string>;
 	  }
 	| { readonly ok: false; readonly error: string };
 
@@ -398,8 +402,15 @@ export async function scanAgents(
 	}
 
 	const agents: AgentRadarEntry[] = [];
+	const probedBlockIds = new Set<string>();
+	let failedProbes = 0;
 	for (const item of statusResults) {
-		if (!item || !item.res.ok) continue;
+		if (!item) continue;
+		if (!item.res.ok) {
+			failedProbes++;
+			continue;
+		}
+		probedBlockIds.add(item.candidate.block.blockId);
 		const root = item.res.root;
 		const rawChildren = item.res.children ?? [];
 		if (!root && rawChildren.length === 0) continue;
@@ -464,6 +475,8 @@ export async function scanAgents(
 		truncated,
 		skippedBlocks,
 		warnings,
+		...(failedProbes > 0 ? { failedProbes } : {}),
+		...(probedBlockIds.size > 0 ? { probedBlockIds } : {}),
 	};
 }
 
