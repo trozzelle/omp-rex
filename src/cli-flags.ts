@@ -84,11 +84,14 @@ export const OMP_FLAG_SPECS: readonly OmpFlagSpec[] = [
 	{ name: "-c", category: "drop", values: 0 },
 	{ name: "--from-claude", category: "drop", values: 0 },
 	{ name: "--from-codex", category: "drop", values: 0 },
+	{ name: "--from-agy", category: "drop", values: 0 },
 
 	// Refuse
 	{ name: "-p", category: "refuse", values: 0 },
 	{ name: "--print", category: "refuse", values: 0 },
 	{ name: "--print-thoughts", category: "refuse", values: 0 },
+	{ name: "--output-schema", category: "refuse", values: 1 },
+	{ name: "--output-schema-mode", category: "refuse", values: 1 },
 	{ name: "--no-session", category: "refuse", values: 0 },
 	{ name: "--no-ui", category: "refuse", values: 0 },
 	{ name: "--mode", category: "refuse", values: 1 },

@@ -17,6 +17,12 @@ describe("cli-flags catalog", () => {
 		expect(getOmpFlagSpec("--skill")).toMatchObject({ category: "keep", values: 1 });
 	});
 
+	test("classifies omp 19.5.1 import and headless output-schema flags", () => {
+		expect(getOmpFlagSpec("--from-agy")).toMatchObject({ category: "drop", values: 0 });
+		expect(getOmpFlagSpec("--output-schema")).toMatchObject({ category: "refuse", values: 1 });
+		expect(getOmpFlagSpec("--output-schema-mode")).toMatchObject({ category: "refuse", values: 1 });
+	});
+
 	test("contains unique flag names", () => {
 		const names = OMP_FLAG_SPECS.map((s) => s.name);
 		expect(new Set(names).size).toBe(names.length);
