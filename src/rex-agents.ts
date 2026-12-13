@@ -118,10 +118,18 @@ export type ScanAgentsResult =
 			readonly scope: AgentRadarScope;
 			readonly stateFilter: AgentRadarStateFilter;
 			readonly agents: readonly AgentRadarEntry[];
+			/** Labels for all terminal blocks observed in the scanned scope (including idle blocks). */
+			readonly blockLabels?: ReadonlyMap<string, string>;
 			readonly scannedBlocks: number;
 			readonly truncated: boolean;
 			readonly skippedBlocks: number;
 			readonly warnings: readonly string[];
+			/** Per-block status probes that failed (omitted when 0). */
+			readonly failedProbes?: number;
+			/** Blocks listed but not successfully probed: failed probes or truncated tail (omitted when empty). */
+			readonly unverifiedBlockIds?: ReadonlySet<string>;
+			/** Sessions in scope whose block listing failed (omitted when empty). */
+			readonly failedSessionIds?: ReadonlySet<string>;
 	  }
 	| { readonly ok: false; readonly error: string };
 
@@ -205,8 +213,18 @@ function compareAgentEntries(
 	return a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0;
 }
 
+/** Returns the highest-urgency normalized state across one or more OSC 7501 status records. */
+export function effectiveProgramState(records: readonly RexProgramStatus[]): NormalizedProgramState {
+	let state: NormalizedProgramState = "unknown";
+	for (const r of records) {
+		const s = normalizeProgramState(r.state);
+		if (STATE_RANK[s] < STATE_RANK[state]) state = s;
+	}
+	return state;
+}
+
 /** The record with the lowest state rank; ties go to the newest valid `updatedAt`, then the earliest. */
-function mostUrgentRecord(records: readonly RexProgramStatus[]): RexProgramStatus {
+export function mostUrgentRecord(records: readonly RexProgramStatus[]): RexProgramStatus {
 	let best = records[0]!;
 	let bestRank = STATE_RANK[normalizeProgramState(best.state)];
 	let bestTs = parseTimestampMs(best.updatedAt);
@@ -252,6 +270,7 @@ export async function scanAgents(
 
 	const warnings: string[] = [];
 	const rawCandidates: CandidateBlock[] = [];
+	const failedSessionIds = new Set<string>();
 	let sawAborted = false;
 	const isAborted = (): boolean => Boolean(signal?.aborted || sawAborted);
 
@@ -316,6 +335,7 @@ export async function scanAgents(
 		for (const item of listed.listings) {
 			if (!item.res.ok) {
 				failedSessions++;
+				failedSessionIds.add(item.session.sessionId);
 				const sessionName =
 					sanitizeSingleLine(item.session.label, 40) || shortSessionId(item.session.sessionId);
 				const reason = sanitizeSingleLine(item.res.error, 120) || "unknown error";
@@ -386,8 +406,18 @@ export async function scanAgents(
 	}
 
 	const agents: AgentRadarEntry[] = [];
+	const unverifiedBlockIds = new Set<string>();
+	for (const candidate of orderedCandidates.slice(toScan.length)) {
+		unverifiedBlockIds.add(candidate.block.blockId);
+	}
+	let failedProbes = 0;
 	for (const item of statusResults) {
-		if (!item || !item.res.ok) continue;
+		if (!item) continue;
+		if (!item.res.ok) {
+			failedProbes++;
+			unverifiedBlockIds.add(item.candidate.block.blockId);
+			continue;
+		}
 		const root = item.res.root;
 		const rawChildren = item.res.children ?? [];
 		if (!root && rawChildren.length === 0) continue;
@@ -398,11 +428,7 @@ export async function scanAgents(
 		) {
 			continue;
 		}
-		let state: NormalizedProgramState = "unknown";
-		for (const r of allRecords) {
-			const s = normalizeProgramState(r.state);
-			if (STATE_RANK[s] < STATE_RANK[state]) state = s;
-		}
+		const state = effectiveProgramState(allRecords);
 		const { candidate } = item;
 		// Block ids are only unique within one server: a tracked pane counts only on its own host. The registry is
 		// asked for that host's pane, and a registry that cannot tell hosts apart is not trusted to have answered for it.
@@ -439,15 +465,26 @@ export async function scanAgents(
 
 	agents.sort((a, b) => compareAgentEntries(a, b, currentSessionId));
 
+	const blockLabels = new Map<string, string>();
+	for (const candidate of orderedCandidates) {
+		if (candidate.block.label) {
+			blockLabels.set(candidate.block.blockId, candidate.block.label);
+		}
+	}
+
 	return {
 		ok: true,
 		scope,
 		stateFilter,
 		agents,
+		...(blockLabels.size > 0 ? { blockLabels } : {}),
 		scannedBlocks: toScan.length,
 		truncated,
 		skippedBlocks,
 		warnings,
+		...(failedProbes > 0 ? { failedProbes } : {}),
+		...(unverifiedBlockIds.size > 0 ? { unverifiedBlockIds } : {}),
+		...(failedSessionIds.size > 0 ? { failedSessionIds } : {}),
 	};
 }
 

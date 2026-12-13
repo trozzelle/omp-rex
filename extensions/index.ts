@@ -410,6 +410,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		function onRegistryChanged(): void {
 			persistPanes();
 			watcher.sync();
+			ambientRadar?.syncTracked();
 			refreshStatusBar();
 		}
 
@@ -742,6 +743,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					rexBlock,
 					ownerPid,
 					watcherStatus: () => watcher.status(),
+					ambientRadarMode: () => ambientRadar?.mode(),
 					resolveSessionId,
 					getSessionClients: (sessionId) => clientCache.refresh(sessionId, shutdownAbort.signal),
 					signal: commandAbort.signal,

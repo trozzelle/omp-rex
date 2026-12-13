@@ -4181,14 +4181,39 @@ describe("omp-rex Phase 6 lifecycle bridges and ambient radar", () => {
 		expect(toasts[0]!.message).toContain("claude");
 		expect(toasts[0]!.message).toContain("/rex focus sib999");
 
-		// Trigger scheduled poll -> deduplicated, no second toast
-		expect(timers).toHaveLength(1);
-		timers[0]!.fn();
+		// Event-driven mode opens rex events -s session:s1 --json with zero polling timers
+		expect(timers).toHaveLength(0);
+		const ambientStream = proc.eventStreams.find(
+			(s) => s.args.includes("events") && s.args.includes("session:s1"),
+		);
+		expect(ambientStream).toBeDefined();
+
+		// Duplicate blocked event on live stream -> deduplicated, no second toast
+		ambientStream!.emitLine(
+			blockEventLine("block:01a2-sib999", "program_status_changed", {
+				id: "",
+				record: {
+					state: "blocked",
+					app: "claude",
+					title: "Confirm deploy",
+					updated_at: "2026-12-06T01:00:00Z",
+				},
+			}),
+		);
 		await flushAsync();
 		expect(toasts).toHaveLength(1);
 
+		// Watching the sibling pane immediately removes it from ambient otherBlocked via syncTracked
+		await fake.commands.get("rex")!.handler("watch sib999", ctx);
+		await flushAsync();
+		expect(statuses[statuses.length - 1]).not.toContain("other blocked");
+
+		// /rex status reports ambientRadar=session (events)
+		await fake.commands.get("rex")!.handler("status", ctx);
+		expect(toasts.at(-1)?.message).toContain("ambientRadar=session (events)");
+
 		await fake.handlers.get("session_shutdown")?.({}, ctx);
-		expect(timers[timers.length - 1]!.cleared).toBe(true);
+		expect(ambientStream!.killed).toBe(true);
 		expect(statuses[statuses.length - 1]).toBeUndefined();
 	});
 
@@ -4396,5 +4421,126 @@ describe("omp-rex Phase 8 remote /rex watch integration", () => {
 		expect(notices.at(-1)?.message).toContain("Stopped watching");
 
 		await fake.handlers.get("session_shutdown")?.({}, ctx);
+	});
+});
+
+describe("omp-rex Phase 9 server-wide event-driven ambient radar", () => {
+	test("ambientRadar='server' streams rex events --all --json, clears on session_destroyed, and falls back to polling on unknown flag", async () => {
+		const fake = createFakePi();
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:local",
+							block: {
+								block_id: "block:main",
+								label: "main",
+								creator_name: "com.superlogical.terminal",
+								flavor: "terminal",
+								placement: "placed",
+							},
+						}),
+					};
+				}
+				if (args[0] === "session" && args[1] === "inspect") {
+					return { ok: true, stdout: JSON.stringify({ session_id: "session:local", label: "main", window_count: 1 }) };
+				}
+				if (args[0] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ sessions: [] }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks: [] }) };
+				}
+				if (args[0] === "client" && args[1] === "list") {
+					return { ok: true, stdout: JSON.stringify({ clients: [] }) };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		const timers: Array<{ fn: () => void; ms: number; cleared: boolean }> = [];
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, ambientRadar: "server", ambientRadarIntervalMs: 12_000 },
+			env: { REX_BLOCK: "block:main" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+			setAmbientTimer: (fn, ms) => {
+				const handle = { fn, ms, cleared: false };
+				timers.push(handle);
+				return handle as unknown as ReturnType<typeof setTimeout>;
+			},
+			clearAmbientTimer: (handle) => {
+				(handle as unknown as { cleared: boolean }).cleared = true;
+			},
+		})(fake.pi);
+
+		const statuses: Array<string | undefined> = [];
+		const toasts: Array<{ message: string; level?: string }> = [];
+		const ctx: OmpExtensionContext = {
+			hasUI: true,
+			ui: {
+				setStatus: (_k, text) => statuses.push(text),
+				notify: (message, level) => toasts.push({ message, level }),
+			},
+		};
+
+		await fake.handlers.get("session_start")?.({}, ctx);
+		await flushAsync();
+
+		const serverStream = proc.eventStreams.find(
+			(s) => s.args[0] === "events" && s.args.includes("--all"),
+		);
+		expect(serverStream).toBeDefined();
+		expect(timers).toHaveLength(0);
+
+		// Cross-session blocked event arrives live
+		serverStream!.emitLine(
+			JSON.stringify({
+				type: "session_event",
+				payload: {
+					session_id: "session:other",
+					event: {
+						type: "block_event",
+						payload: {
+							block_id: "block:01a2-srv1",
+							creator_name: "com.superlogical.terminal",
+							name: "program_status_changed",
+							payload: {
+								id: "",
+								record: {
+									state: "blocked",
+									app: "codex",
+									title: "Approve migration",
+									updated_at: "2026-12-12T12:00:00Z",
+								},
+							},
+						},
+					},
+				},
+			}),
+		);
+		await flushAsync();
+		expect(statuses.at(-1)).toBe("rex: 1 other blocked!");
+		expect(toasts.some((t) => t.message.includes("Approve migration"))).toBe(true);
+
+		// Destroying that session clears the status immediately
+		serverStream!.emitLine(
+			JSON.stringify({ type: "session_destroyed", payload: { session_id: "session:other" } }),
+		);
+		await flushAsync();
+		expect(statuses.at(-1)).toBeUndefined();
+
+		// If --all fails as unsupported, falls back cleanly to polling at ambientRadarIntervalMs
+		serverStream!.emitClose(2, "Error: unknown flag: --all");
+		await flushAsync();
+		expect(timers.at(-1)?.ms).toBe(12_000);
+
+		await fake.commands.get("rex")!.handler("status", ctx);
+		expect(toasts.at(-1)?.message).toContain("ambientRadar=server (polling)");
+
+		await fake.handlers.get("session_shutdown")?.({}, ctx);
+		expect(timers.at(-1)?.cleared).toBe(true);
 	});
 });

@@ -20,6 +20,7 @@ import type {
 	WatcherStatus,
 } from "./pane-watcher.ts";
 import { formatAgentRadar, listBlocksForSessions, scanAgents } from "./rex-agents.ts";
+import type { AmbientRadarTransportMode } from "./rex-ambient-radar.ts";
 import type { SessionClientSummary } from "./rex-clients.ts";
 import {
 	formatManagedForwardSummary,
@@ -124,6 +125,7 @@ export interface RexCommandDeps {
 	readonly rexBlock: string | null;
 	readonly ownerPid: number;
 	readonly watcherStatus: () => WatcherStatus;
+	readonly ambientRadarMode?: () => AmbientRadarTransportMode | undefined;
 	readonly resolveSessionId: () => Promise<string | null>;
 	readonly onRegistryChanged: () => void;
 	readonly onSessionBlocksListed?: (blocks: readonly RexBlockInfo[]) => void;
@@ -1402,6 +1404,14 @@ async function handleClean(deps: RexCommandDeps): Promise<RexCommandResult> {
 	};
 }
 
+function formatAmbientRadarConfig(
+	scope: OmpRexConfig["ambientRadar"],
+	mode: AmbientRadarTransportMode | undefined,
+): string {
+	if (scope === "off" || !mode || mode === "idle") return scope;
+	return `${scope} (${mode})`;
+}
+
 async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 	const sessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
 	const allPanes = deps.registry.list();
@@ -1433,7 +1443,7 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 		`  Tracked panes: ${ownedCount} owned, ${watchedCount} watched`,
 		...(remotePanes ? [`  Remote panes: ${remotePanes}`] : []),
 		...(managedForwards > 0 ? [`  Managed forwards: ${managedForwards}`] : []),
-		`  Config: sessionContext=${deps.config.sessionContext}, closeOwnedOnExit=${deps.config.closeOwnedOnExit}, defaultPlacement=${deps.config.defaultPlacement}, captureMaxLines=${deps.config.captureMaxLines}, wakeCooldownMs=${deps.config.wakeCooldownMs}, autoRename=${deps.config.autoRename}, statusBar=${deps.config.statusBar}, ambientRadar=${deps.config.ambientRadar}`,
+		`  Config: sessionContext=${deps.config.sessionContext}, closeOwnedOnExit=${deps.config.closeOwnedOnExit}, defaultPlacement=${deps.config.defaultPlacement}, captureMaxLines=${deps.config.captureMaxLines}, wakeCooldownMs=${deps.config.wakeCooldownMs}, autoRename=${deps.config.autoRename}, statusBar=${deps.config.statusBar}, ambientRadar=${formatAmbientRadarConfig(deps.config.ambientRadar, deps.ambientRadarMode?.())}`,
 	];
 
 	if (deps.configWarning) {

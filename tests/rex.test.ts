@@ -16,6 +16,7 @@ import {
 	parseResumeRecords,
 	parseRexConfigCheck,
 	parseSessionEventLine,
+	parseServerEventLine,
 	resolveOmpBinPath,
 	OMP_TRUST_ENV_VARS,
 	resolveOmpSessionsDir,
@@ -2259,5 +2260,135 @@ describe("Rex terminal introspection and control APIs", () => {
 			ok: false,
 			error: "invalid_clipboard_max_bytes",
 		});
+	});
+});
+
+describe("parseServerEventLine and subscribeServerEvents", () => {
+	test("parses server-wide session_destroyed, block_closed, block_created, session_view_changed, and root/child program status events", () => {
+		expect(parseServerEventLine("not json")).toBeNull();
+		expect(parseServerEventLine(JSON.stringify({ payload: {} }))).toBeNull();
+		expect(parseServerEventLine(JSON.stringify({ type: "session_created", payload: { session_id: "session:s1" } }))).toEqual({
+			kind: "other",
+		});
+		expect(
+			parseServerEventLine(
+				JSON.stringify({ type: "session_destroyed", payload: { session_id: "session:s1" } }),
+			),
+		).toEqual({ kind: "session_destroyed", sessionId: "session:s1" });
+
+		expect(
+			parseServerEventLine(
+				JSON.stringify({
+					type: "session_event",
+					payload: {
+						session_id: "session:s2",
+						event: { type: "block_closed", payload: { block_id: "block:b2" } },
+					},
+				}),
+			),
+		).toEqual({ kind: "block_closed", sessionId: "session:s2", blockId: "block:b2" });
+
+		expect(
+			parseServerEventLine(
+				JSON.stringify({
+					type: "session_event",
+					payload: {
+						session_id: "session:s2",
+						event: { type: "block_created", payload: { block_id: "block:b3" } },
+					},
+				}),
+			),
+		).toEqual({ kind: "block_created", sessionId: "session:s2", blockId: "block:b3" });
+
+		expect(
+			parseServerEventLine(
+				JSON.stringify({
+					type: "session_event",
+					payload: {
+						session_id: "session:s2",
+						event: { type: "session_view_changed", payload: { revision: 42 } },
+					},
+				}),
+			),
+		).toEqual({ kind: "session_view_changed", sessionId: "session:s2", revision: 42 });
+		expect(
+			parseServerEventLine(
+				JSON.stringify({
+					type: "session_event",
+					payload: {
+						session_id: "session:s2",
+						event: {
+							type: "block_event",
+							payload: {
+								block_id: "block:b2",
+								creator_name: "com.superlogical.terminal",
+								name: "program_status_changed",
+								payload: {
+									id: "child-1",
+									record: {
+										id: "child-1",
+										state: "blocked",
+										title: "Approve migration",
+									},
+								},
+							},
+						},
+					},
+				}),
+			),
+		).toEqual({
+			kind: "program_status_changed",
+			sessionId: "session:s2",
+			blockId: "block:b2",
+			recordId: "child-1",
+			root: false,
+			status: { id: "child-1", state: "blocked", title: "Approve migration" },
+		});
+
+		expect(
+			parseServerEventLine(
+				JSON.stringify({
+					type: "session_event",
+					payload: {
+						session_id: "session:s2",
+						event: {
+							type: "block_event",
+							payload: {
+								block_id: "block:b2",
+								creator_name: "com.superlogical.terminal",
+								name: "program_status_removed",
+								payload: { ids: ["", "child-1", 42] },
+							},
+						},
+					},
+				}),
+			),
+		).toEqual({
+			kind: "program_status_removed",
+			sessionId: "session:s2",
+			blockId: "block:b2",
+			ids: ["", "child-1"],
+			root: true,
+		});
+	});
+
+	test("subscribeServerEvents spawns rex events --all --json with optional host scope", () => {
+		const proc = createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout: "{}" }) });
+		const client = createRexClient({ processPort: proc });
+
+		const local = client.subscribeServerEvents();
+		expect(proc.eventStreams[0]?.args).toEqual(["events", "--all", "--json"]);
+		local.kill();
+
+		const remote = client.subscribeServerEvents({ server: "studio" });
+		expect(proc.eventStreams[1]?.args).toEqual(["-S", "studio", "events", "--all", "--json"]);
+		remote.kill();
+
+		let badErr: string | undefined;
+		const bad = client.subscribeServerEvents({ server: "-bad" });
+		bad.onClose((_code, err) => {
+			badErr = err;
+		});
+		expect(badErr).toBe("invalid_rex_host");
 	});
 });

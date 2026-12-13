@@ -107,7 +107,7 @@ The live `omp-rex` indicator (`formatRexStatusBar` in `src/rex-ui.ts`) set throu
 _Avoid_: Footer, HUD
 
 **Ambient Agent Radar**:
-The opt-in background scanner (`createAmbientRadar` in `src/rex-ambient-radar.ts`, configured via `ambientRadar: "off" | "session" | "server"` and `ambientRadarIntervalMs`) that periodically runs **Agent Radar** on untracked local panes (never overlapping in-flight scans, aborted on session switch and shutdown), surfaces other blocked or errored agents in the **Status Bar**, and fires one deduplicated warning toast per newly blocked agent with a `/rex focus` hint.
+The opt-in background monitor (`createAmbientRadar` in `src/rex-ambient-radar.ts`, configured via `ambientRadar: "off" | "session" | "server"` and `ambientRadarIntervalMs`) that streams live Rex events (`rex events -s <session> --json` for `"session"`, `rex events --all --json` for `"server"`) with a single baseline **Agent Radar** hydration (buffering live events arriving during hydration and retrying failed baseline scans with backoff), reacts immediately to root/child OSC 7501 status updates, refreshes labels/new blocks on `session_view_changed` and `block_created`, clears closed state on `block_closed` and `session_destroyed`, syncs in memory when panes are watched or unwatched, reconnects with exponential backoff, and falls back automatically to polling at `ambientRadarIntervalMs` if event streaming is unavailable. It surfaces other blocked or errored agents in the **Status Bar** and fires one deduplicated warning toast per newly blocked agent with a `/rex focus` hint.
 _Avoid_: Always-on poller, background daemon
 
 **OMP Lifecycle Bridges**:
