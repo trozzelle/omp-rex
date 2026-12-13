@@ -471,6 +471,33 @@ export type RexSessionEvent =
 	| { readonly kind: "clients_changed" }
 	| { readonly kind: "other" };
 
+export type RexServerEvent =
+	| { readonly kind: "session_destroyed"; readonly sessionId: string }
+	| { readonly kind: "block_closed"; readonly sessionId?: string; readonly blockId: string }
+	| { readonly kind: "block_created"; readonly sessionId?: string; readonly blockId: string }
+	| {
+			readonly kind: "session_view_changed";
+			readonly sessionId?: string;
+			readonly revision?: number;
+	  }
+	| {
+			readonly kind: "program_status_changed";
+			readonly sessionId?: string;
+			readonly blockId: string;
+			/** Empty string for the root record, or the child record's `id`. */
+			readonly recordId: string;
+			readonly root: boolean;
+			readonly status: RexProgramStatus | null;
+	  }
+	| {
+			readonly kind: "program_status_removed";
+			readonly sessionId?: string;
+			readonly blockId: string;
+			readonly ids: readonly string[];
+			readonly root: boolean;
+	  }
+	| { readonly kind: "other"; readonly sessionId?: string };
+
 export interface RexEventStreamHandle {
 	onLine(cb: (line: string) => void): void;
 	onClose(cb: (code: number | null, error?: string) => void): void;
@@ -1695,6 +1722,102 @@ export function parseSessionEventLine(line: string): RexSessionEvent | null {
 			return { kind: "other" };
 	}
 }
+
+export function parseServerEventLine(line: string): RexServerEvent | null {
+	const outer = parseJsonObject(line);
+	if (!outer || typeof outer.type !== "string") return null;
+
+	if (outer.type === "session_destroyed") {
+		const payload = asRecord(outer.payload);
+		const sessionId =
+			typeof payload?.session_id === "string" && payload.session_id.length > 0
+				? payload.session_id
+				: null;
+		return sessionId ? { kind: "session_destroyed", sessionId } : { kind: "other" };
+	}
+
+	if (outer.type !== "session_event") {
+		return { kind: "other" };
+	}
+
+	const sessionPayload = asRecord(outer.payload);
+	const sessionId =
+		typeof sessionPayload?.session_id === "string" && sessionPayload.session_id.length > 0
+			? sessionPayload.session_id
+			: undefined;
+	const innerRec = asRecord(sessionPayload?.event);
+	if (!innerRec) return null;
+
+	const sessionField = sessionId !== undefined ? { sessionId } : {};
+
+	if (innerRec.type === "block_closed") {
+		const payload = asRecord(innerRec.payload);
+		const blockId =
+			typeof payload?.block_id === "string" && payload.block_id.length > 0 ? payload.block_id : null;
+		return blockId ? { kind: "block_closed", ...sessionField, blockId } : { kind: "other", ...sessionField };
+	}
+
+	if (innerRec.type === "block_created") {
+		const payload = asRecord(innerRec.payload);
+		const blockId =
+			typeof payload?.block_id === "string" && payload.block_id.length > 0 ? payload.block_id : null;
+		return blockId
+			? { kind: "block_created", ...sessionField, blockId }
+			: { kind: "other", ...sessionField };
+	}
+
+	if (innerRec.type === "session_view_changed") {
+		const payload = asRecord(innerRec.payload);
+		const revision =
+			typeof payload?.revision === "number" &&
+			Number.isInteger(payload.revision) &&
+			payload.revision >= 0
+				? payload.revision
+				: undefined;
+		return {
+			kind: "session_view_changed",
+			...sessionField,
+			...(revision !== undefined ? { revision } : {}),
+		};
+	}
+
+	if (innerRec.type !== "block_event") return { kind: "other", ...sessionField };
+	const ev = asRecord(innerRec.payload);
+	if (!ev || ev.creator_name !== REX_TERMINAL_CREATOR) return { kind: "other", ...sessionField };
+	const blockId = typeof ev.block_id === "string" && ev.block_id.length > 0 ? ev.block_id : null;
+	const name = typeof ev.name === "string" ? ev.name : null;
+	if (!blockId || !name) return { kind: "other", ...sessionField };
+
+	const payload = asRecord(ev.payload) ?? {};
+	if (name === "program_status_changed") {
+		const status = parseProgramStatus(payload.record);
+		const rawId = typeof payload.id === "string" ? payload.id : "";
+		const recordId = rawId.length > 0 ? rawId : (status?.id ?? "");
+		return {
+			kind: "program_status_changed",
+			...sessionField,
+			blockId,
+			recordId,
+			root: recordId.length === 0,
+			status,
+		};
+	}
+
+	if (name === "program_status_removed") {
+		const ids = Array.isArray(payload.ids)
+			? payload.ids.filter((id): id is string => typeof id === "string")
+			: [];
+		return {
+			kind: "program_status_removed",
+			...sessionField,
+			blockId,
+			ids,
+			root: ids.includes(""),
+		};
+	}
+
+	return { kind: "other", ...sessionField };
+}
 function splitDirectionForPlacement(
 	placement: Exclude<PaneSpawnPlacement, "window" | "float">,
 ): string {
@@ -1895,6 +2018,7 @@ export interface RexClient {
 		scope?: RexServerScope,
 	): Promise<RexBlockClipboardResult>;
 	subscribeSessionEvents(sessionId: string, scope?: RexServerScope): RexEventStreamHandle;
+	subscribeServerEvents(scope?: RexServerScope): RexEventStreamHandle;
 	listHosts(signal?: AbortSignal): Promise<RexHostListResult>;
 	checkHosts(labels?: readonly string[], signal?: AbortSignal): Promise<RexHostCheckResult>;
 	createSession(
@@ -2727,6 +2851,12 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				return createFailedEventStream("invalid_rex_session");
 			}
 			const scoped = withServerArgs(["events", "-s", sessionId, "--json"], scope?.server);
+			if (!scoped.ok) return createFailedEventStream(scoped.error);
+			return spawnEventStream(scoped.args);
+		},
+
+		subscribeServerEvents(scope?: RexServerScope): RexEventStreamHandle {
+			const scoped = withServerArgs(["events", "--all", "--json"], scope?.server);
 			if (!scoped.ok) return createFailedEventStream(scoped.error);
 			return spawnEventStream(scoped.args);
 		},

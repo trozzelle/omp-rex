@@ -118,6 +118,8 @@ export type ScanAgentsResult =
 			readonly scope: AgentRadarScope;
 			readonly stateFilter: AgentRadarStateFilter;
 			readonly agents: readonly AgentRadarEntry[];
+			/** Labels for all terminal blocks observed in the scanned scope (including idle blocks). */
+			readonly blockLabels?: ReadonlyMap<string, string>;
 			readonly scannedBlocks: number;
 			readonly truncated: boolean;
 			readonly skippedBlocks: number;
@@ -205,8 +207,18 @@ function compareAgentEntries(
 	return a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0;
 }
 
+/** Returns the highest-urgency normalized state across one or more OSC 7501 status records. */
+export function effectiveProgramState(records: readonly RexProgramStatus[]): NormalizedProgramState {
+	let state: NormalizedProgramState = "unknown";
+	for (const r of records) {
+		const s = normalizeProgramState(r.state);
+		if (STATE_RANK[s] < STATE_RANK[state]) state = s;
+	}
+	return state;
+}
+
 /** The record with the lowest state rank; ties go to the newest valid `updatedAt`, then the earliest. */
-function mostUrgentRecord(records: readonly RexProgramStatus[]): RexProgramStatus {
+export function mostUrgentRecord(records: readonly RexProgramStatus[]): RexProgramStatus {
 	let best = records[0]!;
 	let bestRank = STATE_RANK[normalizeProgramState(best.state)];
 	let bestTs = parseTimestampMs(best.updatedAt);
@@ -398,11 +410,7 @@ export async function scanAgents(
 		) {
 			continue;
 		}
-		let state: NormalizedProgramState = "unknown";
-		for (const r of allRecords) {
-			const s = normalizeProgramState(r.state);
-			if (STATE_RANK[s] < STATE_RANK[state]) state = s;
-		}
+		const state = effectiveProgramState(allRecords);
 		const { candidate } = item;
 		// Block ids are only unique within one server: a tracked pane counts only on its own host. The registry is
 		// asked for that host's pane, and a registry that cannot tell hosts apart is not trusted to have answered for it.
@@ -439,11 +447,19 @@ export async function scanAgents(
 
 	agents.sort((a, b) => compareAgentEntries(a, b, currentSessionId));
 
+	const blockLabels = new Map<string, string>();
+	for (const candidate of orderedCandidates) {
+		if (candidate.block.label) {
+			blockLabels.set(candidate.block.blockId, candidate.block.label);
+		}
+	}
+
 	return {
 		ok: true,
 		scope,
 		stateFilter,
 		agents,
+		...(blockLabels.size > 0 ? { blockLabels } : {}),
 		scannedBlocks: toScan.length,
 		truncated,
 		skippedBlocks,

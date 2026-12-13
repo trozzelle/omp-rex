@@ -209,7 +209,7 @@ After installing `omp-rex`, run `/rex doctor` to inspect your Rex integration or
 - **Subagent isolation:** Hooks ignore subagent contexts (`ctx.agent.kind === "sub"`), so subagents running inside the same `REX_BLOCK` never overwrite the parent session's status bar, pane label, unread event queue, or watcher lifecycle.
 - **`/goal` auto-rename (`goal_updated`):** When `autoRename` is `"block"` or `"session"` and a `/goal` is active, `omp-rex` renames the Rex pane or session to `goal: <objective>`, restoring OMP's session name once the goal finishes or clears.
 - **Subagent spawn awareness (`before_subagent_spawn`):** Strictly non-blocking. When one or more tracked Rex panes are in OSC 7501 `blocked` state, returns a concise note naming up to three blocked panes and their `/rex focus <id>` commands; otherwise stays silent.
-- **Opt-in Ambient Agent Radar (`ambientRadar`):** Disabled by default (`"off"`). Set `"ambientRadar": "session"` or `"server"` in `~/.omp/agent/omp-rex/config.json` to periodically scan untracked local panes (never overlapping in-flight scans; aborted on session switch and shutdown), surface other blocked/errored agents in the status bar (`rex: 1 other blocked!`), and raise one deduplicated warning toast per newly blocked agent.
+- **Opt-in Ambient Agent Radar (`ambientRadar`):** Disabled by default (`"off"`). Set `"ambientRadar": "session"` or `"server"` in `~/.omp/agent/omp-rex/config.json` to follow untracked local panes over a live Rex event stream (`rex events -s <session> --json` or `rex events --all --json`) with a single baseline scan on connect/reconnect, zero periodic polling while connected, automatic fallback to polling at `ambientRadarIntervalMs` if streaming is unsupported or drops repeatedly, immediate status bar updates (`rex: 1 other blocked!`), and one deduplicated warning toast per newly blocked agent.
 
 ## Rex Command Palette Actions (`/rex lua`)
 
@@ -285,8 +285,8 @@ Optional config at `~/.omp/agent/omp-rex/config.json` (or `$PI_CODING_AGENT_DIR/
 | `wakeCooldownMs` | `3000` | Per-pane minimum interval in ms between opt-in failure wake messages (clamped `0..300000`). |
 | `autoRename` | `"block"` | Syncs OMP's session title (or active `/goal` objective as `goal: <objective>`) to Rex: `"block"` renames only this OMP pane (`rex block rename`), `"session"` renames the Rex session (`rex session rename`), and `"off"` disables auto-renaming. |
 | `statusBar` | `true` | Shows the live `rex: N panes` indicator in OMP's status line while at least one pane is tracked (or while `ambientRadar` sees blocked/errored agents); set to `false` to hide it. |
-| `ambientRadar` | `"off"` | Optional background Agent Radar for untracked local panes: `"off"`, `"session"`, or `"server"`. Surfaces other blocked/errored agents in the status bar and fires one deduplicated warning toast per newly blocked agent. |
-| `ambientRadarIntervalMs` | `30000` | Poll interval in ms when `ambientRadar` is enabled (clamped `10000..300000`). |
+| `ambientRadar` | `"off"` | Optional background Agent Radar for untracked local panes: `"off"`, `"session"`, or `"server"`. Streams live Rex events (`-s <session>` or `--all`) with automatic polling fallback, surfaces other blocked/errored agents in the status bar, and fires one deduplicated warning toast per newly blocked agent. |
+| `ambientRadarIntervalMs` | `30000` | Fallback poll interval in ms when `ambientRadar` event streaming is unavailable (clamped `10000..300000`). |
 
 ## Development
 
