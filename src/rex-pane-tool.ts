@@ -2228,6 +2228,8 @@ async function handleWorker(
 					});
 					if (!rolled.ok) {
 						worktreeNote = ` Worktree ${display(createdWorktree.path, MAX_CWD_DISPLAY_CHARS)} (branch ${createdWorktree.branch}) was retained (${display(rolled.error)}).`;
+					} else if (!rolled.branchDeleted) {
+						worktreeNote = ` Worktree was rolled back, but branch ${createdWorktree.branch} could not be deleted.`;
 					}
 				} catch (err) {
 					const msg = err instanceof Error ? err.message : String(err);

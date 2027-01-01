@@ -16,6 +16,9 @@ const MAX_ERROR_CHARS = 240;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/;
 const VALID_WORKTREE_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const CREATE_LOCK_FILENAME = ".create.lock";
+const CREATE_LOCK_RETRY_MS = 50;
+const CREATE_LOCK_WAIT_MS = 10_000;
+const STALE_EMPTY_LOCK_MS = CREATE_GIT_TIMEOUT_MS + 5_000;
 const LEASES_DIR_NAME = ".leases";
 
 /** Repository-local Git environment overrides stripped so subprocesses always respect explicit `cwd`. */
@@ -212,10 +215,6 @@ function tryRealpath(p: string): string | null {
 	} catch {
 		return null;
 	}
-}
-
-function resolveCanonicalOrThrow(p: string): string {
-	return fs.realpathSync(p);
 }
 
 export function resolveManagedWorktreesRoot(repoRoot: string, opts?: ManagedWorktreePaths): string {
@@ -438,32 +437,129 @@ function ensureSafeManagedRoot(
 	return { ok: true, identity: verified.identity };
 }
 
-function acquireCreateLock(
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+	if (signal?.aborted) return Promise.resolve(false);
+	return new Promise((resolve) => {
+		const onAbort = (): void => {
+			clearTimeout(timer);
+			resolve(false);
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve(true);
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+function tryReclaimStaleCreateLock(
+	managedRoot: string,
+	expectedRoot: DirIdentity,
+	lockPath: string,
+	opts?: ManagedWorktreePaths,
+): { readonly action: "retry" | "wait" } | { readonly action: "error"; readonly error: string } {
+	let st: fs.Stats;
+	try {
+		st = fs.lstatSync(lockPath);
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code === "ENOENT") return { action: "retry" };
+		return {
+			action: "error",
+			error: `Failed to inspect worktree creation lock: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+		};
+	}
+	if (st.isSymbolicLink() || !st.isFile()) {
+		return {
+			action: "error",
+			error: "Refusing to use symlinked or non-file worktree creation lock.",
+		};
+	}
+
+	let stale = false;
+	if (st.size > 0 && st.size <= 64) {
+		try {
+			const content = fs.readFileSync(lockPath, "utf8").trim();
+			const pid = /^\d+$/.test(content) ? Number.parseInt(content, 10) : NaN;
+			if (Number.isInteger(pid) && pid > 0) {
+				if (!isProcessAlive(pid)) stale = true;
+			} else if (Date.now() - st.mtimeMs > STALE_EMPTY_LOCK_MS) {
+				stale = true;
+			}
+		} catch (err) {
+			const code = err instanceof Error && "code" in err ? err.code : undefined;
+			if (code === "ENOENT") return { action: "retry" };
+		}
+	} else if (Date.now() - st.mtimeMs > STALE_EMPTY_LOCK_MS) {
+		stale = true;
+	}
+
+	if (!stale) return { action: "wait" };
+
+	if (verifyManagedRootIdentity(managedRoot, expectedRoot, opts) !== undefined) {
+		return { action: "error", error: "Managed worktrees directory changed while inspecting creation lock." };
+	}
+	try {
+		const recheck = fs.lstatSync(lockPath);
+		if (
+			!recheck.isSymbolicLink() &&
+			recheck.isFile() &&
+			recheck.dev === st.dev &&
+			recheck.ino === st.ino
+		) {
+			fs.unlinkSync(lockPath);
+		}
+	} catch {
+		// Another process may have already removed or replaced it; re-try O_EXCL next.
+	}
+	return { action: "retry" };
+}
+
+async function acquireCreateLock(
 	managedRoot: string,
 	expectedRoot: DirIdentity,
 	opts?: ManagedWorktreePaths,
-): { readonly ok: true; readonly release: () => void } | { readonly ok: false; readonly error: string } {
-	const rootErr = verifyManagedRootIdentity(managedRoot, expectedRoot, opts);
-	if (rootErr) return { ok: false, error: rootErr };
-
+	signal?: AbortSignal,
+): Promise<{ readonly ok: true; readonly release: () => void } | { readonly ok: false; readonly error: string }> {
 	const lockPath = path.join(expectedRoot.realPath, CREATE_LOCK_FILENAME);
 	const flags =
 		fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
-	let fd: number;
-	try {
-		fd = fs.openSync(lockPath, flags, 0o600);
-	} catch (err) {
-		const code = err instanceof Error && "code" in err ? err.code : undefined;
-		if (code === "EEXIST") {
-			return {
-				ok: false,
-				error: "Another worker worktree creation is already in progress for this repository; retry shortly.",
-			};
+	const deadline = Date.now() + CREATE_LOCK_WAIT_MS;
+	let reclaimedAttempts = 0;
+
+	let fd: number | undefined;
+	while (fd === undefined) {
+		if (signal?.aborted) return { ok: false, error: "aborted" };
+		const rootErr = verifyManagedRootIdentity(managedRoot, expectedRoot, opts);
+		if (rootErr) return { ok: false, error: rootErr };
+
+		try {
+			fd = fs.openSync(lockPath, flags, 0o600);
+		} catch (err) {
+			const code = err instanceof Error && "code" in err ? err.code : undefined;
+			if (code !== "EEXIST") {
+				return {
+					ok: false,
+					error: `Failed to acquire worktree creation lock: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+				};
+			}
+			const check = tryReclaimStaleCreateLock(managedRoot, expectedRoot, lockPath, opts);
+			if (check.action === "error") {
+				return { ok: false, error: check.error };
+			}
+			if (check.action === "retry" && reclaimedAttempts < 4) {
+				reclaimedAttempts++;
+				continue;
+			}
+			if (Date.now() >= deadline) {
+				return {
+					ok: false,
+					error: "Another worker worktree creation is already in progress for this repository; retry shortly.",
+				};
+			}
+			const slept = await sleepAbortable(CREATE_LOCK_RETRY_MS, signal);
+			if (!slept) return { ok: false, error: "aborted" };
 		}
-		return {
-			ok: false,
-			error: `Failed to acquire worktree creation lock: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
-		};
 	}
 
 	let lockIdentity: { readonly dev: number; readonly ino: number } | null = null;
@@ -703,7 +799,7 @@ export async function createWorkerWorktree(
 	if (!ensured.ok) return ensured;
 	const rootIdentity = ensured.identity;
 
-	const lock = acquireCreateLock(managedRoot, rootIdentity, options);
+	const lock = await acquireCreateLock(managedRoot, rootIdentity, options, options.signal);
 	if (!lock.ok) return lock;
 
 	try {
@@ -865,8 +961,11 @@ export async function rollbackWorkerWorktree(
 			DEFAULT_GIT_TIMEOUT_MS,
 		);
 		if (branchRef.ok && stripTrailingLineBreak(branchRef.stdout).trim() === worktree.baseCommit) {
+			// `-D` is safe here because we just removed the newly created checkout (or confirmed it never existed)
+			// and verified the branch ref still points to `baseCommit` (which may belong to a linked worktree or
+			// non-HEAD `worktreeBase` not merged into `repoRoot` HEAD). Git still refuses if checked out elsewhere.
 			const delRes = await git.exec(
-				["branch", "-d", "--", worktree.branch],
+				["branch", "-D", "--", worktree.branch],
 				worktree.repoRoot,
 				DEFAULT_GIT_TIMEOUT_MS,
 			);
@@ -1010,10 +1109,10 @@ async function detectPopulatedSubmodules(
 	git: GitProcessPort,
 	wtPath: string,
 	signal?: AbortSignal,
-): Promise<boolean> {
-	// `git ls-files --stage` lists gitlink entries with mode 160000; check if any submodule dir is populated.
+): Promise<"populated" | "none" | "unknown"> {
+	// `git ls-files --stage` lists gitlink entries with mode 160000; fail closed on Git or non-ENOENT fs errors.
 	const staged = await git.exec(["ls-files", "--stage", "-z"], wtPath, DEFAULT_GIT_TIMEOUT_MS, signal);
-	if (!staged.ok) return false;
+	if (!staged.ok) return signal?.aborted ? "none" : "unknown";
 	for (const rec of staged.stdout.split("\0")) {
 		if (!rec.startsWith("160000 ")) continue;
 		const tabIdx = rec.indexOf("\t");
@@ -1023,12 +1122,18 @@ async function detectPopulatedSubmodules(
 		const subPath = path.join(wtPath, subRel);
 		try {
 			const entries = fs.readdirSync(subPath);
-			if (entries.length > 0) return true;
-		} catch {
-			// Submodule directory missing or unreadable.
+			if (entries.length > 0) return "populated";
+		} catch (err) {
+			const code = err instanceof Error && "code" in err ? err.code : undefined;
+			if (code !== "ENOENT") return "unknown";
 		}
 	}
-	return false;
+	return "none";
+}
+
+interface BaselineHead {
+	readonly sha: string;
+	readonly cwd: string;
 }
 
 async function resolveBaselineHeadCommit(
@@ -1036,11 +1141,11 @@ async function resolveBaselineHeadCommit(
 	cwd: string,
 	repoRoot: string,
 	signal?: AbortSignal,
-): Promise<string | null> {
+): Promise<BaselineHead | null> {
 	const fromCwd = await git.exec(["rev-parse", "--verify", "HEAD^{commit}"], cwd, DEFAULT_GIT_TIMEOUT_MS, signal);
 	if (fromCwd.ok) {
 		const sha = stripTrailingLineBreak(fromCwd.stdout).trim();
-		if (/^[0-9a-f]{40,64}$/i.test(sha)) return sha;
+		if (/^[0-9a-f]{40,64}$/i.test(sha)) return { sha, cwd };
 	}
 	if (cwd !== repoRoot) {
 		const fromRoot = await git.exec(
@@ -1051,7 +1156,7 @@ async function resolveBaselineHeadCommit(
 		);
 		if (fromRoot.ok) {
 			const sha = stripTrailingLineBreak(fromRoot.stdout).trim();
-			if (/^[0-9a-f]{40,64}$/i.test(sha)) return sha;
+			if (/^[0-9a-f]{40,64}$/i.test(sha)) return { sha, cwd: repoRoot };
 		}
 	}
 	return null;
@@ -1135,9 +1240,12 @@ async function probeSingleManagedWorktree(
 		}
 	}
 
-	const hasSubmodules = await detectPopulatedSubmodules(git, wtPath, signal);
-	if (hasSubmodules) {
+	const submoduleState = await detectPopulatedSubmodules(git, wtPath, signal);
+	const hasSubmodules = submoduleState === "populated";
+	if (submoduleState === "populated") {
 		protectedReasons.push("contains populated submodule(s)");
+	} else if (submoduleState === "unknown") {
+		protectedReasons.push("submodule check failed");
 	}
 
 	let unmergedCommits: number | null = null;
@@ -1224,7 +1332,7 @@ export async function listManagedWorktrees(
 		};
 	}
 
-	const baselineHead = await resolveBaselineHeadCommit(git, options.cwd, repo.repoRoot, options.signal);
+	const baseline = await resolveBaselineHeadCommit(git, options.cwd, repo.repoRoot, options.signal);
 	if (options.signal?.aborted) return { ok: false, error: "aborted" };
 
 	const callerCwdReal = tryRealpath(options.cwd);
@@ -1240,7 +1348,7 @@ export async function listManagedWorktrees(
 				entry,
 				repo.repoRoot,
 				rootIdentity.realPath,
-				baselineHead,
+				baseline?.sha ?? null,
 				callerCwdReal,
 				trackedPanes,
 				options.signal,
@@ -1302,7 +1410,10 @@ async function revalidateManagedWorktreeNow(
 	rootIdentity: DirIdentity,
 	wtPath: string,
 	options: ListManagedWorktreesOptions,
-): Promise<{ readonly ok: true; readonly worktree: ManagedWorktreeStatus } | { readonly ok: false; readonly error: string }> {
+): Promise<
+	| { readonly ok: true; readonly worktree: ManagedWorktreeStatus; readonly baselineCwd: string }
+	| { readonly ok: false; readonly error: string }
+> {
 	const rootErr = verifyManagedRootIdentity(managedRoot, rootIdentity, options);
 	if (rootErr) return { ok: false, error: rootErr };
 
@@ -1323,7 +1434,7 @@ async function revalidateManagedWorktreeNow(
 	if (!rawEntry) {
 		return { ok: false, error: "Worktree no longer exists or changed path before removal." };
 	}
-	const baselineHead = await resolveBaselineHeadCommit(git, options.cwd, repoRoot, options.signal);
+	const baseline = await resolveBaselineHeadCommit(git, options.cwd, repoRoot, options.signal);
 	if (options.signal?.aborted) return { ok: false, error: "aborted" };
 	const callerCwdReal = tryRealpath(options.cwd);
 	const livePanes = options.getTrackedPanes?.() ?? options.trackedPanes ?? [];
@@ -1332,7 +1443,7 @@ async function revalidateManagedWorktreeNow(
 		rawEntry,
 		repoRoot,
 		rootIdentity.realPath,
-		baselineHead,
+		baseline?.sha ?? null,
 		callerCwdReal,
 		livePanes,
 		options.signal,
@@ -1340,7 +1451,7 @@ async function revalidateManagedWorktreeNow(
 	if (!fresh) {
 		return { ok: false, error: "Worktree failed managed-root ownership revalidation." };
 	}
-	return { ok: true, worktree: fresh };
+	return { ok: true, worktree: fresh, baselineCwd: baseline?.cwd ?? repoRoot };
 }
 
 export interface RemoveManagedWorktreeOptions extends ListManagedWorktreesOptions {
@@ -1458,7 +1569,7 @@ export async function removeManagedWorktree(
 			const branchFlag = options.force ? "-D" : "-d";
 			const deleted = await git.exec(
 				["branch", branchFlag, "--", wt.branch],
-				listed.repoRoot,
+				freshRes.baselineCwd,
 				DEFAULT_GIT_TIMEOUT_MS,
 				options.signal,
 			);
@@ -1559,7 +1670,7 @@ export async function pruneManagedWorktrees(
 			if (refNow.ok && stripTrailingLineBreak(refNow.stdout).trim() === wt.headCommit) {
 				const brRes = await git.exec(
 					["branch", "-d", "--", wt.branch],
-					listed.repoRoot,
+					freshRes.baselineCwd,
 					DEFAULT_GIT_TIMEOUT_MS,
 					options.signal,
 				);

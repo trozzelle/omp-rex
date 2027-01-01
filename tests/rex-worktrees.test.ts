@@ -524,7 +524,7 @@ describe("rex-worktrees real Git integration", () => {
 		expect(fs.existsSync(untrackedRes.worktree.path)).toBe(true);
 	});
 
-	test("branches from sourceCwd HEAD when invoked inside a linked feature worktree", async () => {
+	test("branches, rolls back, removes, and prunes cleanly from a linked feature worktree and non-HEAD worktreeBase", async () => {
 		const repo = initGitRepo();
 		const homeDir = mkTmpDir("omp-rex-home-linked-");
 		const env: NodeJS.ProcessEnv = {};
@@ -541,6 +541,7 @@ describe("rex-worktrees real Git integration", () => {
 		execFileSync("git", ["commit", "-m", "feat commit"], { cwd: featureWt, stdio: "ignore" });
 		const featHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: featureWt, encoding: "utf8" }).trim();
 
+		// 1. Branching from linked worktree + clean remove deletes branch against featureWt baseline
 		const created = await createWorkerWorktree(git, {
 			sourceCwd: featureWt,
 			worktree: "child-task",
@@ -551,5 +552,96 @@ describe("rex-worktrees real Git integration", () => {
 		if (!created.ok) return;
 		expect(created.worktree.baseCommit).toBe(featHead);
 		expect(fs.existsSync(path.join(created.worktree.path, "feature-only.txt"))).toBe(true);
+
+		const removed = await removeManagedWorktree(git, {
+			cwd: featureWt,
+			target: "child-task",
+			homeDir,
+			env,
+		});
+		expect(removed.ok).toBe(true);
+		if (!removed.ok) return;
+		expect(removed.branchDeleted).toBe(true);
+		expect(removed.warning).toBeUndefined();
+		expect(
+			execFileSync("git", ["branch", "--list", "omp-rex/child-task"], { cwd: repo, encoding: "utf8" }).trim(),
+		).toBe("");
+
+		// 2. Prune from linked feature worktree deletes both checkout and branch without warning
+		const pruneTarget = await createWorkerWorktree(git, {
+			sourceCwd: featureWt,
+			worktree: "prune-child",
+			homeDir,
+			env,
+		});
+		expect(pruneTarget.ok).toBe(true);
+		const pruned = await pruneManagedWorktrees(git, { cwd: featureWt, homeDir, env });
+		expect(pruned.ok).toBe(true);
+		if (!pruned.ok) return;
+		expect(pruned.removed.map((w) => w.slug)).toEqual(["prune-child"]);
+		expect(pruned.warnings).toEqual([]);
+		expect(
+			execFileSync("git", ["branch", "--list", "omp-rex/prune-child"], { cwd: repo, encoding: "utf8" }).trim(),
+		).toBe("");
+
+		// 3. Rollback from primary repo with unmerged worktreeBase deletes both checkout and branch
+		const fromUnmergedBase = await createWorkerWorktree(git, {
+			sourceCwd: repo,
+			worktree: "rb-unmerged-base",
+			baseRef: "feature-branch",
+			homeDir,
+			env,
+		});
+		expect(fromUnmergedBase.ok).toBe(true);
+		if (!fromUnmergedBase.ok) return;
+		const rb = await rollbackWorkerWorktree(git, fromUnmergedBase.worktree, { homeDir, env });
+		expect(rb).toEqual({ ok: true, removed: true, branchDeleted: true });
+		expect(
+			execFileSync("git", ["branch", "--list", "omp-rex/rb-unmerged-base"], { cwd: repo, encoding: "utf8" }).trim(),
+		).toBe("");
+	});
+
+	test("recovers stale dead-PID .create.lock, handles concurrent worktree creations, and fails closed on submodule probe errors", async () => {
+		const repo = initGitRepo();
+		const homeDir = mkTmpDir("omp-rex-home-lock-");
+		const env: NodeJS.ProcessEnv = {};
+		const git = createDefaultGitProcessPort();
+
+		// 1. Seed a stale .create.lock belonging to a dead PID -> must auto-recover
+		const managedRoot = resolveManagedWorktreesRoot(repo, { homeDir, env });
+		fs.mkdirSync(managedRoot, { recursive: true, mode: 0o700 });
+		fs.writeFileSync(path.join(managedRoot, ".create.lock"), "99999999\n", { mode: 0o600 });
+
+		const recovered = await createWorkerWorktree(git, {
+			sourceCwd: repo,
+			worktree: "after-crash",
+			homeDir,
+			env,
+		});
+		expect(recovered.ok).toBe(true);
+
+		// 2. Concurrent createWorkerWorktree calls serialize cleanly instead of immediately failing on EEXIST
+		const [c1, c2] = await Promise.all([
+			createWorkerWorktree(git, { sourceCwd: repo, worktree: "parallel-a", homeDir, env }),
+			createWorkerWorktree(git, { sourceCwd: repo, worktree: "parallel-b", homeDir, env }),
+		]);
+		expect(c1.ok).toBe(true);
+		expect(c2.ok).toBe(true);
+
+		// 3. Submodule probe failure (`git ls-files` error) marks worktree protected rather than failing open
+		const failSubmoduleGit: GitProcessPort = {
+			async exec(args, cwd, timeoutMs, signal) {
+				if (args[0] === "ls-files") {
+					return { ok: false, error: "ls-files failed" };
+				}
+				return git.exec(args, cwd, timeoutMs, signal);
+			},
+		};
+		const listed = await listManagedWorktrees(failSubmoduleGit, { cwd: repo, homeDir, env });
+		expect(listed.ok).toBe(true);
+		if (!listed.ok) return;
+		const wtA = listed.worktrees.find((w) => w.slug === "parallel-a")!;
+		expect(wtA.safeToRemove).toBe(false);
+		expect(wtA.protectedReasons).toContain("submodule check failed");
 	});
 });
