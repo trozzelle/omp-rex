@@ -11,7 +11,7 @@ A visible Rex terminal block (`role: "owned"`) spawned by the current OMP sessio
 _Avoid_: Background job, child pane, sub-terminal
 
 **Interactive Handoff**:
-The blocking `rex_pane` `handoff` workflow that opens a focused floating **Companion Pane** for human interaction, runs an exit wait through the same `runPaneWait` flow as `wait` and `worker` (`src/pane-wait.ts`, abortable via `AbortSignal`), captures trailing output unless `includeOutput: false`, auto-closes on exit `0` by default (keeping the pane open for inspection on non-zero exit or timeout; `closeOnExit: true` closes after any exit), and refocuses `REX_BLOCK` on exit or close (leaving focus on the floating pane on timeout/abort). Before opening anything it asks Rex afresh (never from cache) which clients are attached to the session and fails fast with `no_interactive_client` when no interactive Rex app is attached, as nobody could see the pane; `allowDetached: true` skips that check and waits for a client to attach, and clients that cannot be determined fail open (**Client Awareness**).
+The blocking `rex_pane` `handoff` workflow that opens a focused floating **Companion Pane** for human interaction, runs an exit wait through the same `runPaneWait` flow as `wait` and `worker` (`src/pane-wait.ts`, abortable via `AbortSignal`), captures trailing output unless `includeOutput: false`, auto-closes on exit `0` by default (`"on_success"`, keeping the pane open for inspection on non-zero exit or timeout; `closeOnExit: "always"` or `true` closes after any exit, `"never"` or `false` keeps it open), and refocuses `REX_BLOCK` on exit or close (leaving focus on the floating pane on timeout/abort). Before opening anything it asks Rex afresh (never from cache) which clients are attached to the session and fails fast with `no_interactive_client` when no interactive Rex app is attached, as nobody could see the pane; `allowDetached: true` skips that check and waits for a client to attach, and clients that cannot be determined fail open (**Client Awareness**).
 _Avoid_: Interactive prompt, modal shell
 
 **Agent Radar**:
@@ -105,6 +105,14 @@ _Avoid_: Client list, device detection
 **Status Bar**:
 The live `omp-rex` indicator (`formatRexStatusBar` in `src/rex-ui.ts`) set through `ctx.ui.setStatus("omp-rex", ...)` and refreshed whenever the **Pane Registry**, **Pane Watcher**, or **Ambient Agent Radar** state changes. It is hidden outside Rex, when `statusBar` is `false`, when no panes are tracked and no ambient issues exist, and on shutdown. It reflects live terminal progress as well as program status: a pane reporting `progress_report` counts as busy (one determinate pane shows its percentage), an errored progress report counts as an error, and a paused one shows as paused.
 _Avoid_: Footer, HUD
+
+**Tool Cards & Wait Progress**:
+Custom zero-dependency `renderCall` / `renderResult` renderers (`renderRexPaneCall`, `renderRexPaneResult`, `renderRexRemoteCall`, `renderRexRemoteResult` in `src/rex-ui.ts`) attached to `rex_pane` and `rex_remote`, paired with timer-driven streaming progress (`src/pane-wait-progress.ts`, delivered through `onUpdate`) that reports elapsed wait time, live OSC 7501 status or trailing output line for single-pane waits, and settled/total counts for **Fan-In Waits**.
+_Avoid_: Progress spinner, raw JSON dump
+
+**OMP Shortcuts**:
+Configurable main-session OMP keyboard shortcuts (`shortcuts.focus` default `"ctrl+alt+r"`, `shortcuts.blocked` default `"ctrl+alt+b"`, disableable via `false` or `"off"` in `src/config.ts`) registered via `pi.registerShortcut` only when `REX_BLOCK` is set and guarded against subagent contexts (`extensions/index.ts`).
+_Avoid_: Global hotkeys, Rex bindings
 
 **Ambient Agent Radar**:
 The opt-in background monitor (`createAmbientRadar` in `src/rex-ambient-radar.ts`, configured via `ambientRadar: "off" | "session" | "server"` and `ambientRadarIntervalMs`) that streams live Rex events (`rex events -s <session> --json` for `"session"`, `rex events --all --json` for `"server"`) with a single baseline **Agent Radar** hydration (buffering live events arriving during hydration and retrying failed baseline scans with backoff), reacts immediately to root/child OSC 7501 status updates, refreshes labels/new blocks on `session_view_changed` and `block_created`, clears closed state on `block_closed` and `session_destroyed`, syncs in memory when panes are watched or unwatched, reconnects with exponential backoff, and falls back automatically to polling at `ambientRadarIntervalMs` if event streaming is unavailable. It surfaces other blocked or errored agents in the **Status Bar** and fires one deduplicated warning toast per newly blocked agent with a `/rex focus` hint.

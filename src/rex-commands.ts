@@ -1443,7 +1443,7 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 		`  Tracked panes: ${ownedCount} owned, ${watchedCount} watched`,
 		...(remotePanes ? [`  Remote panes: ${remotePanes}`] : []),
 		...(managedForwards > 0 ? [`  Managed forwards: ${managedForwards}`] : []),
-		`  Config: sessionContext=${deps.config.sessionContext}, closeOwnedOnExit=${deps.config.closeOwnedOnExit}, defaultPlacement=${deps.config.defaultPlacement}, captureMaxLines=${deps.config.captureMaxLines}, wakeCooldownMs=${deps.config.wakeCooldownMs}, autoRename=${deps.config.autoRename}, statusBar=${deps.config.statusBar}, ambientRadar=${formatAmbientRadarConfig(deps.config.ambientRadar, deps.ambientRadarMode?.())}`,
+		`  Config: sessionContext=${deps.config.sessionContext}, closeOwnedOnExit=${deps.config.closeOwnedOnExit}, defaultPlacement=${deps.config.defaultPlacement}, captureMaxLines=${deps.config.captureMaxLines}, wakeCooldownMs=${deps.config.wakeCooldownMs}, autoRename=${deps.config.autoRename}, statusBar=${deps.config.statusBar}, ambientRadar=${formatAmbientRadarConfig(deps.config.ambientRadar, deps.ambientRadarMode?.())}, shortcuts=(focus=${deps.config.shortcuts.focus === false ? "off" : deps.config.shortcuts.focus}, blocked=${deps.config.shortcuts.blocked === false ? "off" : deps.config.shortcuts.blocked})`,
 	];
 
 	if (deps.configWarning) {

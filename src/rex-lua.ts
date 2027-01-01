@@ -11,7 +11,13 @@ import {
 	type RuleVariant,
 } from "./rex.ts";
 
-export const OMP_LUA_ACTION_NAMES = ["omp_agents", "omp_launch", "omp_send_tail"] as const;
+export const OMP_LUA_ACTION_NAMES = [
+	"omp_agents",
+	"omp_launch",
+	"omp_send_tail",
+	"omp_confirm_close",
+	"omp_quote_clipboard",
+] as const;
 export type OmpLuaActionName = (typeof OMP_LUA_ACTION_NAMES)[number];
 
 export interface OmpLuaGenerationOptions extends RuleGenerationOptions {
@@ -59,6 +65,32 @@ local STATE_ALIASES = {
   idle = "idle",
 }
 local STATE_RANKS = { blocked = 1, error = 2, working = 3, done = 4, idle = 5, unknown = 6 }
+
+local IDLE_SHELLS = {
+  sh = true, bash = true, zsh = true, fish = true, dash = true,
+  ksh = true, tcsh = true, csh = true, nu = true, elvish = true,
+  pwsh = true, powershell = true, cmd = true,
+}
+
+local function normalize_shell_name(name)
+  if type(name) ~= "string" then return nil end
+  local base = name:match("([^/\\]+)$")
+  if base == nil or base == "" then return nil end
+  base = base:lower()
+  base = base:gsub("^%-", "")
+  base = base:gsub("%.exe$", "")
+  return base ~= "" and base or nil
+end
+
+local function trim_incomplete_utf8(s)
+  local lead = s:find("[\192-\255][\128-\191]*$")
+  if lead then
+    local b = s:byte(lead)
+    local expected = b < 224 and 2 or (b < 240 and 3 or 4)
+    if #s - lead + 1 < expected then return s:sub(1, lead - 1) end
+  end
+  return s
+end
 
 local function normalize_state(state)
   if type(state) ~= "string" then return "unknown" end
@@ -334,6 +366,76 @@ local function warn_unanswered(action, why)
   end
 end
 
+local function quote_markdown(text)
+  local s = sanitize_paste(text)
+  local lines = {}
+  local padded = s .. "\n"
+  for line in padded:gmatch("(.-)\n") do
+    if line == "" then
+      lines[#lines + 1] = ">"
+    else
+      lines[#lines + 1] = "> " .. line
+    end
+  end
+  while #lines > 0 and lines[#lines] == ">" do
+    lines[#lines] = nil
+  end
+  return table.concat(lines, "\n")
+end
+
+local function pick_live_omp_target(ctx, action_name, target_block_id, pick_title)
+  local entries = scan_terminal_blocks(ctx, true)
+  local candidates = {}
+  for _, entry in ipairs(entries) do
+    if entry.block_id ~= ctx.block_id and is_live_omp(entry) then
+      candidates[#candidates + 1] = entry
+    end
+  end
+
+  if target_block_id ~= nil then
+    for _, entry in ipairs(candidates) do
+      if entry.block_id == target_block_id then return entry end
+    end
+    error(action_name .. ": no live omp pane has that block id", 0)
+  end
+
+  if #candidates == 0 then error(action_name .. ": no other omp pane found", 0) end
+  local items = {}
+  for i, entry in ipairs(candidates) do
+    items[i] = {
+      id = tostring(i),
+      title = entry_title(entry),
+      subtitle = describe_entry(entry),
+      detail = entry.state,
+      icon = "terminal",
+    }
+  end
+  local picked, why = rex.ui.pick{
+    title = pick_title,
+    placeholder = "Filter OMP panes",
+    items = items,
+  }
+  if picked == nil then
+    warn_unanswered(action_name, why)
+    return nil
+  end
+  return candidates[tonumber(picked)]
+end
+
+local function prompt_optional_note(action_name, note)
+  if note ~= nil then return note end
+  local text, why = rex.ui.input{
+    title = "Note for OMP (optional)",
+    placeholder = "What should omp look at?",
+    confirm = "Send",
+  }
+  if text == nil then
+    warn_unanswered(action_name, why)
+    return nil
+  end
+  return text
+end
+
 rex.action{
   name = "omp_agents",
   title = "OMP: Jump to Agent@ELLIPSIS@",
@@ -455,58 +557,11 @@ rex.action{
     local tail = last_lines(read_format_tail(ctx.session_id, ctx.block_id, formatted), count)
     if tail == "" then return { sent = false, reason = "empty" } end
 
-    local entries = scan_terminal_blocks(ctx, true)
-    local candidates = {}
-    for _, entry in ipairs(entries) do
-      if entry.block_id ~= ctx.block_id and is_live_omp(entry) then
-        candidates[#candidates + 1] = entry
-      end
-    end
+    local target = pick_live_omp_target(ctx, "omp_send_tail", args.target_block_id, "Send pane tail to which OMP pane?")
+    if target == nil then return end
 
-    local target
-    if args.target_block_id ~= nil then
-      for _, entry in ipairs(candidates) do
-        if entry.block_id == args.target_block_id then target = entry; break end
-      end
-      if target == nil then error("omp_send_tail: no live omp pane has that block id", 0) end
-    else
-      if #candidates == 0 then error("omp_send_tail: no other omp pane found", 0) end
-      local items = {}
-      for i, entry in ipairs(candidates) do
-        items[i] = {
-          id = tostring(i),
-          title = entry_title(entry),
-          subtitle = describe_entry(entry),
-          detail = entry.state,
-          icon = "terminal",
-        }
-      end
-      local picked, why = rex.ui.pick{
-        title = "Send pane tail to which OMP pane?",
-        placeholder = "Filter OMP panes",
-        items = items,
-      }
-      if picked == nil then
-        warn_unanswered("omp_send_tail", why)
-        return
-      end
-      target = candidates[tonumber(picked)]
-      if target == nil then return end
-    end
-
-    local note = args.note
-    if note == nil then
-      local text, why = rex.ui.input{
-        title = "Note for OMP (optional)",
-        placeholder = "What should omp look at?",
-        confirm = "Send",
-      }
-      if text == nil then
-        warn_unanswered("omp_send_tail", why)
-        return
-      end
-      note = text
-    end
+    local note = prompt_optional_note("omp_send_tail", args.note)
+    if note == nil then return end
 
     local source = sanitize_line(ctx.block_id, 80)
     local body = sanitize_paste(tail)
@@ -527,11 +582,156 @@ rex.action{
   end,
 }
 
+rex.action{
+  name = "omp_confirm_close",
+  title = "OMP: Close Pane Safely@ELLIPSIS@",
+  category = "OMP",
+  description = "Close the focused pane immediately if idle, or confirm when a process or agent is active.",
+  keywords = "omp close pane confirm safe guard",
+  run = function(ctx)
+    if ctx.session_id == nil or ctx.block_id == nil then
+      error("omp_confirm_close: no focused terminal block", 0)
+    end
+    local proc = terminal_call("process", ctx.session_id, ctx.block_id)
+    local status = terminal_call("program_status", ctx.session_id, ctx.block_id)
+
+    local proc_unknown = type(proc) ~= "table"
+    local fg_name
+    if not proc_unknown and type(proc.foreground) == "table" and type(proc.foreground.name) == "string" then
+      fg_name = normalize_shell_name(proc.foreground.name)
+    end
+    local root = type(status) == "table" and extract_root_status(status.records) or nil
+    local root_state = root and normalize_state(root.state) or nil
+
+    local busy = proc_unknown
+      or (fg_name ~= nil and fg_name ~= "" and not IDLE_SHELLS[fg_name])
+      or root_state == "working"
+      or root_state == "blocked"
+
+    if not busy then
+      local _, cerr = rex.call("block.close", { session_id = ctx.session_id, block_id = ctx.block_id, undoable = true })
+      if cerr ~= nil then error(cerr, 0) end
+      return { closed = true, confirmed = false }
+    end
+
+    local app_name = root and sanitize_line(root.effective_app or root.app or "", 24) or ""
+    local raw_label = (fg_name ~= nil and fg_name ~= "" and not IDLE_SHELLS[fg_name] and fg_name)
+      or (app_name ~= "" and app_name)
+      or (fg_name ~= nil and fg_name ~= "" and fg_name)
+      or ("pane " .. short_id(ctx.block_id))
+    local label = sanitize_line(raw_label, 60)
+    if label == "" then label = "pane " .. short_id(ctx.block_id) end
+
+    local details = {}
+    local agent_active = root_state == "working" or root_state == "blocked"
+    if fg_name ~= nil and fg_name ~= "" and not IDLE_SHELLS[fg_name]
+      and (not agent_active or fg_name ~= app_name:lower()) then
+      details[#details + 1] = sanitize_line(fg_name, 40) .. " is running"
+    end
+    if agent_active then
+      local agent_label = app_name ~= "" and app_name or "agent"
+      details[#details + 1] = agent_label .. " is " .. root_state
+    end
+    if proc_unknown and #details == 0 then
+      details[#details + 1] = "process status unavailable"
+    end
+    local detail = table.concat(details, " @MIDDOT@ ")
+    if detail == "" then detail = "process is active" end
+
+    local picked, why = rex.ui.pick{
+      title = "Close " .. label .. "?",
+      items = {
+        { id = "cancel", title = "Keep open" },
+        { id = "close", title = "Close pane", subtitle = detail },
+      },
+    }
+    if picked ~= "close" then
+      if picked == nil then warn_unanswered("omp_confirm_close", why) end
+      return { closed = false, confirmed = false }
+    end
+    local _, cerr = rex.call("block.close", { session_id = ctx.session_id, block_id = ctx.block_id, undoable = true })
+    if cerr ~= nil then error(cerr, 0) end
+    return { closed = true, confirmed = true }
+  end,
+}
+
+rex.action{
+  name = "omp_quote_clipboard",
+  title = "OMP: Quote Copied Text to OMP@ELLIPSIS@",
+  category = "OMP",
+  description = "Quote the last OSC 52 copied text from this pane into an omp pane without submitting.",
+  keywords = "omp quote clipboard selection copy paste",
+  args = { note = "string?", target_block_id = "string?", clipboard_id = "integer?" },
+  run = function(ctx, args)
+    if ctx.session_id == nil or ctx.block_id == nil then
+      error("omp_quote_clipboard: no focused terminal block", 0)
+    end
+    local clipboard_id
+    if args.clipboard_id ~= nil then
+      local cid = tonumber(args.clipboard_id)
+      if cid == nil or cid < 0 or math.floor(cid) ~= cid then
+        error("omp_quote_clipboard: clipboard_id must be a non-negative integer", 0)
+      end
+      clipboard_id = cid
+    end
+
+    local chunks, offset, total = {}, 0, 0
+    for i = 1, MAX_BLOB_READS do
+      local remaining = MAX_FORMAT_BYTES - total
+      if remaining <= 0 then break end
+      local req_args = { offset = offset, max_bytes = remaining }
+      if clipboard_id ~= nil then req_args.id = clipboard_id end
+      local chunk, cerr = terminal_call("clipboard_read", ctx.session_id, ctx.block_id, req_args)
+      if chunk == nil then
+        if i == 1 then return { sent = false, reason = "empty" } end
+        error(cerr or "omp_quote_clipboard: could not read the clipboard", 0)
+      end
+      if clipboard_id == nil and type(chunk.id) == "number" then
+        clipboard_id = chunk.id
+      end
+      local data = type(chunk.data) == "string" and chunk.data or ""
+      if #data == 0 then break end
+      if #data > remaining then data = trim_incomplete_utf8(data:sub(1, remaining)) end
+      chunks[#chunks + 1] = data
+      offset = offset + #data
+      total = total + #data
+      if chunk.eof or total >= MAX_FORMAT_BYTES then break end
+    end
+
+    local copied = trim_incomplete_utf8(table.concat(chunks))
+    if not sanitize_paste(copied):match("%S") then
+      return { sent = false, reason = "empty" }
+    end
+
+    local target = pick_live_omp_target(ctx, "omp_quote_clipboard", args.target_block_id, "Quote copied text to which OMP pane?")
+    if target == nil then return end
+
+    local note = prompt_optional_note("omp_quote_clipboard", args.note)
+    if note == nil then return end
+
+    local quoted = quote_markdown(copied)
+    local parts = {}
+    local clean_note = sanitize_paste(note)
+    if clean_note:match("%S") then parts[#parts + 1] = clean_note .. "\n\n" end
+    parts[#parts + 1] = quoted .. "\n\n"
+    local payload = table.concat(parts)
+
+    local _, werr = terminal_call("write", target.session_id, target.block_id,
+      { data = PASTE_START .. sanitize_paste(payload) .. PASTE_END })
+    if werr ~= nil then error(werr, 0) end
+    local err = focus_cross_session(ctx, target)
+    if err ~= nil then error(err, 0) end
+    return { sent = true, target_block_id = target.block_id }
+  end,
+}
+
 -- Key bindings are not set by default. Uncomment to bind the actions:
 -- rex.bind("alt+cmd+a", "omp_agents")
 -- rex.bind("alt+cmd+b", "omp_agents", { blocked_only = true })
 -- rex.bind("alt+cmd+l", "omp_launch")
 -- rex.bind("alt+cmd+t", "omp_send_tail")
+-- rex.bind("alt+cmd+w", "omp_confirm_close")
+-- rex.bind("alt+cmd+q", "omp_quote_clipboard")
 `;
 
 const OMP_ACTIONS_LUA_BODY = OMP_ACTIONS_LUA_TEMPLATE.replaceAll("@ELLIPSIS@", "\u2026").replaceAll(

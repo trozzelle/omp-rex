@@ -19,6 +19,7 @@ import {
 	patternCursorState,
 	type PatternCursorState,
 } from "./pane-wait-report.ts";
+import { startFaninWaitProgress, type PaneWaitProgressCallback } from "./pane-wait-progress.ts";
 import {
 	applyWaitResult,
 	captureWaitOutput,
@@ -61,6 +62,7 @@ export interface MultiPaneWaitRequest {
 	readonly maxLines: number;
 	readonly timers: PaneWaitTimers;
 	readonly signal?: AbortSignal;
+	readonly onProgress?: PaneWaitProgressCallback;
 }
 
 const MULTI_WAIT_ABORTED = "rex_pane wait aborted.";
@@ -252,6 +254,7 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 	};
 	const fanInAbort = new AbortController();
 	const forwardAbort = (): void => fanInAbort.abort();
+	let progress: ReturnType<typeof startFaninWaitProgress> | undefined;
 	try {
 		planned.forEach((p, i) => {
 			releases[i] = deps.suppressBlockEvents?.(p.entry.blockId, suppressionOptions(p.entry, p.condition));
@@ -259,41 +262,55 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 		if (signal?.aborted) fanInAbort.abort();
 		else signal?.addEventListener("abort", forwardAbort, { once: true });
 
+		if (request.onProgress) {
+			progress = startFaninWaitProgress({
+				entries: request.entries,
+				timers,
+				signal: fanInAbort.signal,
+				onProgress: request.onProgress,
+			});
+		}
+
 		const results: PaneWaitResult[] = planned.map(() => ({ outcome: "aborted" }));
 		const cursorResets: boolean[] = planned.map(() => false);
 		// Panes in the order their waits ended on their own.
 		const finishOrder: number[] = [];
-		await Promise.all(
-			planned.map(async (p, i) => {
-				let result: PaneWaitResult;
-				try {
-					result = await runWaitCondition(deps, waitSessionFor(p.entry, sessionId), p.entry, {
-						condition: p.condition,
-						timeoutSeconds: request.timeoutSeconds,
-						timers,
-						signal: fanInAbort.signal,
-						onCursorReset: () => {
-							cursorResets[i] = true;
-						},
-					});
-				} catch (err) {
-					result = { outcome: "error", error: err instanceof Error ? err.message : String(err) };
-				}
-				results[i] = result;
-				// Timed-out and aborted panes are still running; every other result ends that pane's wait.
-				if (result.outcome === "timed_out" || result.outcome === "aborted") return;
-				finishOrder.push(i);
-				// This pane's wait is over for good: record it and stop suppressing its events now.
-				let handled = false;
-				if (!p.alreadyExited) {
-					applyWaitResult(deps, p.entry.blockId, result, timers.nowMs, { host: p.entry.host });
-					handled = waitHandledExit(result);
-				}
-				recordMatchCursor(deps, p.entry.blockId, result, { host: p.entry.host });
-				release(i, handled);
-				if (returnWhen === "any") fanInAbort.abort();
-			}),
-		);
+		try {
+			await Promise.all(
+				planned.map(async (p, i) => {
+					let result: PaneWaitResult;
+					try {
+						result = await runWaitCondition(deps, waitSessionFor(p.entry, sessionId), p.entry, {
+							condition: p.condition,
+							timeoutSeconds: request.timeoutSeconds,
+							timers,
+							signal: fanInAbort.signal,
+							onCursorReset: () => {
+								cursorResets[i] = true;
+							},
+						});
+					} catch (err) {
+						result = { outcome: "error", error: err instanceof Error ? err.message : String(err) };
+					}
+					results[i] = result;
+					// Timed-out and aborted panes are still running; every other result ends that pane's wait.
+					if (result.outcome === "timed_out" || result.outcome === "aborted") return;
+					finishOrder.push(i);
+					// This pane's wait is over for good: record it and stop suppressing its events now.
+					let handled = false;
+					if (!p.alreadyExited) {
+						applyWaitResult(deps, p.entry.blockId, result, timers.nowMs, { host: p.entry.host });
+						handled = waitHandledExit(result);
+					}
+					recordMatchCursor(deps, p.entry.blockId, result, { host: p.entry.host });
+					release(i, handled);
+					progress?.markSettled(i);
+					if (returnWhen === "any") fanInAbort.abort();
+				}),
+			);
+		} finally {
+			progress?.stop();
+		}
 		// Panes still waiting (aborted losers, timeouts) never settled; let their events flow again.
 		planned.forEach((_, i) => release(i, false));
 		if (signal?.aborted) return { ok: false, error: MULTI_WAIT_ABORTED };

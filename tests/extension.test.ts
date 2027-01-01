@@ -39,6 +39,13 @@ function createFakePi() {
 			theme: RexUiTheme,
 		) => RexUiComponent | undefined
 	>();
+	const shortcuts = new Map<
+		string,
+		{
+			readonly description?: string;
+			readonly handler: (ctx: OmpExtensionContext) => Promise<void> | void;
+		}
+	>();
 
 	const pi: OmpExtensionApi = {
 		on(event, handler) {
@@ -60,9 +67,12 @@ function createFakePi() {
 		registerMessageRenderer(customType, renderer) {
 			renderers.set(customType, renderer);
 		},
+		registerShortcut(shortcut, options) {
+			shortcuts.set(shortcut, options);
+		},
 	};
 
-	return { pi, handlers, commands, tools, remoteTools, appended, sentMessages, renderers };
+	return { pi, handlers, commands, tools, remoteTools, appended, sentMessages, renderers, shortcuts };
 }
 
 describe("omp-rex v2 extension integration", () => {
@@ -4542,5 +4552,260 @@ describe("omp-rex Phase 9 server-wide event-driven ambient radar", () => {
 
 		await fake.handlers.get("session_shutdown")?.({}, ctx);
 		expect(timers.at(-1)?.cleared).toBe(true);
+	});
+
+	test("preserves renderCall and renderResult on registered tools and registers configurable shortcuts inside Rex", async () => {
+		const focused: string[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:01a2-self00",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "terminal",
+								placement: "tiled",
+							},
+						}),
+					};
+				}
+				if (args[0] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							sessions: [{ session_id: "session:s1", label: "main" }],
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:01a2-self00",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "terminal",
+									placement: "tiled",
+								},
+								{
+									block_id: "block:01a2-blk001",
+									label: "worker-1",
+									creator_name: "com.superlogical.terminal",
+									flavor: "terminal",
+									placement: "tiled",
+								},
+							],
+						}),
+					};
+				}
+				if (args[0] === "api" && args[1] === "call" && args[2] === "com.superlogical.terminal.program_status") {
+					if (args.some((a) => a.includes("block:01a2-blk001"))) {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								records: [{ state: "blocked", app: "omp", title: "Approve edit" }],
+							}),
+						};
+					}
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				if (args[0] === "block" && args[1] === "focus" && args[2]) {
+					focused.push(args[2]);
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		// Outside Rex: no shortcuts registered
+		const outside = createFakePi();
+		createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: {},
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(outside.pi);
+		expect(outside.shortcuts.size).toBe(0);
+
+		// Inside Rex with default config: both tools keep renderCall/renderResult and both shortcuts register
+		const inside = createFakePi();
+		createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:01a2-self00" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(inside.pi);
+		expect(typeof inside.tools.get("rex_pane")?.renderCall).toBe("function");
+		expect(typeof inside.tools.get("rex_pane")?.renderResult).toBe("function");
+		expect(typeof inside.remoteTools.get("rex_remote")?.renderCall).toBe("function");
+		expect(typeof inside.remoteTools.get("rex_remote")?.renderResult).toBe("function");
+		expect(inside.shortcuts.has("ctrl+alt+r")).toBe(true);
+		expect(inside.shortcuts.has("ctrl+alt+b")).toBe(true);
+
+		// Subagent context: shortcut handler is a no-op
+		const subNotes: string[] = [];
+		await inside.shortcuts.get("ctrl+alt+b")!.handler({
+			hasUI: true,
+			agent: { kind: "sub" },
+			ui: { notify: (m) => subNotes.push(m) },
+		});
+		expect(focused).toEqual([]);
+		expect(subNotes).toEqual([]);
+
+		// Main UI context with 1 blocked agent: focuses immediately without picker
+		const notes: string[] = [];
+		await inside.shortcuts.get("ctrl+alt+b")!.handler({
+			hasUI: true,
+			ui: { notify: (m) => notes.push(m) },
+		});
+		expect(focused).toEqual(["block:01a2-blk001"]);
+		expect(notes.some((n) => n.includes("worker-1"))).toBe(true);
+
+		// Focus shortcut invokes /rex focus picker and focuses chosen sibling
+		const focusNotes: string[] = [];
+		let focusPickerOptions: string[] = [];
+		await inside.shortcuts.get("ctrl+alt+r")!.handler({
+			hasUI: true,
+			ui: {
+				notify: (m) => focusNotes.push(m),
+				select: async (_title, opts) => {
+					focusPickerOptions = opts;
+					return opts[0];
+				},
+			},
+		});
+		expect(focusPickerOptions.length).toBeGreaterThan(0);
+		expect(focused.at(-1)).toBe("block:01a2-blk001");
+		expect(focusNotes.some((n) => n.includes("worker-1"))).toBe(true);
+
+		// Blocked shortcut with 0 blocked agents notifies cleanly
+		const emptyProc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:01a2-self00",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "terminal",
+								placement: "tiled",
+							},
+						}),
+					};
+				}
+				if (args[0] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "main" }] }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ blocks: [] }) };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+		const emptyPi = createFakePi();
+		createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:01a2-self00" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: emptyProc,
+		})(emptyPi.pi);
+		const emptyNotes: string[] = [];
+		await emptyPi.shortcuts.get("ctrl+alt+b")!.handler({
+			hasUI: true,
+			ui: { notify: (m) => emptyNotes.push(m) },
+		});
+		expect(emptyNotes).toContain("No blocked agents across Rex sessions.");
+
+		// Blocked shortcut catches select errors cleanly instead of unhandled rejections
+		const multiProc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:01a2-self00",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "terminal",
+								placement: "tiled",
+							},
+						}),
+					};
+				}
+				if (args[0] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "main" }] }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{ block_id: "block:01a2-blk001", label: "worker-1", creator_name: "com.superlogical.terminal", flavor: "terminal", placement: "tiled" },
+								{ block_id: "block:01a2-blk002", label: "worker-2", creator_name: "com.superlogical.terminal", flavor: "terminal", placement: "tiled" },
+							],
+						}),
+					};
+				}
+				if (args[0] === "api" && args[1] === "call" && args[2] === "com.superlogical.terminal.program_status") {
+					return { ok: true, stdout: JSON.stringify({ records: [{ state: "blocked", app: "omp", title: "Need input" }] }) };
+				}
+				if (args[0] === "block" && args[1] === "focus" && args[2]) {
+					focused.push(args[2]);
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+		const multiPi = createFakePi();
+		createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:01a2-self00" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: multiProc,
+		})(multiPi.pi);
+		const multiNotes: string[] = [];
+		await multiPi.shortcuts.get("ctrl+alt+b")!.handler({
+			hasUI: true,
+			ui: {
+				notify: (m) => multiNotes.push(m),
+				select: async (_title, opts) => opts[1],
+			},
+		});
+		expect(focused.at(-1)).toBe("block:01a2-blk002");
+
+		const errNotes: string[] = [];
+		await multiPi.shortcuts.get("ctrl+alt+b")!.handler({
+			hasUI: true,
+			ui: {
+				notify: (m) => errNotes.push(m),
+				select: async () => {
+					throw new Error("picker boom");
+				},
+			},
+		});
+		expect(errNotes.some((n) => n.includes("picker boom"))).toBe(true);
+
+		// Disabled shortcuts config: skips disabled keys
+		const custom = createFakePi();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, shortcuts: { focus: false, blocked: "alt+b" } },
+			env: { REX_BLOCK: "block:01a2-self00" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(custom.pi);
+		expect(custom.shortcuts.has("ctrl+alt+r")).toBe(false);
+		expect(custom.shortcuts.has("alt+b")).toBe(true);
+		expect(custom.shortcuts.size).toBe(1);
 	});
 });

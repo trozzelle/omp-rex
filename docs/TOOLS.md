@@ -52,7 +52,7 @@ OSC 7501 child records (sub-agents a program reports under its pane) are listed 
 
 Runs `command` (required non-empty argv array) in a focused floating pane for a task that needs you: `git rebase -i`, MFA or Duo SSH, an interactive debugger or TUI. Options: `label`, `cwd` (defaults to the OMP session working directory), `shell` (`"login"` default, `"interactive"`, or `"none"`), `prompt` (notifies the UI), `timeoutSeconds` (`5`–`3600`, default `300`), `includeOutput` (default `true`), `lines` (default `captureMaxLines`, max `2000`), `closeOnExit`, and `allowDetached`. It waits with `rex wait --for --json`.
 
-By default the pane closes on exit `0` and stays open for inspection on a non-zero exit or timeout; `closeOnExit: true` closes it after any exit, `false` never. Focus returns to OMP on exit or close, and stays on the floating pane on timeout or abort.
+By default (`"on_success"`) the pane closes on exit `0` and stays open for inspection on a non-zero exit or timeout; `closeOnExit: "always"` (or `true`) closes it after any exit, `"never"` (or `false`) keeps it open. Focus returns to OMP on exit or close, and stays on the floating pane on timeout or abort.
 
 A handoff always waits for exit, so it rejects `waitFor`, `stopOnBlocked`, `port`, `pattern`, `ignoreCase` and `sinceLastRead`. It always runs in your local session and rejects `host` and `session`. See [Client awareness](#client-awareness) for when it refuses to open.
 
@@ -65,7 +65,7 @@ A handoff always waits for exit, so it rejects `waitFor`, `stopOnBlocked`, `port
 - `"status"`: streams live OSC 7501 `program_status` transitions. `stopOnBlocked: true` returns early on `blocked`. Returns `status_idle` when a pane that was working goes idle or drops its status for 15 seconds, for example after an interrupt.
 - `"port"` and `"pattern"`: see [Ready waits](#ready-waits).
 
-Options: `timeoutSeconds` (`1`–`3600`, default `120` for exit/port/pattern waits and `300` when any target uses a status wait), `includeOutput` (default `true`), `lines` (default `captureMaxLines`, max `2000`), and `closeOnExit` (default `false`; `true` closes an owned pane on exit `0` or `status=done`). A timeout reports the last status. The result has the outcome and, unless `includeOutput: false`, trailing output. `targets` waits on several panes; see [Fan-in](#fan-in).
+Options: `timeoutSeconds` (`1`–`3600`, default `120` for exit/port/pattern waits and `300` when any target uses a status wait), `includeOutput` (default `true`), `lines` (default `captureMaxLines`, max `2000`), and `closeOnExit` (default `"never"` / `false`; `"on_success"` or `true` closes an owned pane on exit `0` or `status=done`; `"always"` closes an owned pane after any exit or `status=done`, keeping `status=error` open). A timeout reports the last status. The result has the outcome and, unless `includeOutput: false`, trailing output. `targets` waits on several panes; see [Fan-in](#fan-in).
 
 ### `list`
 
@@ -122,7 +122,7 @@ Rearranges the Rex layout with `op`:
 - Output pattern: `pattern: "ready on :\\d+"` settles with `outcome: "pattern_matched"` when a captured output line matches, including a line printed just before the pane exits. The pattern is a JavaScript regular expression of at most 512 characters, case-sensitive unless `ignoreCase: true`. It compiles in Unicode mode (so `\p{L}` works) when it is valid there, and in legacy mode otherwise. Without `sinceLastRead`, a line already in the scrollback when the wait starts can match.
 - Only new output: with `sinceLastRead: true` (`wait` only), only output after the pane's read cursor can match, and a match moves the cursor past the matched line, so the next such wait cannot match the same line again (even with `includeOutput: false`). `details.cursor` says where the search started: `"found"` (after the cursor), `"none"` (the pane had no cursor, for example after a restart or a `spawn` without `wait`, so the whole buffer was searched), or `"reset"` (the screen was cleared or redrawn, so output already on screen was treated as read). In the `reset` case a ready line printed together with the redraw can be missed; `read` the pane first to set a fresh cursor.
 
-`port` and `pattern` cannot be combined, and each conflicts with an explicit `waitFor` that names a different mode. A pane that exits or closes first ends the wait with that outcome, including an exit that happened before the wait started or while the Rex event stream was reconnecting. A ready match never closes the pane, even with `closeOnExit: true`, and an exit right after a ready result is reported like any other exit.
+`port` and `pattern` cannot be combined, and each conflicts with an explicit `waitFor` that names a different mode. A pane that exits or closes first ends the wait with that outcome, including an exit that happened before the wait started or while the Rex event stream was reconnecting. A ready match never closes the pane, even with `closeOnExit: "on_success"`, `"always"`, or `true`, and an exit right after a ready result is reported like any other exit.
 
 ### Fan-in
 
@@ -131,7 +131,7 @@ Rearranges the Rex layout with `op`:
 - `returnWhen: "all"` (default) waits for every pane to settle or time out and reports each outcome, counting settled, failed and timed-out panes separately.
 - `returnWhen: "any"` returns once the first pane settles, stops the other waits, reports every pane that had already settled and summarizes the rest.
 
-`closeOnExit: true` requires every target to be an owned pane, and eligible panes are closed in one batch. Pass either `target` or `targets`, and `returnWhen` only with `targets`; other actions reject both.
+`closeOnExit: "on_success"`, `"always"`, or `true` requires every target to be an owned pane, and eligible panes are closed in one batch. Pass either `target` or `targets`, and `returnWhen` only with `targets`; other actions reject both.
 
 ## Incremental and filtered reads
 

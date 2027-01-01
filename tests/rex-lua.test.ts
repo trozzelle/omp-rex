@@ -70,7 +70,7 @@ describe("resolveOmpLuaFilePath", () => {
 });
 
 describe("renderOmpLua", () => {
-	test("default output loads as omp, carries the trust rule, and defines all three actions in OMP", () => {
+	test("default output loads as omp, carries the trust rule, and defines all five actions in OMP", () => {
 		const { lua, initLuaHint } = renderOmpLua({ ompBinPath: OMP_BIN });
 
 		expect(lua).toContain('require("omp")');
@@ -91,6 +91,8 @@ describe("renderOmpLua", () => {
 		expect(lua).toContain('title = "OMP: Jump to Agent\u2026"');
 		expect(lua).toContain('title = "OMP: Launch Here\u2026"');
 		expect(lua).toContain('title = "OMP: Send Pane Tail to OMP\u2026"');
+		expect(lua).toContain('title = "OMP: Close Pane Safely\u2026"');
+		expect(lua).toContain('title = "OMP: Quote Copied Text to OMP\u2026"');
 		expect(lua).not.toMatch(/@[A-Z]+@/);
 	});
 
@@ -100,6 +102,25 @@ describe("renderOmpLua", () => {
 		expect(lua).toMatch(/^-- rex\.bind\("[^"]+", "omp_agents"/m);
 		expect(lua).toMatch(/^-- rex\.bind\("[^"]+", "omp_launch"/m);
 		expect(lua).toMatch(/^-- rex\.bind\("[^"]+", "omp_send_tail"/m);
+		expect(lua).toMatch(/^-- rex\.bind\("[^"]+", "omp_confirm_close"/m);
+		expect(lua).toMatch(/^-- rex\.bind\("[^"]+", "omp_quote_clipboard"/m);
+	});
+
+	test("omp_confirm_close and omp_quote_clipboard stay pure cross-platform Lua", () => {
+		const { lua } = renderOmpLua({ ompBinPath: OMP_BIN });
+		expect(lua).not.toMatch(/\bosascript\b|\bpbpaste\b|\bwl-paste\b|\bxclip\b/);
+		const closeSection = actionSection(lua, "omp_confirm_close");
+		expect(closeSection).toContain('"block.close"');
+		expect(closeSection).toContain("undoable = true");
+		expect(closeSection).toContain("IDLE_SHELLS");
+
+		const quoteSection = actionSection(lua, "omp_quote_clipboard");
+		expect(quoteSection).toContain('"clipboard_read"');
+		expect(quoteSection).toContain("quote_markdown");
+		expect(quoteSection).toContain("data = PASTE_START .. sanitize_paste(payload) .. PASTE_END }");
+		expect(quoteSection).toContain("clipboard_id");
+		expect(quoteSection).toContain("target_block_id");
+		expect(quoteSection).not.toMatch(/\\r|\\13/);
 	});
 
 	test("omp_send_tail pastes bracketed without submitting and strips escapes from pane text", () => {
@@ -531,5 +552,342 @@ describe("live Rex Lua 5.1", () => {
 		expect(out.limit).toBe(65536);
 		expect(out.raw).toBe("xyz!");
 		expect(out.raw_offsets).toEqual([100, 105]);
+	});
+
+	test.skipIf(!rexAvailable)("quote_markdown quotes lines, preserves internal blanks, trims trailing blanks, and strips escapes", () => {
+		const { lua } = renderOmpLua({ ompBinPath: OMP_BIN });
+		const script = [
+			luaFunctionSource(lua, "sanitize_paste"),
+			luaFunctionSource(lua, "quote_markdown"),
+			"return {",
+			'  single = quote_markdown("hello"),',
+			'  multi = quote_markdown("first\\n\\nsecond\\n\\n"),',
+			'  crlf = quote_markdown("a\\r\\nb\\r\\n"),',
+			'  esc = quote_markdown("ok\\27[201~evil\\27[31m!"),',
+			'  blank = quote_markdown("\\n\\n"),',
+			"}",
+		].join("\n");
+		const res = rexDo(["-e", script, "--json"]);
+		expect(res.status).toBe(0);
+		expect(JSON.parse(res.stdout)).toEqual({
+			single: "> hello",
+			multi: "> first\n>\n> second",
+			crlf: "> a\n> b",
+			esc: "> okevil[31m!",
+			blank: "",
+		});
+	});
+
+	test.skipIf(!rexAvailable)("omp_confirm_close closes idle panes immediately and guards busy processes or active agents", () => {
+		const file = path.join(mkTmpDir(), "omp.lua");
+		fs.writeFileSync(file, renderOmpLua({ ompBinPath: OMP_BIN }).lua);
+
+		const script = [
+			"local actions, calls, logs = {}, {}, {}",
+			"local proc_reply, status_reply, pick_reply, pick_why = nil, nil, nil, nil",
+			"local last_pick, close_err = nil, nil",
+			"local mock_rex = {",
+			"  set = function() end,",
+			"  match = { under = function(p) return p end },",
+			"  action = function(spec) actions[spec.name] = spec end,",
+			"  log = function(level, msg) logs[#logs + 1] = { level = level, msg = msg } end,",
+			"  ui = {",
+			"    pick = function(opts) last_pick = opts; return pick_reply, pick_why end,",
+			"  },",
+			"  call = function(method, payload)",
+			"    calls[#calls + 1] = { method = method, payload = payload }",
+			'    if method == "com.superlogical.terminal.process" then return proc_reply end',
+			'    if method == "com.superlogical.terminal.program_status" then return status_reply end',
+			'    if method == "block.close" then return true, close_err end',
+			"    return nil",
+			"  end,",
+			"}",
+			`local fn = assert(loadfile(${luaQuote(file)}))`,
+			"local env = setmetatable({ rex = mock_rex }, { __index = _G })",
+			"setfenv(fn, env)",
+			"fn()",
+			"local run = actions.omp_confirm_close.run",
+			'local ctx = { session_id = "s1", block_id = "b1" }',
+			"local out = {}",
+
+			// Missing ctx fields must error
+			"local ok_missing = pcall(run, {})",
+			"out.missing_errors = not ok_missing",
+
+			// Idle shell (path-like Windows/POSIX) closes immediately without prompt
+			"calls = {}; last_pick = nil",
+			'proc_reply = { foreground = { name = "/bin/zsh" } }; status_reply = { records = { { state = "done" } } }',
+			"out.idle_zsh = run(ctx)",
+			"out.idle_picked = last_pick ~= nil",
+			"out.idle_close_call = calls[#calls]",
+
+			"calls = {}; last_pick = nil",
+			'proc_reply = { foreground = { name = "-zsh" } }; status_reply = nil',
+			"out.idle_login_zsh = run(ctx)",
+			"out.idle_login_zsh_picked = last_pick ~= nil",
+
+			"calls = {}; last_pick = nil",
+			'proc_reply = { foreground = { name = "C:\\\\Windows\\\\System32\\\\cmd.exe" } }; status_reply = nil',
+			"out.idle_cmd = run(ctx)",
+			"out.idle_cmd_picked = last_pick ~= nil",
+
+			"calls = {}; last_pick = nil",
+			'proc_reply = { foreground = { name = "C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe" } }; status_reply = nil',
+			"out.idle_pwsh_exe = run(ctx)",
+			"out.idle_pwsh_exe_picked = last_pick ~= nil",
+
+			// Process probe RPC failure (proc == nil) fails safe and asks confirmation
+			"calls = {}; last_pick = nil",
+			'proc_reply = nil; status_reply = nil; pick_reply = "cancel"; pick_why = nil',
+			"out.probe_fail = run(ctx)",
+			"out.probe_fail_picked = last_pick ~= nil",
+			"out.probe_fail_subtitle = last_pick and last_pick.items[2].subtitle",
+
+			// Busy non-shell process + cancel
+			"calls = {}; last_pick = nil",
+			'proc_reply = { foreground = { name = "/usr/bin/vim" } }; status_reply = nil',
+			'pick_reply = "cancel"; pick_why = nil',
+			"out.vim_cancel = run(ctx)",
+			"out.vim_pick_title = last_pick.title",
+			"out.vim_pick_items = last_pick.items",
+			"out.vim_cancel_calls = #calls",
+
+			// Busy + nil pick with non-cancelled reason logs warning
+			"calls = {}; logs = {}; last_pick = nil",
+			'proc_reply = { foreground = { name = "nvim" } }; status_reply = nil',
+			'pick_reply = nil; pick_why = "timeout"',
+			"out.nil_timeout = run(ctx)",
+			"out.nil_timeout_logged = #logs == 1",
+
+			// Busy + nil pick with cancelled reason does not log warning
+			"logs = {}",
+			'pick_reply = nil; pick_why = "cancelled"',
+			"out.nil_cancelled = run(ctx)",
+			"out.nil_cancelled_logged = #logs == 0",
+
+			// Busy + close confirmed
+			"calls = {}; last_pick = nil",
+			'proc_reply = { foreground = { name = "vim" } }; status_reply = nil',
+			'pick_reply = "close"; pick_why = nil',
+			"out.vim_close = run(ctx)",
+			"out.vim_close_call = calls[#calls]",
+
+			// Idle shell but root agent working or blocked still prompts
+			"calls = {}; last_pick = nil",
+			'proc_reply = { foreground = { name = "zsh" } }; status_reply = { records = { { app = "omp", state = "busy" } } }',
+			'pick_reply = "close"',
+			"out.agent_working = run(ctx)",
+			"out.agent_working_title = last_pick.title",
+			"out.agent_working_subtitle = last_pick.items[2].subtitle",
+
+			"calls = {}; last_pick = nil",
+			'proc_reply = { foreground = { name = "bash" } }; status_reply = { records = { { app = "omp", state = "waiting" } } }',
+			'pick_reply = "cancel"',
+			"out.agent_blocked = run(ctx)",
+			"out.agent_blocked_subtitle = last_pick.items[2].subtitle",
+
+			"return out",
+		].join("\n");
+
+		const res = rexDo(["-e", script, "--json"]);
+		expect(res.status).toBe(0);
+		const out = JSON.parse(res.stdout) as Record<string, unknown>;
+		expect(out.missing_errors).toBe(true);
+		expect(out.idle_zsh).toEqual({ closed: true, confirmed: false });
+		expect(out.idle_picked).toBe(false);
+		expect(out.idle_close_call).toEqual({
+			method: "block.close",
+			payload: { session_id: "s1", block_id: "b1", undoable: true },
+		});
+		expect(out.idle_login_zsh).toEqual({ closed: true, confirmed: false });
+		expect(out.idle_login_zsh_picked).toBe(false);
+		expect(out.idle_cmd).toEqual({ closed: true, confirmed: false });
+		expect(out.idle_cmd_picked).toBe(false);
+		expect(out.idle_pwsh_exe).toEqual({ closed: true, confirmed: false });
+		expect(out.idle_pwsh_exe_picked).toBe(false);
+		expect(out.probe_fail).toEqual({ closed: false, confirmed: false });
+		expect(out.probe_fail_picked).toBe(true);
+		expect(out.probe_fail_subtitle).toBe("process status unavailable");
+
+		expect(out.vim_cancel).toEqual({ closed: false, confirmed: false });
+		expect(out.vim_pick_title).toBe("Close vim?");
+		expect(out.vim_pick_items).toEqual([
+			{ id: "cancel", title: "Keep open" },
+			{ id: "close", title: "Close pane", subtitle: "vim is running" },
+		]);
+		expect(out.vim_cancel_calls).toBe(2); // process + program_status only
+
+		expect(out.nil_timeout).toEqual({ closed: false, confirmed: false });
+		expect(out.nil_timeout_logged).toBe(true);
+		expect(out.nil_cancelled).toEqual({ closed: false, confirmed: false });
+		expect(out.nil_cancelled_logged).toBe(true);
+
+		expect(out.vim_close).toEqual({ closed: true, confirmed: true });
+		expect(out.vim_close_call).toEqual({
+			method: "block.close",
+			payload: { session_id: "s1", block_id: "b1", undoable: true },
+		});
+
+		expect(out.agent_working).toEqual({ closed: true, confirmed: true });
+		expect(out.agent_working_title).toBe("Close omp?");
+		expect(out.agent_working_subtitle).toBe("omp is working");
+
+		expect(out.agent_blocked).toEqual({ closed: false, confirmed: false });
+		expect(out.agent_blocked_subtitle).toBe("omp is blocked");
+	});
+
+	test.skipIf(!rexAvailable)("omp_quote_clipboard reads OSC 52 chunks, quotes Markdown, and pastes safely into live omp", () => {
+		const file = path.join(mkTmpDir(), "omp.lua");
+		fs.writeFileSync(file, renderOmpLua({ ompBinPath: OMP_BIN }).lua);
+
+		const script = [
+			"local actions, calls, writes, queued = {}, {}, {}, {}",
+			"local clipboard_replies = {}",
+			"local pick_reply, input_reply = nil, nil",
+			"local mock_rex = {",
+			"  set = function() end,",
+			"  match = { under = function(p) return p end },",
+			"  action = function(spec) actions[spec.name] = spec end,",
+			"  log = function() end,",
+			"  client = { queue = function(method, payload) queued[#queued + 1] = { method = method, payload = payload } end },",
+			"  ui = {",
+			"    pick = function() return pick_reply end,",
+			"    input = function() return input_reply end,",
+			"  },",
+			"  call = function(method, payload)",
+			"    calls[#calls + 1] = { method = method, payload = payload }",
+			'    if method == "com.superlogical.terminal.clipboard_read" then',
+			"      return table.remove(clipboard_replies, 1)",
+			'    elseif method == "session.list" then',
+			'      return { sessions = { { session_id = "s1", label = "main" }, { session_id = "s2", label = "other" } } }',
+			'    elseif method == "session.list_blocks" then',
+			'      if payload.session_id == "s1" then',
+			"        return { blocks = {",
+			'          { block_id = "b_src", creator_name = "com.superlogical.terminal", placement = "placed", label = "src" },',
+			'          { block_id = "b_dead", creator_name = "com.superlogical.terminal", placement = "placed", label = "dead" },',
+			"        } }",
+			"      end",
+			"      return { blocks = {",
+			'        { block_id = "b_omp", creator_name = "com.superlogical.terminal", placement = "placed", label = "omp" },',
+			"      } }",
+			'    elseif method == "com.superlogical.terminal.program_status" then',
+			'      if payload.block_id == "b_dead" then return { records = { { app = "omp", state = "done", owner = { pid = 10 } } } } end',
+			'      if payload.block_id == "b_omp" then return { records = { { app = "omp", state = "idle", owner = { pid = 42 } } } } end',
+			"      return { records = {} }",
+			'    elseif method == "com.superlogical.terminal.process" then',
+			'      if payload.block_id == "b_dead" then return { foreground = { name = "zsh", pid = 99 } } end',
+			'      if payload.block_id == "b_omp" then return { foreground = { name = "omp", pid = 42 } } end',
+			'      return { foreground = { name = "zsh", pid = 11 } }',
+			'    elseif method == "com.superlogical.terminal.write" then',
+			"      writes[#writes + 1] = payload",
+			"      return true",
+			'    elseif method == "session.focus_block" then',
+			"      return true",
+			"    end",
+			"    return true",
+			"  end,",
+			"}",
+			`local fn = assert(loadfile(${luaQuote(file)}))`,
+			"local env = setmetatable({ rex = mock_rex }, { __index = _G })",
+			"setfenv(fn, env)",
+			"fn()",
+			"local run = actions.omp_quote_clipboard.run",
+			'local ctx = { session_id = "s1", block_id = "b_src", client_id = "c1" }',
+			"local out = {}",
+
+			// Missing ctx errors
+			"out.missing_errors = not pcall(run, {}, {})",
+			// Invalid clipboard_id errors
+			"out.bad_cid = not pcall(run, ctx, { clipboard_id = -1 })",
+
+			// nil first clipboard_read -> empty
+			"clipboard_replies = {}",
+			"out.not_found = run(ctx, {})",
+
+			// whitespace-only -> empty
+			'clipboard_replies = { { id = 1, data = "  \\n\\t ", total = 5, eof = true } }',
+			"out.whitespace = run(ctx, {})",
+
+			// Chunked read + pick + input note + cross-session focus + bracketed paste
+			"calls = {}; writes = {}; queued = {}",
+			"clipboard_replies = {",
+			'  { id = 7, data = "line 1\\n", total = 18, eof = false },',
+			'  { id = 7, data = "\\nline 2\\27[201~\\n", total = 18, eof = true },',
+			"}",
+			'pick_reply = "1"; input_reply = "Check this"',
+			"out.chunked = run(ctx, {})",
+			"out.chunked_write = writes[1]",
+			"out.chunked_queued = queued[1]",
+			"local clip_calls = {}",
+			"for _, c in ipairs(calls) do",
+			'  if c.method == "com.superlogical.terminal.clipboard_read" then clip_calls[#clip_calls + 1] = c.payload.args end',
+			"end",
+			"out.clip_calls = clip_calls",
+
+			// Explicit target_block_id + empty note + clipboard_id skips pick/input
+			"calls = {}; writes = {}",
+			'clipboard_replies = { { id = 3, data = "direct quote", total = 12, eof = true } }',
+			"pick_reply = nil; input_reply = nil",
+			'out.direct = run(ctx, { target_block_id = "b_omp", note = "", clipboard_id = 3 })',
+			"out.direct_write = writes[1]",
+			"out.direct_clip_args = calls[1].payload.args",
+
+			// Rejects stale exited omp block as target_block_id
+			'clipboard_replies = { { id = 3, data = "hello", total = 5, eof = true } }',
+			'out.stale_rejected = not pcall(run, ctx, { target_block_id = "b_dead", note = "" })',
+
+			// Caps reads once total >= MAX_FORMAT_BYTES
+			"calls = {}; writes = {}; clipboard_replies = {}",
+			"for i = 1, 8 do",
+			'  clipboard_replies[i] = { id = 9, data = string.rep("x", 16384), total = 200000, eof = false }',
+			"end",
+			'out.capped = run(ctx, { target_block_id = "b_omp", note = "" })',
+			"local capped_reads = 0",
+			"for _, c in ipairs(calls) do",
+			'  if c.method == "com.superlogical.terminal.clipboard_read" then capped_reads = capped_reads + 1 end',
+			"end",
+			"out.capped_reads = capped_reads",
+
+			"return out",
+		].join("\n");
+
+		const res = rexDo(["-e", script, "--json"]);
+		expect(res.status).toBe(0);
+		const out = JSON.parse(res.stdout) as Record<string, unknown>;
+		expect(out.missing_errors).toBe(true);
+		expect(out.bad_cid).toBe(true);
+		expect(out.not_found).toEqual({ sent: false, reason: "empty" });
+		expect(out.whitespace).toEqual({ sent: false, reason: "empty" });
+
+		expect(out.chunked).toEqual({ sent: true, target_block_id: "b_omp" });
+		expect(out.clip_calls).toEqual([
+			{ offset: 0, max_bytes: 32768 },
+			{ id: 7, offset: 7, max_bytes: 32761 },
+		]);
+		expect(out.chunked_write).toEqual({
+			session_id: "s2",
+			block_id: "b_omp",
+			args: {
+				data: "\u001b[200~Check this\n\n> line 1\n>\n> line 2\n\n\u001b[201~",
+			},
+		});
+		expect(out.chunked_queued).toEqual({
+			method: "session.select",
+			payload: { session_id: "s2" },
+		});
+
+		expect(out.direct).toEqual({ sent: true, target_block_id: "b_omp" });
+		expect(out.direct_clip_args).toEqual({ id: 3, offset: 0, max_bytes: 32768 });
+		expect(out.direct_write).toEqual({
+			session_id: "s2",
+			block_id: "b_omp",
+			args: {
+				data: "\u001b[200~> direct quote\n\n\u001b[201~",
+			},
+		});
+
+		expect(out.stale_rejected).toBe(true);
+		expect(out.capped).toEqual({ sent: true, target_block_id: "b_omp" });
+		expect(out.capped_reads).toBe(2);
 	});
 });

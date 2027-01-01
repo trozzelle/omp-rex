@@ -1,6 +1,6 @@
 # Rex configuration
 
-omp-rex can write two things into your Rex config: the `resume.trust.omp` rule, which lets Rex reopen `omp` sessions after a restart, and three Command Palette actions. `/rex setup` installs both; `/rex doctor` checks them.
+omp-rex can write two things into your Rex config: the `resume.trust.omp` rule, which lets Rex reopen `omp` sessions after a restart, and five Command Palette actions. `/rex setup` installs both; `/rex doctor` checks them.
 
 Config paths follow `REX_CONFIG` when it is set to an absolute path, then `$XDG_CONFIG_HOME/rex/`, then `~/.config/rex/`.
 
@@ -12,7 +12,7 @@ Read-only checks, each reported as `PASS`, `WARN` or `FAIL`, with the exact fix 
 - attached Rex clients
 - the omp-rex config file
 - the trust rule in the Rex Lua config, and how `init.lua` loads it
-- the Command Palette actions (`omp_agents`, `omp_launch`, `omp_send_tail`)
+- the Command Palette actions (`omp_agents`, `omp_launch`, `omp_send_tail`, `omp_confirm_close`, `omp_quote_clipboard`)
 - the PID resume trust record
 - `rex config check --json` and `rex terminfo status --json`
 - `.omp/omp-rex.json` presets
@@ -34,13 +34,26 @@ Interactive mode asks whether to apply every step, confirm each step, or cancel.
 
 ## Command Palette actions
 
-`omp.lua` (written by `/rex setup`, or by `/rex lua --write`) adds three actions to the Rex Command Palette:
+`omp.lua` (written by `/rex setup`, or by `/rex lua --write`) adds five actions to the Rex Command Palette:
 
 | Action | Palette entry | What it does |
 | --- | --- | --- |
 | `omp_agents` | OMP: Jump to Agent… | Lists terminal panes with their reported agent status (blocked and error first) and focuses the one you pick |
 | `omp_launch` | OMP: Launch Here… | Opens `omp` in a split, new window or floating pane in the focused pane's directory |
 | `omp_send_tail` | OMP: Send Pane Tail to OMP… | Pastes the end of a pane's output, with an optional note, into an `omp` pane |
+| `omp_confirm_close` | OMP: Close Pane Safely… | Closes an idle pane immediately, or asks for confirmation when a non-shell process or active agent is running |
+| `omp_quote_clipboard` | OMP: Quote Copied Text to OMP… | Reads the pane's last OSC 52 clipboard copy and pastes it as a Markdown blockquote, with an optional note, into an `omp` pane |
+
+All five actions use native Rex Lua APIs (including `com.superlogical.terminal.clipboard_read` for OSC 52 copies) and work across macOS, iOS, Linux, and Windows. Optional key bindings can be uncommented or added in `init.lua` after `require("omp")`:
+
+```lua
+rex.bind("alt+cmd+a", "omp_agents")
+rex.bind("alt+cmd+b", "omp_agents", { blocked_only = true })
+rex.bind("alt+cmd+l", "omp_launch")
+rex.bind("alt+cmd+t", "omp_send_tail")
+rex.bind("alt+cmd+w", "omp_confirm_close")
+rex.bind("alt+cmd+q", "omp_quote_clipboard")
+```
 
 To wire it by hand, add `require("omp")` to `init.lua` and run `rex config check && rex config reload`. `/rex status` and `/rex doctor` both show whether the actions are loaded.
 

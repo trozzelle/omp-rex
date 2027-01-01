@@ -135,7 +135,7 @@ A preset is a window of panes described in `.omp/omp-rex.json` in your project:
 
 ### Resuming sessions
 
-When Rex restarts, it can reopen each `omp` session where it was, provided your Rex config trusts the command. `/rex setup` writes that rule to `~/.config/rex/omp.lua`, together with three Command Palette actions (jump to an agent, launch `omp` here, send a pane's output to `omp`). It loads the file from `init.lua`, checks the config and reloads Rex. It shows the steps it will take and asks before changing anything; `--dry-run` only shows them.
+When Rex restarts, it can reopen each `omp` session where it was, provided your Rex config trusts the command. `/rex setup` writes that rule to `~/.config/rex/omp.lua`, together with five Command Palette actions (jump to an agent, launch `omp` here, send a pane's output to `omp`, close a pane safely, and quote copied text to `omp`). It loads the file from `init.lua`, checks the config and reloads Rex. It shows the steps it will take and asks before changing anything; `--dry-run` only shows them.
 
 Writing the rule by hand, customizing it, and upgrading from omp-rex 0.1: [docs/REX-CONFIG.md](docs/REX-CONFIG.md).
 
@@ -154,6 +154,7 @@ Settings are read from `~/.omp/agent/omp-rex/config.json` (or `$PI_CODING_AGENT_
 | `statusBar` | `true` | Show the `rex: N panes` indicator in OMP's status line |
 | `ambientRadar` | `"off"` | Watch other panes for blocked agents: `"off"`, `"session"` or `"server"` |
 | `ambientRadarIntervalMs` | `30000` | How often Ambient Radar polls when Rex can't stream events (`10000`–`300000` ms) |
+| `shortcuts` | `{ "focus": "ctrl+alt+r", "blocked": "ctrl+alt+b" }` | OMP keyboard shortcuts inside Rex (`focus` opens the pane picker; `blocked` jumps to the next blocked agent across sessions). Set either key to `false` or `"off"`, or `shortcuts: false` to disable both |
 
 Commands:
 

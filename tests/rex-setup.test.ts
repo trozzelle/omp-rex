@@ -262,7 +262,9 @@ describe("runRexDoctor", () => {
 		expect(report.summary).toContain("[FAIL] Rex config syntax");
 		expect(report.summary).toContain("[FAIL] Project presets");
 		expect(report.summary).toContain("[WARN] Rex terminfo");
-		expect(report.summary).toContain("[WARN] Command Palette actions: missing omp_launch, omp_send_tail");
+		expect(report.summary).toContain(
+			"[WARN] Command Palette actions: missing omp_launch, omp_send_tail, omp_confirm_close, omp_quote_clipboard",
+		);
 		expect(report.summary).toContain("[WARN] Attached clients: none (detached)");
 	});
 });
