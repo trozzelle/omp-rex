@@ -19,6 +19,41 @@ env:
   NODE_VERSION: "22"
 
 jobs:
+  lint:
+    name: Lint and PR hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check PR title follows Conventional Commits
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          re='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+$'
+          if [[ ! "$PR_TITLE" =~ $re ]]; then
+            echo "error: PR title must follow Conventional Commits (<type>(<scope>): <summary>), got: '$PR_TITLE'" >&2
+            exit 1
+          fi
+
+      - name: Install shellcheck and actionlint
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          printf '%s\n' "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run shellcheck and actionlint
+        run: |
+          set -euo pipefail
+          shellcheck scripts/omp/*.sh
+          actionlint .github/workflows/*.yml
+
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -196,7 +196,7 @@ bun run typecheck && bun test
 bun run smoke:omp   # loads the extension in a real omp and checks the CLI flag catalog
 ```
 
-Pushing a `vX.Y.Z` tag that matches `package.json` publishes a release: CI checks it, creates the GitHub release with the marketplace bundle, and moves `latest`. [CONTEXT.md](CONTEXT.md) defines the terms used in the code.
+Pushing a `vX.Y.Z` tag that matches `package.json` publishes a release: CI checks it, creates the GitHub release with the marketplace bundle, and moves `latest`. See [CONTRIBUTING.md](CONTRIBUTING.md), [CONTEXT.md](CONTEXT.md), [CHANGELOG.md](CHANGELOG.md), and [SECURITY.md](SECURITY.md) for contributor standards, domain terminology, release history, and security boundaries.
 
 ## License
 
