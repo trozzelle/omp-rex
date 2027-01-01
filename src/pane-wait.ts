@@ -25,8 +25,10 @@ import {
 	outcomeDetails,
 	patternCursorState,
 } from "./pane-wait-report.ts";
+import { startSingleWaitProgress, type PaneWaitProgressCallback } from "./pane-wait-progress.ts";
 import type { ReleaseBlockSuppression, SuppressBlockEventsOptions } from "./pane-watcher.ts";
 import type { RexClient, RexServerScope } from "./rex.ts";
+import { sanitizeSingleLine } from "./text.ts";
 
 export interface PaneWaitDeps extends WaitPrimitiveDeps {
 	readonly rex: WaitPrimitiveDeps["rex"] & Pick<RexClient, "closeBlocks">;
@@ -266,6 +268,7 @@ export interface PaneWaitRequest {
 	readonly extraDetails?: Record<string, unknown>;
 	readonly timers: PaneWaitTimers;
 	readonly signal?: AbortSignal;
+	readonly onProgress?: PaneWaitProgressCallback;
 }
 
 export type PaneWaitReport =
@@ -311,16 +314,57 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 		fn?.({ exitHandled });
 	};
 	let cursorReset = false;
+	let stopProgress: (() => void) | undefined;
+	let progressAbort: AbortController | undefined;
+	const onOuterAbort = (): void => {
+		progressAbort?.abort();
+	};
 	try {
-		const result = await runWaitCondition(deps, sessionId, entry, {
-			condition,
-			timeoutSeconds: request.timeoutSeconds,
-			timers,
-			signal,
-			onCursorReset: () => {
-				cursorReset = true;
-			},
-		});
+		if (request.onProgress) {
+			progressAbort = new AbortController();
+			if (signal?.aborted) progressAbort.abort();
+			else signal?.addEventListener("abort", onOuterAbort, { once: true });
+			const progressSignal = progressAbort.signal;
+			stopProgress = startSingleWaitProgress({
+				action: request.action,
+				entry,
+				condition,
+				getEntry: () => deps.registry.get(entry.blockId, where),
+				...(request.includeOutput
+					? {
+							captureTailLine: async () => {
+								const res = await deps.rex.captureBlock(entry.blockId, progressSignal, paneServerScope(entry));
+								if (!res.ok) return undefined;
+								const lines = normalizeCaptureLines(res.text);
+								for (let i = lines.length - 1; i >= 0; i--) {
+									const clean = sanitizeSingleLine(lines[i]!, 100);
+									if (clean.length > 0) return clean;
+								}
+								return undefined;
+							},
+						}
+					: {}),
+				timers,
+				signal: progressSignal,
+				onProgress: request.onProgress,
+			});
+		}
+		let result: PaneWaitResult;
+		try {
+			result = await runWaitCondition(deps, sessionId, entry, {
+				condition,
+				timeoutSeconds: request.timeoutSeconds,
+				timers,
+				signal,
+				onCursorReset: () => {
+					cursorReset = true;
+				},
+			});
+		} finally {
+			signal?.removeEventListener("abort", onOuterAbort);
+			progressAbort?.abort();
+			stopProgress?.();
+		}
 		if (result.outcome === "aborted") return { ok: false, error: abortError };
 		if (result.outcome === "error") {
 			return { ok: false, error: `Failed waiting for pane ${paneRef}: ${result.error}` };

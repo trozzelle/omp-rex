@@ -50,31 +50,37 @@ if grep -qiE "failed to load extension|syntaxerror|cannot find module|referencee
 fi
 
 echo "smoke: verifying isolated registration with and without REX_BLOCK"
-bun -e '
+env -u PI_CODING_AGENT_DIR -u PI_CONFIG_DIR -u PI_CONFIG_FILES -u OMP_PROFILE -u PI_PROFILE \
+	-u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u REX_BLOCK \
+	HOME="$scratch/home" \
+	bun -e '
 const mod = await import(process.argv[1]);
+const homeDir = process.argv[2];
 function collect(env: Record<string, string>) {
 	const tools: string[] = [];
 	const commands: string[] = [];
-	const ext = mod.createOmpRexExtension({ env, argv: ["omp", "cli.ts"] });
+	const shortcuts: string[] = [];
+	const ext = mod.createOmpRexExtension({ env, homeDir, argv: ["omp", "cli.ts"] });
 	ext({
 		on() {},
 		registerCommand(name: string) { commands.push(name); },
 		registerTool(tool: { name: string }) { tools.push(tool.name); },
+		registerShortcut(shortcut: string) { shortcuts.push(shortcut); },
 	});
-	return { tools, commands };
+	return { tools, commands, shortcuts };
 }
 const inside = collect({ REX_BLOCK: "block:01a23398-93af-7eb1-ab9c-538faaaecde3" });
-if (!inside.commands.includes("rex") || !inside.tools.includes("rex_pane") || !inside.tools.includes("rex_remote")) {
-	console.error("FAIL: expected /rex, rex_pane, and rex_remote inside Rex, got:", inside);
+if (!inside.commands.includes("rex") || !inside.tools.includes("rex_pane") || !inside.tools.includes("rex_remote") || inside.shortcuts.length !== 2) {
+	console.error("FAIL: expected /rex, rex_pane, rex_remote, and 2 shortcuts inside Rex, got:", inside);
 	process.exit(1);
 }
 const outside = collect({});
-if (!outside.commands.includes("rex") || outside.tools.includes("rex_pane") || outside.tools.includes("rex_remote")) {
-	console.error("FAIL: expected only /rex outside Rex, got:", outside);
+if (!outside.commands.includes("rex") || outside.tools.includes("rex_pane") || outside.tools.includes("rex_remote") || outside.shortcuts.length !== 0) {
+	console.error("FAIL: expected only /rex and 0 shortcuts outside Rex, got:", outside);
 	process.exit(1);
 }
 console.log("smoke: isolated registration OK");
-' "$scratch/plugin/extensions/index.ts"
+' "$scratch/plugin/extensions/index.ts" "$scratch/home"
 
 echo "smoke: verifying CLI flag catalog against omp --help"
 env -u PI_CODING_AGENT_DIR -u PI_CONFIG_DIR -u PI_CONFIG_FILES -u OMP_PROFILE -u PI_PROFILE \

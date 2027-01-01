@@ -51,7 +51,8 @@ import {
 	type WaitConditionSpec,
 	type WaitForMode,
 } from "./pane-wait-primitives.ts";
-import { removeClosedBlock, runPaneWait, type PaneWaitReport } from "./pane-wait.ts";
+import type { PaneWaitProgressCallback } from "./pane-wait-progress.ts";
+import { removeClosedBlock, runPaneWait, type CloseOn, type PaneWaitReport } from "./pane-wait.ts";
 import type {
 	BlockEventListener,
 	BlockEventScope,
@@ -105,14 +106,26 @@ import {
 	type RexProgramStatus,
 	type RexSessionSummary,
 } from "./rex.ts";
+import {
+	renderRexPaneCall,
+	renderRexPaneResult,
+	type RexUiComponent,
+	type RexUiTheme,
+	type ToolRenderOptions,
+} from "./rex-ui.ts";
 import { sanitizeSingleLine } from "./text.ts";
 import { clearUnrefTimer, setUnrefTimer } from "./timers.ts";
+
+export const CLOSE_ON_EXIT_MODES = ["on_success", "always", "never"] as const;
+export type CloseOnExitMode = (typeof CLOSE_ON_EXIT_MODES)[number];
+export type CloseOnExitOption = boolean | CloseOnExitMode;
 
 const SHELL_MODES = ["login", "interactive", "none"] as const;
 type ShellMode = (typeof SHELL_MODES)[number];
 const VALID_SHELL_MODES: ReadonlySet<string> = new Set(SHELL_MODES);
 const VALID_WAIT_FOR_MODES: ReadonlySet<string> = new Set(WAIT_FOR_MODES);
 const VALID_RETURN_WHEN_MODES: ReadonlySet<string> = new Set(RETURN_WHEN_MODES);
+const VALID_CLOSE_ON_EXIT_MODES: ReadonlySet<string> = new Set(CLOSE_ON_EXIT_MODES);
 
 const REX_PANE_ACTIONS = [
 	"spawn",
@@ -148,7 +161,7 @@ export interface RexPaneToolParams {
 	readonly shell?: ShellMode;
 	readonly wakeOnFail?: boolean;
 	readonly timeoutSeconds?: number;
-	readonly closeOnExit?: boolean;
+	readonly closeOnExit?: CloseOnExitOption;
 	readonly includeOutput?: boolean;
 	readonly includeSessionBlocks?: boolean;
 	readonly target?: string;
@@ -209,6 +222,8 @@ export interface RexPaneToolContext {
 	readonly cwd?: string;
 }
 
+export type RexPaneToolUpdateCallback = (partial: RexPaneToolResult) => void;
+
 export interface RexPaneToolDefinition {
 	readonly name: "rex_pane";
 	readonly label: string;
@@ -218,9 +233,20 @@ export interface RexPaneToolDefinition {
 		toolCallId: string,
 		params: RexPaneToolParams,
 		signal?: AbortSignal,
-		onUpdate?: unknown,
+		onUpdate?: RexPaneToolUpdateCallback,
 		ctx?: RexPaneToolContext,
 	): Promise<RexPaneToolResult>;
+	renderCall?: (
+		args: RexPaneToolParams,
+		options: ToolRenderOptions | undefined,
+		theme?: RexUiTheme,
+	) => RexUiComponent | undefined;
+	renderResult?: (
+		result: RexPaneToolResult,
+		options: ToolRenderOptions | undefined,
+		theme?: RexUiTheme,
+		args?: RexPaneToolParams,
+	) => RexUiComponent | undefined;
 }
 
 export interface RexPaneToolDeps {
@@ -384,9 +410,47 @@ const PARAM_DEFAULTS: Readonly<Record<string, unknown>> = {
 	allowHiddenInput: false,
 };
 
+function makeProgressEmitter(
+	onUpdate: RexPaneToolUpdateCallback | undefined,
+): PaneWaitProgressCallback | undefined {
+	if (typeof onUpdate !== "function") return undefined;
+	return (update) => {
+		try {
+			onUpdate({
+				content: [{ type: "text", text: update.text }],
+				details: update.details as unknown as Record<string, unknown>,
+			});
+		} catch {
+			// Streaming progress is best-effort; never interrupt a wait.
+		}
+	};
+}
+
+function isOptionalCloseOnExit(value: unknown): value is CloseOnExitOption | undefined {
+	return (
+		value === undefined ||
+		typeof value === "boolean" ||
+		(typeof value === "string" && VALID_CLOSE_ON_EXIT_MODES.has(value))
+	);
+}
+
+function resolveCloseOn(
+	option: CloseOnExitOption | undefined,
+	defaults: { readonly omitted: CloseOn; readonly whenTrue: CloseOn },
+): CloseOn {
+	if (option === undefined) return defaults.omitted;
+	if (option === false || option === "never") return "never";
+	if (option === "on_success") return "clean";
+	if (option === "always") return "any_exit";
+	return defaults.whenTrue;
+}
+
 /** True when `key` is set to something other than its no-op default. */
 function isExplicit(raw: Record<string, unknown>, key: string): boolean {
-	return raw[key] !== undefined && raw[key] !== PARAM_DEFAULTS[key];
+	const value = raw[key];
+	if (value === undefined || value === PARAM_DEFAULTS[key]) return false;
+	if (key === "closeOnExit" && value === "never") return false;
+	return true;
 }
 
 function resolveMaxLines(lines: number | undefined, config: OmpRexConfig): number {
@@ -659,7 +723,7 @@ interface WaitOutputArgs {
 	readonly timeoutSeconds?: number;
 	readonly lines?: number;
 	readonly includeOutput: boolean;
-	readonly closeOnExit?: boolean;
+	readonly closeOnExit?: CloseOnExitOption;
 }
 
 interface WaitArgs extends WaitOutputArgs {
@@ -689,7 +753,11 @@ function validateWaitOutputArgs(
 	if (!isOptionalBoolean(raw.includeOutput)) {
 		return invalid(`${action} includeOutput must be a boolean.`);
 	}
-	if (!isOptionalBoolean(raw.closeOnExit)) return invalid(`${action} closeOnExit must be a boolean.`);
+	if (!isOptionalCloseOnExit(raw.closeOnExit)) {
+		return invalid(
+			`${action} closeOnExit must be a boolean or one of: ${CLOSE_ON_EXIT_MODES.join(", ")}.`,
+		);
+	}
 	return {
 		ok: true,
 		value: {
@@ -855,6 +923,7 @@ async function handleSpawn(
 	timers: PaneWaitTimers,
 	signal?: AbortSignal,
 	ctx?: RexPaneToolContext,
+	onProgress?: PaneWaitProgressCallback,
 ): Promise<RexPaneToolResult> {
 	const common = validateCommonSpawnArgs(raw, "spawn");
 	if (!common.ok) return common.result;
@@ -926,7 +995,7 @@ async function handleSpawn(
 				sessionId: session.sessionId,
 				condition,
 				timeoutSeconds: clampInt(waitArgs.timeoutSeconds ?? defaultWaitTimeoutSeconds([condition]), 1, 3600),
-				closeOn: waitArgs.closeOnExit === true ? "clean" : "never",
+				closeOn: resolveCloseOn(waitArgs.closeOnExit, { omitted: "never", whenTrue: "clean" }),
 				includeOutput: waitArgs.includeOutput,
 				maxLines: resolveMaxLines(waitArgs.lines, deps.config),
 				warnings: spawnWarning ? [spawnWarning] : [],
@@ -938,6 +1007,7 @@ async function handleSpawn(
 				},
 				timers,
 				signal,
+				onProgress,
 			}),
 		);
 	}
@@ -1729,6 +1799,7 @@ async function handleHandoff(
 	timers: PaneWaitTimers,
 	signal?: AbortSignal,
 	ctx?: RexPaneToolContext,
+	onProgress?: PaneWaitProgressCallback,
 ): Promise<RexPaneToolResult> {
 	if (raw.host !== undefined || raw.session !== undefined) {
 		return errorResult("handoff runs in the local Rex session; host and session do not apply.");
@@ -1819,13 +1890,14 @@ async function handleHandoff(
 		sessionId: session.sessionId,
 		condition: { kind: "exit" },
 		timeoutSeconds: clampInt(waitArgs.value.timeoutSeconds ?? 300, 5, 3600),
-		closeOn: waitArgs.value.closeOnExit === undefined ? "clean" : waitArgs.value.closeOnExit ? "any_exit" : "never",
+		closeOn: resolveCloseOn(waitArgs.value.closeOnExit, { omitted: "clean", whenTrue: "any_exit" }),
 		includeOutput: waitArgs.value.includeOutput,
 		maxLines: resolveMaxLines(waitArgs.value.lines, deps.config),
 		warnings: spawnWarning ? [spawnWarning] : [],
 		extraDetails: { action: "handoff", placement: entry.placement },
 		timers,
 		signal,
+		onProgress,
 	});
 	// Give focus back once the human is done; a timed-out handoff keeps the floating pane focused.
 	if (report.ok && (report.details.outcome === "exited" || report.details.outcome === "closed")) {
@@ -1839,6 +1911,7 @@ async function handleWait(
 	deps: RexPaneToolDeps,
 	timers: PaneWaitTimers,
 	signal?: AbortSignal,
+	onProgress?: PaneWaitProgressCallback,
 ): Promise<RexPaneToolResult> {
 	const waitArgs = validateWaitArgs(raw, "wait");
 	if (!waitArgs.ok) return waitArgs.result;
@@ -1847,7 +1920,7 @@ async function handleWait(
 		return errorResult("wait accepts either target or targets, not both.");
 	}
 	if (raw.targets !== undefined) {
-		return handleMultiWait(raw, waitArgs.value, deps, timers, signal);
+		return handleMultiWait(raw, waitArgs.value, deps, timers, signal, onProgress);
 	}
 	if (raw.target === undefined) {
 		return errorResult("wait requires target (one pane) or targets (several panes).");
@@ -1856,7 +1929,8 @@ async function handleWait(
 		return errorResult("wait returnWhen applies only with targets.");
 	}
 
-	const target = resolveWaitTarget(raw.target, waitArgs.value.closeOnExit === true, deps.registry);
+	const closeOn = resolveCloseOn(waitArgs.value.closeOnExit, { omitted: "never", whenTrue: "clean" });
+	const target = resolveWaitTarget(raw.target, closeOn !== "never", deps.registry);
 	if (!target.ok) return target.result;
 	const { entry } = target;
 	const condition = resolveWaitCondition(waitArgs.value.spec, entry.workerMode);
@@ -1866,11 +1940,12 @@ async function handleWait(
 			entry,
 			condition,
 			timeoutSeconds: clampInt(waitArgs.value.timeoutSeconds ?? defaultWaitTimeoutSeconds([condition]), 1, 3600),
-			closeOn: waitArgs.value.closeOnExit === true ? "clean" : "never",
+			closeOn,
 			includeOutput: waitArgs.value.includeOutput,
 			maxLines: resolveMaxLines(waitArgs.value.lines, deps.config),
 			timers,
 			signal,
+			onProgress,
 		}),
 	);
 }
@@ -1881,6 +1956,7 @@ async function handleMultiWait(
 	deps: RexPaneToolDeps,
 	timers: PaneWaitTimers,
 	signal?: AbortSignal,
+	onProgress?: PaneWaitProgressCallback,
 ): Promise<RexPaneToolResult> {
 	const { targets } = raw;
 	if (
@@ -1897,11 +1973,12 @@ async function handleMultiWait(
 		);
 	}
 
+	const closeOn = resolveCloseOn(args.closeOnExit, { omitted: "never", whenTrue: "clean" });
 	// Every target is resolved and checked before any wait starts.
 	const entries: PaneEntry[] = [];
 	const seen = new Set<string>();
 	for (const value of targets) {
-		const target = resolveWaitTarget(value, args.closeOnExit === true, deps.registry);
+		const target = resolveWaitTarget(value, closeOn !== "never", deps.registry);
 		if (!target.ok) return target.result;
 		const { entry } = target;
 		const key = paneKey(entry.blockId, entry.host);
@@ -1921,11 +1998,12 @@ async function handleMultiWait(
 			spec: args.spec,
 			returnWhen: raw.returnWhen ?? "all",
 			timeoutSeconds: clampInt(args.timeoutSeconds ?? defaultWaitTimeoutSeconds(conditions), 1, 3600),
-			closeOn: args.closeOnExit === true ? "clean" : "never",
+			closeOn,
 			includeOutput: args.includeOutput,
 			maxLines: resolveMaxLines(args.lines, deps.config),
 			timers,
 			signal,
+			onProgress,
 		}),
 	);
 }
@@ -2021,6 +2099,7 @@ async function handleWorker(
 	timers: PaneWaitTimers,
 	signal?: AbortSignal,
 	ctx?: RexPaneToolContext,
+	onProgress?: PaneWaitProgressCallback,
 ): Promise<RexPaneToolResult> {
 	const worker = parseOmpWorkerOptions(raw);
 	if (!worker.ok) return errorResult(worker.error);
@@ -2129,7 +2208,7 @@ async function handleWorker(
 			sessionId: session.sessionId,
 			condition: resolveWaitCondition(waitArgs.spec, mode),
 			timeoutSeconds: clampInt(waitArgs.timeoutSeconds ?? 300, 1, 3600),
-			closeOn: waitArgs.closeOnExit === true ? "clean" : "never",
+			closeOn: resolveCloseOn(waitArgs.closeOnExit, { omitted: "never", whenTrue: "clean" }),
 			includeOutput: waitArgs.includeOutput,
 			maxLines: resolveMaxLines(waitArgs.lines, deps.config),
 			warnings,
@@ -2142,6 +2221,7 @@ async function handleWorker(
 			},
 			timers,
 			signal,
+			onProgress,
 		}),
 	);
 }
@@ -2244,9 +2324,12 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 						"For handoff (5-3600, default 300), spawn/worker with wait=true (1-3600; default 120, or 300 for status waits and workers), or wait (1-3600, default 120 for exit/port/pattern, 300 for status): max seconds to wait. With targets, the timeout is shared by every pane.",
 				},
 				closeOnExit: {
-					type: "boolean",
+					anyOf: [
+						{ type: "boolean" },
+						{ type: "string", enum: [...CLOSE_ON_EXIT_MODES] },
+					],
 					description:
-						"For handoff (default closes on exit 0; true closes after any exit, false keeps it open), wait, or spawn/worker with wait=true (owned panes only, default false): auto-close owned panes on clean completion (exit 0 or status=done). Port and pattern matches never close a pane. Rejected for watched panes.",
+						"For handoff (default 'on_success'; true/'always' closes after any exit, false/'never' keeps it open), wait, or spawn/worker with wait=true (owned panes only, default 'never'): 'on_success' (or true) closes on exit 0 or status=done, 'always' closes after any exit, 'never' (or false) keeps the pane open. Port and pattern matches never close a pane. Rejected for watched panes except 'never'/false.",
 				},
 				includeOutput: {
 					type: "boolean",
@@ -2441,7 +2524,15 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 			required: ["action"],
 		},
 
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+		renderCall(args, options, theme) {
+			return renderRexPaneCall(args, options, theme);
+		},
+
+		renderResult(result, options, theme, args) {
+			return renderRexPaneResult(result, options, theme, args);
+		},
+
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			if (signal?.aborted) {
 				return errorResult("rex_pane operation aborted.");
 			}
@@ -2495,9 +2586,10 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				}
 			}
 
+			const onProgress = makeProgressEmitter(onUpdate);
 			switch (raw.action) {
 				case "spawn":
-					return handleSpawn(raw, deps, timers, signal, ctx);
+					return handleSpawn(raw, deps, timers, signal, ctx, onProgress);
 				case "list":
 					return handleList(raw, deps, nowMs, signal);
 				case "read":
@@ -2507,13 +2599,13 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				case "close":
 					return handleClose(raw, deps, signal);
 				case "handoff":
-					return handleHandoff(raw, deps, timers, signal, ctx);
+					return handleHandoff(raw, deps, timers, signal, ctx, onProgress);
 				case "wait":
-					return handleWait(raw, deps, timers, signal);
+					return handleWait(raw, deps, timers, signal, onProgress);
 				case "agents":
 					return handleAgents(raw, deps, nowMs, signal);
 				case "worker":
-					return handleWorker(raw, deps, timers, signal, ctx);
+					return handleWorker(raw, deps, timers, signal, ctx, onProgress);
 				case "layout":
 					return handleLayout(raw, deps, signal, ctx);
 				case "inspect":

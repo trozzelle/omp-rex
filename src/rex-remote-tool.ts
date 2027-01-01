@@ -17,6 +17,13 @@ import {
 	type RexHomeInfo,
 	type RexServerForwardInfo,
 } from "./rex.ts";
+import {
+	renderRexRemoteCall,
+	renderRexRemoteResult,
+	type RexUiComponent,
+	type RexUiTheme,
+	type ToolRenderOptions,
+} from "./rex-ui.ts";
 import { sanitizeSingleLine } from "./text.ts";
 
 const REX_REMOTE_ACTIONS = ["hosts", "open", "forward", "cp"] as const;
@@ -92,6 +99,17 @@ export interface RexRemoteToolDefinition {
 		onUpdate?: unknown,
 		ctx?: unknown,
 	): Promise<RexRemoteToolResult>;
+	renderCall?: (
+		args: RexRemoteToolParams,
+		options: ToolRenderOptions | undefined,
+		theme?: RexUiTheme,
+	) => RexUiComponent | undefined;
+	renderResult?: (
+		result: RexRemoteToolResult,
+		options: ToolRenderOptions | undefined,
+		theme?: RexUiTheme,
+		args?: RexRemoteToolParams,
+	) => RexUiComponent | undefined;
 }
 
 export interface RexRemoteToolDeps {
@@ -1029,6 +1047,14 @@ export function createRexRemoteTool(deps: RexRemoteToolDeps): RexRemoteToolDefin
 				},
 			},
 			required: ["action"],
+		},
+
+		renderCall(args, options, theme) {
+			return renderRexRemoteCall(args, options, theme);
+		},
+
+		renderResult(result, options, theme, args) {
+			return renderRexRemoteResult(result, options, theme, args);
 		},
 
 		async execute(_toolCallId, params, signal) {

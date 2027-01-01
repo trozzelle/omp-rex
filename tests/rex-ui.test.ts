@@ -11,7 +11,12 @@ import {
 	buildWatchPickerItems,
 	formatRexStatusBar,
 	renderPaneEventCard,
+	renderRexPaneCall,
+	renderRexPaneResult,
+	renderRexRemoteCall,
+	renderRexRemoteResult,
 	type RexUiTheme,
+	type ToolResultLike,
 } from "../src/rex-ui.ts";
 import { REX_TERMINAL_CREATOR, type RexBlockInfo, type RexProgramStatus } from "../src/rex.ts";
 
@@ -803,5 +808,457 @@ describe("buildRemoteWatchPickerItems", () => {
 			true,
 		);
 		expect(sanitized[0]?.label).toBe("job [rem333] (untracked, session session: bad id, host: gpu-box)");
+	});
+});
+
+function stripThemeTags(text: string): string {
+	return text.replace(/<\/?\w+>/g, "");
+}
+
+describe("renderRexPaneCall", () => {
+	test("returns undefined when args is not a plain object with a non-empty string action", () => {
+		expect(renderRexPaneCall(undefined, undefined)).toBeUndefined();
+		expect(renderRexPaneCall(null, undefined)).toBeUndefined();
+		expect(renderRexPaneCall("spawn", undefined)).toBeUndefined();
+		expect(renderRexPaneCall(["spawn"], undefined)).toBeUndefined();
+		expect(renderRexPaneCall({}, undefined)).toBeUndefined();
+		expect(renderRexPaneCall({ action: 42 }, undefined)).toBeUndefined();
+		expect(renderRexPaneCall({ action: "" }, undefined)).toBeUndefined();
+		expect(renderRexPaneCall({ action: "  \u001b[0m" }, undefined)).toBeUndefined();
+	});
+
+	test("formats spawn, worker, and handoff calls concisely with optional host and flags", () => {
+		expect(
+			renderRexPaneCall(
+				{
+					action: "spawn",
+					label: "tests",
+					placement: "split-right",
+					host: "gpu-box",
+					command: ["bun", "test", "tests/rex-ui.test.ts"],
+					wait: true,
+				},
+				undefined,
+			)?.render(200),
+		).toEqual(['rex_pane spawn "tests" [split-right] @gpu-box · bun test tests/rex-ui.test.ts (wait)']);
+
+		expect(
+			renderRexPaneCall(
+				{
+					action: "worker",
+					label: "reviewer",
+					mode: "interactive",
+					placement: "tab",
+					host: "dev-vm",
+					wait: true,
+				},
+				undefined,
+			)?.render(200),
+		).toEqual(['rex_pane worker "reviewer" (interactive) [tab] @dev-vm (wait)']);
+
+		expect(
+			renderRexPaneCall(
+				{
+					action: "handoff",
+					label: "auth",
+					command: ["gh", "auth", "login"],
+				},
+				undefined,
+			)?.render(200),
+		).toEqual(['rex_pane handoff "auth" [float] · gh auth login']);
+	});
+
+	test("formats wait calls for single target, fan-in targets, and wait conditions", () => {
+		expect(
+			renderRexPaneCall({ action: "wait", target: "abc123", port: 3000 }, undefined)?.render(200),
+		).toEqual(["rex_pane wait abc123 (port 3000)"]);
+		expect(
+			renderRexPaneCall(
+				{ action: "wait", targets: ["api", "web"], pattern: "READY", host: "gpu-box" },
+				undefined,
+			)?.render(200),
+		).toEqual(['rex_pane wait [api, web] @gpu-box (pattern "READY")']);
+		expect(
+			renderRexPaneCall({ action: "wait", target: "worker1", waitFor: "status" }, undefined)?.render(200),
+		).toEqual(["rex_pane wait worker1 (status)"]);
+		expect(
+			renderRexPaneCall({ action: "wait", target: "job1", waitFor: "exit" }, undefined)?.render(200),
+		).toEqual(["rex_pane wait job1 (exit)"]);
+	});
+
+	test("formats read, send, inspect, reset, clipboard, close, layout, agents, and list", () => {
+		expect(
+			renderRexPaneCall(
+				{ action: "read", target: "abc123", sinceLastRead: true, lines: 40 },
+				undefined,
+			)?.render(200),
+		).toEqual(["rex_pane read abc123 (sinceLastRead, 40 lines)"]);
+		expect(
+			renderRexPaneCall({ action: "read", target: "abc123", lines: 1 }, undefined)?.render(200),
+		).toEqual(["rex_pane read abc123 (1 line)"]);
+		expect(
+			renderRexPaneCall(
+				{ action: "send", target: "abc123", text: "ls", keys: ["Enter"] },
+				undefined,
+			)?.render(200),
+		).toEqual(["rex_pane send abc123 (text, 1 key)"]);
+		expect(
+			renderRexPaneCall({ action: "send", target: "abc123", keys: ["C-c", "Enter"] }, undefined)?.render(200),
+		).toEqual(["rex_pane send abc123 (2 keys)"]);
+		expect(
+			renderRexPaneCall({ action: "clipboard", target: "abc123", clipboardId: 3 }, undefined)?.render(200),
+		).toEqual(["rex_pane clipboard abc123 (id 3)"]);
+		expect(
+			renderRexPaneCall({ action: "inspect", target: "abc123", host: "box" }, undefined)?.render(200),
+		).toEqual(["rex_pane inspect abc123 @box"]);
+		expect(
+			renderRexPaneCall({ action: "reset", target: "abc123" }, undefined)?.render(200),
+		).toEqual(["rex_pane reset abc123"]);
+		expect(
+			renderRexPaneCall({ action: "close", target: "abc123" }, undefined)?.render(200),
+		).toEqual(["rex_pane close abc123"]);
+		expect(
+			renderRexPaneCall({ action: "layout", op: "dock", target: "abc123", anchor: "self" }, undefined)?.render(200),
+		).toEqual(["rex_pane layout dock abc123 -> self"]);
+		expect(
+			renderRexPaneCall(
+				{ action: "agents", scope: "server", state: "blocked", host: "gpu-box" },
+				undefined,
+			)?.render(200),
+		).toEqual(["rex_pane agents server blocked @gpu-box"]);
+		expect(
+			renderRexPaneCall({ action: "list", host: "gpu-box" }, undefined)?.render(200),
+		).toEqual(["rex_pane list @gpu-box"]);
+	});
+
+	test("paints action header in accent and details in dim, clips width, and sanitizes control chars", () => {
+		const [themed] =
+			renderRexPaneCall(
+				{ action: "spawn", label: "ev\u001b[31mil\u202e\nlab", command: ["echo", "\u0007hi"] },
+				undefined,
+				markerTheme,
+			)?.render(200) ?? [];
+		expect(themed).toBe('<accent>rex_pane spawn</accent><dim> "ev il lab" · echo hi</dim>');
+
+		const comp = renderRexPaneCall(
+			{ action: "spawn", label: "long-label", command: ["very-long-command-arg"] },
+			undefined,
+			markerTheme,
+		);
+		for (const width of [1, 8, 16, 28]) {
+			const [line] = comp?.render(width) ?? [];
+			expect(Array.from(stripThemeTags(line)).length).toBeLessThanOrEqual(width);
+		}
+		expect(stripThemeTags(comp?.render(10)?.[0] ?? "")).toBe("rex_pane …");
+		expect(comp?.render(10)?.[0]).toBe("<accent>rex_pane …</accent>");
+		expect(comp?.render(Number.NaN)).toHaveLength(1);
+	});
+});
+
+describe("renderRexPaneResult", () => {
+	test("renders partial and progress updates as a single clipped accent line", () => {
+		const partial = renderRexPaneResult(
+			{ content: [{ type: "text", text: "Waiting\u001b[31m for\nready\u202e" }] },
+			{ isPartial: true, spinnerFrame: 2 },
+			markerTheme,
+		);
+		expect(partial?.render(80)).toEqual(["<accent>Waiting for ready</accent>"]);
+		expect(stripThemeTags(partial?.render(10)?.[0] ?? "")).toBe("Waiting f…");
+
+		const progress = renderRexPaneResult(
+			{ content: [{ type: "text", text: "" }], details: { progress: true } },
+			{ expanded: true },
+			markerTheme,
+			{ action: "wait" },
+		);
+		expect(progress?.render(80)).toEqual(["<accent>rex_pane wait</accent>"]);
+	});
+
+	test("collapsed card shows status glyph, headline, optional expand hint, and trims blank outer lines", () => {
+		const single: ToolResultLike = {
+			content: [{ type: "text", text: "\r\n  Spawned pane [abc123]\r\n\r\n" }],
+		};
+		expect(renderRexPaneResult(single, { expanded: false }, markerTheme)?.render(200)).toEqual([
+			"<success>✓ Spawned pane [abc123]</success>",
+		]);
+
+		const multi: ToolResultLike = {
+			content: [{ type: "text", text: "Output:\nline 1\nline 2\nline 3\n" }],
+		};
+		expect(renderRexPaneResult(multi, undefined, markerTheme)?.render(200)).toEqual([
+			"<success>✓ Output:</success><dim> (expand for 3 lines)</dim>",
+		]);
+
+		const oneBody: ToolResultLike = {
+			content: [{ type: "text", text: "Header\nonly body" }],
+		};
+		expect(renderRexPaneResult(oneBody, undefined, markerTheme)?.render(200)).toEqual([
+			"<success>✓ Header</success><dim> (expand for 1 line)</dim>",
+		]);
+
+		const emptyWithArgs: ToolResultLike = { content: [{ type: "text", text: "  \n" }] };
+		expect(renderRexPaneResult(emptyWithArgs, undefined, markerTheme, { action: "close" })?.render(200)).toEqual([
+			"<success>✓ rex_pane close</success>",
+		]);
+		expect(renderRexPaneResult({ content: [] }, undefined, markerTheme)?.render(200)).toEqual([
+			"<success>✓ done</success>",
+		]);
+	});
+
+	test("distinguishes error, non-zero exit, clean exit, and warning outcomes", () => {
+		expect(
+			renderRexPaneResult(
+				{ content: [{ type: "text", text: "boom" }], isError: true },
+				undefined,
+				markerTheme,
+			)?.render(120),
+		).toEqual(["<error>✗ boom</error>"]);
+		expect(
+			renderRexPaneResult(
+				{ content: [{ type: "text", text: "failed" }], details: { outcome: "status_error" } },
+				undefined,
+				markerTheme,
+			)?.render(120),
+		).toEqual(["<error>✗ failed</error>"]);
+		expect(
+			renderRexPaneResult(
+				{ content: [{ type: "text", text: "exited 2" }], details: { outcome: "exited", exitCode: 2 } },
+				undefined,
+				markerTheme,
+			)?.render(120),
+		).toEqual(["<error>✗ exited 2</error>"]);
+		expect(
+			renderRexPaneResult(
+				{ content: [{ type: "text", text: "exited 0" }], details: { outcome: "exited", exitCode: 0 } },
+				undefined,
+				markerTheme,
+			)?.render(120),
+		).toEqual(["<success>✓ exited 0</success>"]);
+		expect(
+			renderRexPaneResult(
+				{ content: [{ type: "text", text: "timed out" }], details: { outcome: "timed_out" } },
+				undefined,
+				markerTheme,
+			)?.render(120),
+		).toEqual(["<warning>⚠ timed out</warning>"]);
+		expect(
+			renderRexPaneResult(
+				{ content: [{ type: "text", text: "waiting for input" }], details: { outcome: "status_blocked" } },
+				undefined,
+				markerTheme,
+			)?.render(120),
+		).toEqual(["<warning>⚠ waiting for input</warning>"]);
+		expect(
+			renderRexPaneResult(
+				{
+					content: [{ type: "text", text: "aborted" }],
+					isError: true,
+					details: { outcome: "timed_out" },
+				},
+				undefined,
+				markerTheme,
+			)?.render(120),
+		).toEqual(["<error>✗ aborted</error>"]);
+	});
+
+	test("expanded card indents body lines in toolOutput, caps at 60 lines, and shows truncation notice", () => {
+		const body = Array.from({ length: 75 }, (_, i) => `row ${i + 1}`);
+		const result: ToolResultLike = {
+			content: [{ type: "text", text: ["Headline", ...body].join("\n") }],
+		};
+		const comp = renderRexPaneResult(result, { expanded: true }, markerTheme);
+		const lines = comp?.render(120) ?? [];
+		expect(lines).toHaveLength(62);
+		expect(lines[0]).toBe("<success>✓ Headline</success>");
+		expect(lines[1]).toBe("<toolOutput>  row 1</toolOutput>");
+		expect(lines[60]).toBe("<toolOutput>  row 60</toolOutput>");
+		expect(lines[61]).toBe("<dim>  … (+15 more lines)</dim>");
+
+		comp?.invalidate();
+		expect(comp?.render(120)).toEqual(lines);
+	});
+
+	test("clips lines to width and strips ANSI, control, and format characters", () => {
+		const result: ToolResultLike = {
+			content: [
+				{
+					type: "text",
+					text: "Head\u001b[31m line\u0007\u202e\r\nbody \u001b]0;t\u0007line\u200b very long output here",
+				},
+			],
+		};
+		for (const expanded of [false, true]) {
+			const lines = renderRexPaneResult(result, { expanded }, markerTheme)?.render(18) ?? [];
+			for (const line of lines) {
+				const plain = stripThemeTags(line);
+				expect(Array.from(plain).length).toBeLessThanOrEqual(18);
+				expect(plain).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b\u202e]/);
+				expect(plain).not.toContain("\u001b");
+			}
+		}
+	});
+});
+
+describe("renderRexRemoteCall", () => {
+	test("returns undefined for non-object or missing action", () => {
+		expect(renderRexRemoteCall(undefined, undefined)).toBeUndefined();
+		expect(renderRexRemoteCall({ action: "" }, undefined)).toBeUndefined();
+	});
+
+	test("formats hosts, open, forward, and cp actions", () => {
+		expect(renderRexRemoteCall({ action: "hosts", check: true }, undefined)?.render(200)).toEqual([
+			"rex_remote hosts --check",
+		]);
+		expect(
+			renderRexRemoteCall({ action: "open", url: "https://localhost:3000", host: "gpu-box" }, undefined)?.render(200),
+		).toEqual(["rex_remote open https://localhost:3000 @gpu-box"]);
+		expect(
+			renderRexRemoteCall({ action: "open", path: "/var/log/app.log", host: "gpu-box" }, undefined)?.render(200),
+		).toEqual(["rex_remote open /var/log/app.log @gpu-box"]);
+		expect(
+			renderRexRemoteCall({ action: "open", target: "api", port: 8080, host: "gpu-box" }, undefined)?.render(200),
+		).toEqual(["rex_remote open api:8080 @gpu-box"]);
+		expect(
+			renderRexRemoteCall(
+				{
+					action: "forward",
+					op: "start",
+					host: "gpu-box",
+					local: ["3000:localhost:3000", "8080:localhost:8080"],
+					remote: "9000:localhost:9000",
+				},
+				undefined,
+			)?.render(200),
+		).toEqual(["rex_remote forward start @gpu-box -L 3000:localhost:3000,8080:localhost:8080 -R 9000:localhost:9000"]);
+		expect(
+			renderRexRemoteCall(
+				{ action: "forward", op: "close", host: "gpu-box", forwardId: "fwd-1", all: true, orphaned: true },
+				undefined,
+			)?.render(200),
+		).toEqual(["rex_remote forward close @gpu-box fwd-1 --all --orphaned"]);
+		expect(
+			renderRexRemoteCall(
+				{
+					action: "cp",
+					direction: "to-host",
+					host: "gpu-box",
+					recursive: true,
+					source: "./dist",
+					destination: "/srv/dist",
+				},
+				undefined,
+			)?.render(200),
+		).toEqual(["rex_remote cp to-host @gpu-box -r ./dist -> /srv/dist"]);
+	});
+
+	test("paints action in accent and detail in dim, clips width, and sanitizes control chars", () => {
+		const [line] =
+			renderRexRemoteCall(
+				{ action: "cp", direction: "from-host", host: "box\u001b[31m", source: "a\nb", destination: "c\u202ed" },
+				undefined,
+				markerTheme,
+			)?.render(200) ?? [];
+		expect(line).toBe("<accent>rex_remote cp</accent><dim> from-host @box a b -> cd</dim>");
+		const [clipped] =
+			renderRexRemoteCall({ action: "hosts", check: true }, undefined, markerTheme)?.render(12) ?? [];
+		expect(stripThemeTags(clipped)).toBe("rex_remote …");
+	});
+});
+
+describe("renderRexPaneResult fan-in and status_idle outcomes", () => {
+	test("renders error/warning badges for fan-in failures, timeouts, and status_idle", () => {
+		expect(
+			renderRexPaneResult(
+				{
+					content: [{ type: "text", text: "Waited on 2 panes: 1 failed, 1 settled." }],
+					details: { failedCount: 1, timedOut: false, results: [{ outcome: "exited", exitCode: 1 }] },
+				},
+				{ expanded: false },
+				markerTheme,
+			)?.render(120),
+		).toEqual(["<error>✗ Waited on 2 panes: 1 failed, 1 settled.</error>"]);
+
+		expect(
+			renderRexPaneResult(
+				{
+					content: [{ type: "text", text: "Waited on 2 panes: 2 timed out." }],
+					details: { failedCount: 0, timedOut: true, timedOutCount: 2, results: [{ outcome: "timed_out" }] },
+				},
+				{ expanded: false },
+				markerTheme,
+			)?.render(120),
+		).toEqual(["<warning>⚠ Waited on 2 panes: 2 timed out.</warning>"]);
+
+		expect(
+			renderRexPaneResult(
+				{
+					content: [{ type: "text", text: "Pane worker [abc123] became idle without reporting done." }],
+					details: { outcome: "status_idle" },
+				},
+				{ expanded: false },
+				markerTheme,
+			)?.render(120),
+		).toEqual(["<warning>⚠ Pane worker [abc123] became idle without reporting done.</warning>"]);
+	});
+});
+
+describe("renderRexRemoteResult", () => {
+	test("renders partial, collapsed success/error, and expanded results", () => {
+		expect(
+			renderRexRemoteResult(
+				{ content: [{ type: "text", text: "Checking hosts..." }] },
+				{ isPartial: true },
+				markerTheme,
+			)?.render(80),
+		).toEqual(["<accent>Checking hosts...</accent>"]);
+
+		expect(
+			renderRexRemoteResult(
+				{ content: [{ type: "text", text: "Copied 3 files\n./a -> /b\n./c -> /d" }] },
+				{ expanded: false },
+				markerTheme,
+			)?.render(120),
+		).toEqual(["<success>✓ Copied 3 files</success><dim> (expand for 2 lines)</dim>"]);
+
+		expect(
+			renderRexRemoteResult(
+				{ content: [{ type: "text", text: "ssh unreachable" }], isError: true },
+				{ expanded: false },
+				markerTheme,
+			)?.render(120),
+		).toEqual(["<error>✗ ssh unreachable</error>"]);
+
+		const lines =
+			renderRexRemoteResult(
+				{ content: [{ type: "text", text: "Hosts:\nalpha (ok)\nbeta (ok)" }] },
+				{ expanded: true },
+				markerTheme,
+			)?.render(120) ?? [];
+		expect(lines).toEqual([
+			"<success>✓ Hosts:</success>",
+			"<toolOutput>  alpha (ok)</toolOutput>",
+			"<toolOutput>  beta (ok)</toolOutput>",
+		]);
+
+		// Expanded output preserves leading indentation and consecutive spaces while stripping ANSI/controls
+		const indented =
+			renderRexPaneResult(
+				{
+					content: [
+						{
+							type: "text",
+							text: "Header\n  function f() {\n    const x   = \x1b[32m1\x1b[0m;\n  }",
+						},
+					],
+				},
+				{ expanded: true },
+				markerTheme,
+			)?.render(120) ?? [];
+		expect(indented).toEqual([
+			"<success>✓ Header</success>",
+			"<toolOutput>    function f() {</toolOutput>",
+			"<toolOutput>      const x   = 1;</toolOutput>",
+			"<toolOutput>    }</toolOutput>",
+		]);
 	});
 });

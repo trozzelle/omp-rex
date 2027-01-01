@@ -21,9 +21,21 @@ export type AmbientRadarMode = (typeof AMBIENT_RADAR_MODES)[number];
 export const MIN_AMBIENT_RADAR_INTERVAL_MS = 10_000;
 export const MAX_AMBIENT_RADAR_INTERVAL_MS = 300_000;
 
+export interface OmpRexShortcutsConfig {
+	readonly focus: string | false;
+	readonly blocked: string | false;
+}
+
+export const DEFAULT_SHORTCUTS: OmpRexShortcutsConfig = {
+	focus: "ctrl+alt+r",
+	blocked: "ctrl+alt+b",
+};
+
 const VALID_PLACEMENTS: ReadonlySet<string> = new Set(PANE_SPAWN_PLACEMENTS);
 const VALID_AUTO_RENAME_MODES: ReadonlySet<string> = new Set(AUTO_RENAME_MODES);
 const VALID_AMBIENT_RADAR_MODES: ReadonlySet<string> = new Set(AMBIENT_RADAR_MODES);
+const SHORTCUT_MODIFIER_ORDER = ["ctrl", "alt", "shift", "super"] as const;
+const SHORTCUT_KEY_RE = /^(?:(?:ctrl|alt|shift|super)\+)+[a-z0-9]$/i;
 
 export interface OmpRexConfig {
 	readonly sessionContext: boolean;
@@ -35,6 +47,7 @@ export interface OmpRexConfig {
 	readonly statusBar: boolean;
 	readonly ambientRadar: AmbientRadarMode;
 	readonly ambientRadarIntervalMs: number;
+	readonly shortcuts: OmpRexShortcutsConfig;
 }
 
 export const DEFAULT_CONFIG: OmpRexConfig = {
@@ -47,6 +60,7 @@ export const DEFAULT_CONFIG: OmpRexConfig = {
 	statusBar: true,
 	ambientRadar: "off",
 	ambientRadarIntervalMs: 30_000,
+	shortcuts: { ...DEFAULT_SHORTCUTS },
 };
 
 export function isValidPaneSpawnPlacement(value: unknown): value is PaneSpawnPlacement {
@@ -59,6 +73,54 @@ export function isValidAutoRenameMode(value: unknown): value is AutoRenameMode {
 
 export function isValidAmbientRadarMode(value: unknown): value is AmbientRadarMode {
 	return typeof value === "string" && VALID_AMBIENT_RADAR_MODES.has(value);
+}
+
+function canonicalizeShortcutKey(value: string): string {
+	const parts = value.toLowerCase().split("+");
+	const key = parts[parts.length - 1]!;
+	const mods = new Set(parts.slice(0, -1));
+	const ordered = SHORTCUT_MODIFIER_ORDER.filter((m) => mods.has(m));
+	return [...ordered, key].join("+");
+}
+
+/** Validate an OMP modifier+key shortcut string (modifiers: ctrl, alt, shift, super) without duplicate modifiers. */
+export function isValidShortcutKey(value: unknown): value is string {
+	if (typeof value !== "string" || !SHORTCUT_KEY_RE.test(value)) {
+		return false;
+	}
+	const modifiers = value.toLowerCase().split("+").slice(0, -1);
+	return new Set(modifiers).size === modifiers.length;
+}
+
+function cloneDefaultConfig(): OmpRexConfig {
+	return {
+		...DEFAULT_CONFIG,
+		shortcuts: { ...DEFAULT_SHORTCUTS },
+	};
+}
+
+function parseShortcutEntry(
+	raw: unknown,
+	field: keyof OmpRexShortcutsConfig,
+	defaultValue: string | false,
+	warnings: string[],
+): string | false {
+	if (raw === undefined) {
+		return defaultValue;
+	}
+	if (raw === false) {
+		return false;
+	}
+	if (typeof raw === "string" && raw.toLowerCase() === "off") {
+		return false;
+	}
+	if (isValidShortcutKey(raw)) {
+		return canonicalizeShortcutKey(raw);
+	}
+	warnings.push(
+		`invalid shortcuts.${field} ${JSON.stringify(raw)} (expected modifier+key using ctrl/alt/shift/super like ${JSON.stringify(defaultValue)}, "off", or false)`,
+	);
+	return defaultValue;
 }
 
 export function resolveConfigPath(
@@ -87,10 +149,10 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 				? err.code
 				: undefined;
 		if (code === "ENOENT") {
-			return { config: { ...DEFAULT_CONFIG } };
+			return { config: cloneDefaultConfig() };
 		}
 		return {
-			config: { ...DEFAULT_CONFIG },
+			config: cloneDefaultConfig(),
 			warning: `Failed to read config ${target}: ${err instanceof Error ? err.message : String(err)}`,
 		};
 	}
@@ -100,14 +162,14 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 		parsed = JSON.parse(rawText);
 	} catch (err) {
 		return {
-			config: { ...DEFAULT_CONFIG },
+			config: cloneDefaultConfig(),
 			warning: `Invalid JSON in ${target}: ${err instanceof Error ? err.message : String(err)}`,
 		};
 	}
 
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
 		return {
-			config: { ...DEFAULT_CONFIG },
+			config: cloneDefaultConfig(),
 			warning: `Config in ${target} must be a JSON object`,
 		};
 	}
@@ -197,6 +259,33 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 		warnings.push("ambientRadarIntervalMs must be a finite number");
 	}
 
+	let shortcuts: OmpRexShortcutsConfig = { ...DEFAULT_SHORTCUTS };
+	if (obj.shortcuts === false) {
+		shortcuts = { focus: false, blocked: false };
+	} else if (
+		typeof obj.shortcuts === "object" &&
+		obj.shortcuts !== null &&
+		!Array.isArray(obj.shortcuts)
+	) {
+		const shortcutsObj = obj.shortcuts as Record<string, unknown>;
+		const focus = parseShortcutEntry(shortcutsObj.focus, "focus", DEFAULT_SHORTCUTS.focus, warnings);
+		let blocked = parseShortcutEntry(
+			shortcutsObj.blocked,
+			"blocked",
+			DEFAULT_SHORTCUTS.blocked,
+			warnings,
+		);
+		if (focus !== false && blocked !== false && focus === blocked) {
+			warnings.push(
+				`shortcuts.focus and shortcuts.blocked both map to ${JSON.stringify(focus)}; disabling shortcuts.blocked`,
+			);
+			blocked = false;
+		}
+		shortcuts = { focus, blocked };
+	} else if (obj.shortcuts !== undefined) {
+		warnings.push("shortcuts must be an object or false");
+	}
+
 	const config: OmpRexConfig = {
 		sessionContext,
 		closeOwnedOnExit,
@@ -207,6 +296,7 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 		statusBar,
 		ambientRadar,
 		ambientRadarIntervalMs,
+		shortcuts,
 	};
 	return warnings.length > 0 ? { config, warning: warnings.join("; ") } : { config };
 }

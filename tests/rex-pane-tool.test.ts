@@ -2713,6 +2713,123 @@ describe("rex_pane spawn with wait", () => {
 		expect(h.registry.get("block:01a2-job002")).toBeUndefined();
 	});
 
+	test("supports three-state closeOnExit ('on_success', 'always', 'never') on spawn and wait", async () => {
+		const h = createPhase1Harness();
+		h.spawnQueue.push("block:01a2-cs01", "block:01a2-cs02", "block:01a2-cs03", "block:01a2-cs04");
+		h.exits.set("block:01a2-cs01", 2);
+		h.exits.set("block:01a2-cs02", 2);
+		h.exits.set("block:01a2-cs03", 0);
+		h.exits.set("block:01a2-cs04", 0);
+
+		const onSuccessFail = await h.tool.execute("cs1", {
+			action: "spawn",
+			command: ["false"],
+			label: "cs1",
+			wait: true,
+			closeOnExit: "on_success",
+		});
+		expect(onSuccessFail.details).toMatchObject({ outcome: "exited", exitCode: 2, closed: false });
+		expect(h.registry.get("block:01a2-cs01")).toBeDefined();
+
+		const alwaysFail = await h.tool.execute("cs2", {
+			action: "spawn",
+			command: ["false"],
+			label: "cs2",
+			wait: true,
+			closeOnExit: "always",
+		});
+		expect(alwaysFail.details).toMatchObject({ outcome: "exited", exitCode: 2, closed: true });
+		expect(h.registry.get("block:01a2-cs02")).toBeUndefined();
+
+		const neverOk = await h.tool.execute("cs3", {
+			action: "spawn",
+			command: ["true"],
+			label: "cs3",
+			wait: true,
+			closeOnExit: "never",
+		});
+		expect(neverOk.details).toMatchObject({ outcome: "exited", exitCode: 0, closed: false });
+		expect(h.registry.get("block:01a2-cs03")).toBeDefined();
+
+		// closeOnExit: "never" is treated as a no-op default even without wait:true,
+		// while "on_success" and "always" are rejected without wait:true.
+		const noWaitNever = await h.tool.execute("cs4", {
+			action: "spawn",
+			command: ["true"],
+			label: "cs4",
+			closeOnExit: "never",
+		});
+		expect(noWaitNever.isError).toBeFalsy();
+		await expectToolError(
+			h,
+			{ action: "spawn", command: ["true"], closeOnExit: "always" },
+			/spawn closeOnExit only applies when wait is true/,
+		);
+		await expectToolError(
+			h,
+			{ action: "spawn", command: ["true"], wait: true, closeOnExit: "sometimes" },
+			/spawn closeOnExit must be a boolean or one of: on_success, always, never/,
+		);
+
+		// Watched pane rejects "always" and "on_success", allows "never".
+		h.exits.set(WATCHED, 0);
+		await expectToolError(
+			h,
+			{ action: "wait", target: "logs", closeOnExit: "always" },
+			/Refusing closeOnExit on .*logs/,
+		);
+		await expectToolError(
+			h,
+			{ action: "wait", target: "logs", closeOnExit: "on_success" },
+			/Refusing closeOnExit on .*logs/,
+		);
+		const watchedNever = await h.tool.execute("cs5", {
+			action: "wait",
+			target: "logs",
+			closeOnExit: "never",
+		});
+		expect(watchedNever.isError).toBeFalsy();
+		expect(watchedNever.details).toMatchObject({ outcome: "exited", exitCode: 0, closed: false });
+
+		// Schema uses anyOf (not oneOf) so provider schema normalizers retain constraints
+		const props = h.tool.parameters.properties as Record<string, Record<string, unknown>>;
+		expect(Array.isArray(props.closeOnExit?.anyOf)).toBe(true);
+		expect(props.closeOnExit?.oneOf).toBeUndefined();
+	});
+
+	test("streams progress updates via onUpdate during wait and exposes renderCall/renderResult", async () => {
+		const h = createPhase1Harness();
+		h.spawnQueue.push("block:01a2-prog1");
+		h.exits.set("block:01a2-prog1", 0);
+		h.captures.set("block:01a2-prog1", "all checks green\n");
+
+		const partials: Array<{ text: string; progress: unknown }> = [];
+		const res = await h.tool.execute(
+			"prog-1",
+			{ action: "spawn", command: ["bun", "test"], label: "tests", wait: true },
+			undefined,
+			(partial) => {
+				partials.push({
+					text: partial.content[0]?.text ?? "",
+					progress: partial.details?.progress,
+				});
+			},
+		);
+
+		expect(res.isError).toBeFalsy();
+		expect(partials.length).toBeGreaterThanOrEqual(1);
+		expect(partials[0]!.progress).toBe(true);
+		expect(partials[0]!.text).toContain("tests");
+
+		const callView = h.tool.renderCall?.(
+			{ action: "spawn", command: ["bun", "test"], label: "tests", wait: true },
+			undefined,
+		);
+		expect(callView?.render(120)[0]).toContain("rex_pane spawn");
+		const resView = h.tool.renderResult?.(res, { expanded: false, isPartial: false });
+		expect(resView?.render(120)[0]).toContain("✓");
+	});
+
 	test("validates wait arguments before spawning anything", async () => {
 		const h = createPhase1Harness();
 		const base = { action: "spawn", command: ["bun", "dev"], wait: true };

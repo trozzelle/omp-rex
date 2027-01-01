@@ -2,7 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_CONFIG, loadConfig, resolveConfigPath } from "../src/config.ts";
+import {
+	DEFAULT_CONFIG,
+	DEFAULT_SHORTCUTS,
+	isValidShortcutKey,
+	loadConfig,
+	resolveConfigPath,
+} from "../src/config.ts";
 
 const tmpDirs: string[] = [];
 function mkTmpDir(): string {
@@ -57,6 +63,7 @@ describe("config v2", () => {
 			statusBar: true,
 			ambientRadar: "off",
 			ambientRadarIntervalMs: 30_000,
+			shortcuts: DEFAULT_SHORTCUTS,
 		});
 		expect(res.warning).toBeUndefined();
 	});
@@ -166,5 +173,94 @@ describe("config v2", () => {
 		expect(badRes.config.ambientRadarIntervalMs).toBe(30_000);
 		expect(badRes.warning).toContain("ambientRadar");
 		expect(badRes.warning).toContain("ambientRadarIntervalMs");
+	});
+
+	test("validates shortcut key syntax and rejects unsupported/duplicate modifiers or malformed values", () => {
+		expect(isValidShortcutKey("ctrl+alt+r")).toBe(true);
+		expect(isValidShortcutKey("Ctrl+Shift+9")).toBe(true);
+		expect(isValidShortcutKey("shift+super+ctrl+alt+a")).toBe(true);
+
+		// OMP only supports ctrl/alt/shift/super (not cmd or meta)
+		expect(isValidShortcutKey("cmd+r")).toBe(false);
+		expect(isValidShortcutKey("meta+r")).toBe(false);
+		expect(isValidShortcutKey("cmd+meta+super+a")).toBe(false);
+		expect(isValidShortcutKey("r")).toBe(false);
+		expect(isValidShortcutKey("ctrl+")).toBe(false);
+		expect(isValidShortcutKey("ctrl+enter")).toBe(false);
+		expect(isValidShortcutKey("ctrl+ctrl+r")).toBe(false);
+		expect(isValidShortcutKey("Ctrl+ctrl+r")).toBe(false);
+		expect(isValidShortcutKey("win+r")).toBe(false);
+		expect(isValidShortcutKey(" ctrl+r ")).toBe(false);
+		expect(isValidShortcutKey(false)).toBe(false);
+		expect(isValidShortcutKey(null)).toBe(false);
+	});
+
+	test("loads shortcuts defaults, false, 'off', valid overrides, and warns on invalid entries", () => {
+		expect(DEFAULT_SHORTCUTS).toEqual({ focus: "ctrl+alt+r", blocked: "ctrl+alt+b" });
+		expect(DEFAULT_CONFIG.shortcuts).toEqual(DEFAULT_SHORTCUTS);
+
+		const allOff = path.join(mkTmpDir(), "shortcuts-false.json");
+		fs.writeFileSync(allOff, JSON.stringify({ shortcuts: false }));
+		const allOffRes = loadConfig(allOff);
+		expect(allOffRes.config.shortcuts).toEqual({ focus: false, blocked: false });
+		expect(allOffRes.warning).toBeUndefined();
+
+		const mixed = path.join(mkTmpDir(), "shortcuts-mixed.json");
+		fs.writeFileSync(
+			mixed,
+			JSON.stringify({ shortcuts: { focus: "Ctrl+Shift+R", blocked: "OFF" } }),
+		);
+		const mixedRes = loadConfig(mixed);
+		expect(mixedRes.config.shortcuts).toEqual({ focus: "ctrl+shift+r", blocked: false });
+		expect(mixedRes.warning).toBeUndefined();
+
+		const partialFalse = path.join(mkTmpDir(), "shortcuts-partial-false.json");
+		fs.writeFileSync(partialFalse, JSON.stringify({ shortcuts: { focus: false } }));
+		const partialFalseRes = loadConfig(partialFalse);
+		expect(partialFalseRes.config.shortcuts).toEqual({
+			focus: false,
+			blocked: DEFAULT_SHORTCUTS.blocked,
+		});
+		expect(partialFalseRes.warning).toBeUndefined();
+
+		// Canonicalizes modifier order and warns/disables on colliding chords
+		const reordered = path.join(mkTmpDir(), "shortcuts-reordered.json");
+		fs.writeFileSync(
+			reordered,
+			JSON.stringify({ shortcuts: { focus: "Alt+Ctrl+R", blocked: "Super+Shift+B" } }),
+		);
+		const reorderedRes = loadConfig(reordered);
+		expect(reorderedRes.config.shortcuts).toEqual({
+			focus: "ctrl+alt+r",
+			blocked: "shift+super+b",
+		});
+		expect(reorderedRes.warning).toBeUndefined();
+
+		const colliding = path.join(mkTmpDir(), "shortcuts-colliding.json");
+		fs.writeFileSync(
+			colliding,
+			JSON.stringify({ shortcuts: { focus: "alt+ctrl+b", blocked: "ctrl+alt+b" } }),
+		);
+		const collidingRes = loadConfig(colliding);
+		expect(collidingRes.config.shortcuts).toEqual({ focus: "ctrl+alt+b", blocked: false });
+		expect(collidingRes.warning).toContain("shortcuts.focus and shortcuts.blocked");
+
+		const badEntries = path.join(mkTmpDir(), "shortcuts-bad-entries.json");
+		fs.writeFileSync(
+			badEntries,
+			JSON.stringify({ shortcuts: { focus: "cmd+r", blocked: 42 } }),
+		);
+		const badEntriesRes = loadConfig(badEntries);
+		expect(badEntriesRes.config.shortcuts).toEqual(DEFAULT_SHORTCUTS);
+		expect(badEntriesRes.warning).toContain("shortcuts.focus");
+		expect(badEntriesRes.warning).toContain("shortcuts.blocked");
+
+		for (const invalidTop of [true, null, "off", 123, ["ctrl+alt+r"]]) {
+			const badTop = path.join(mkTmpDir(), "shortcuts-bad-top.json");
+			fs.writeFileSync(badTop, JSON.stringify({ shortcuts: invalidTop }));
+			const badTopRes = loadConfig(badTop);
+			expect(badTopRes.config.shortcuts).toEqual(DEFAULT_SHORTCUTS);
+			expect(badTopRes.warning).toContain("shortcuts");
+		}
 	});
 });

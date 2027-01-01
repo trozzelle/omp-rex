@@ -12,9 +12,15 @@ import {
 } from "../src/pane-registry.ts";
 import { createPaneWatcher } from "../src/pane-watcher.ts";
 import { normalizeProgramState } from "../src/program-status.ts";
+import { scanAgents } from "../src/rex-agents.ts";
 import { createAmbientRadar, type AmbientRadarTimerHandle } from "../src/rex-ambient-radar.ts";
 import { createSessionClientCache } from "../src/rex-clients.ts";
-import { closeOwnedPanes, getRexArgumentCompletions, runRexCommand } from "../src/rex-commands.ts";
+import {
+	closeOwnedPanes,
+	getRexArgumentCompletions,
+	runRexCommand,
+	type RexCommandDeps,
+} from "../src/rex-commands.ts";
 import {
 	appendRexContext,
 	type RexSiblingPaneSummary,
@@ -25,6 +31,7 @@ import { renderOmpLua, writeOmpLuaFile } from "../src/rex-lua.ts";
 import { createRexPaneTool, type RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
 import { createRexRemoteTool, type RexRemoteToolDefinition } from "../src/rex-remote-tool.ts";
 import {
+	buildServerFocusPickerItems,
 	formatRexStatusBar,
 	renderPaneEventCard,
 	type RexUiComponent,
@@ -98,6 +105,13 @@ export interface OmpExtensionApi {
 			options: { readonly expanded?: boolean } | undefined,
 			theme: RexUiTheme,
 		) => RexUiComponent | undefined,
+	) => void;
+	registerShortcut?: (
+		shortcut: string,
+		options: {
+			readonly description?: string;
+			readonly handler: (ctx: OmpExtensionContext) => Promise<void> | void;
+		},
 	) => void;
 	getSessionName?: () => string | undefined;
 }
@@ -692,6 +706,141 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			);
 		}
 
+		function buildRexCommandDeps(ctx: OmpExtensionContext): RexCommandDeps {
+			const ui = ctx.hasUI ? ctx.ui : undefined;
+			const select = ui?.select ? ui.select.bind(ui) : undefined;
+			return {
+				rex,
+				registry,
+				forwards,
+				config: loaded.config,
+				configWarning: loaded.warning,
+				rexBlock,
+				ownerPid,
+				watcherStatus: () => watcher.status(),
+				ambientRadarMode: () => ambientRadar?.mode(),
+				resolveSessionId,
+				getSessionClients: (sessionId) => clientCache.refresh(sessionId, shutdownAbort.signal),
+				signal: commandAbort.signal,
+				onRegistryChanged,
+				onSessionBlocksListed: updateSiblingTopology,
+				onBlocksClosed: pruneSiblingTopology,
+				suppressBlockEvents: watcher.suppressBlockEvents,
+				cwd: ctx.cwd ?? latestCwd,
+				subscribeBlockEvents: watcher.subscribeBlockEvents,
+				recordProbedStatus: watcher.recordProbedStatus,
+				nowMs,
+				select,
+				env,
+				homeDir: options.homeDir,
+				renderOmpLua: (luaOptions) =>
+					renderOmpLua({ ompBinPath, env, homeDir: options.homeDir, ...luaOptions }),
+				writeOmpLua: (luaOptions) =>
+					writeOmpLuaFile({
+						ompBinPath,
+						env,
+						homeDir: options.homeDir,
+						...luaOptions,
+					}),
+			};
+		}
+
+		async function jumpToBlockedAgent(ctx: OmpExtensionContext): Promise<void> {
+			if (!ctx?.hasUI || isSubagent(ctx) || !rexBlock) return;
+			rememberUi(ctx);
+			const signal = commandAbort.signal;
+			const isAborted = (): boolean => signal.aborted || shutdownAbort.signal.aborted;
+			try {
+				const currentSessionId = await resolveSessionId();
+				if (isAborted()) return;
+				const scanned = await scanAgents(
+					{
+						rex,
+						registry,
+						currentSessionId,
+						currentBlockId: rexBlock,
+					},
+					{ scope: "server", state: "blocked", includeSelf: false, signal },
+				);
+				if (isAborted()) return;
+				const blockedRemote = registry
+					.list()
+					.filter(
+						(entry) =>
+							entry.host !== undefined &&
+							entry.programStatus &&
+							normalizeProgramState(entry.programStatus.state) === "blocked",
+					);
+				if (!scanned.ok && blockedRemote.length === 0) {
+					ctx.ui?.notify?.(
+						`Failed to scan Rex agents: ${sanitizeSingleLine(scanned.error, 200)}`,
+						"error",
+					);
+					return;
+				}
+				const agents = scanned.ok ? scanned.agents : [];
+				const items = buildServerFocusPickerItems(agents, blockedRemote);
+				if (items.length === 0) {
+					const incomplete =
+						scanned.ok &&
+						(scanned.truncated ||
+							(scanned.failedProbes ?? 0) > 0 ||
+							scanned.warnings.length > 0);
+					if (incomplete) {
+						ctx.ui?.notify?.(
+							"No blocked agents found in checked panes (scan incomplete; run /rex agents --all for details).",
+							"warning",
+						);
+					} else {
+						ctx.ui?.notify?.("No blocked agents across Rex sessions.", "info");
+					}
+					return;
+				}
+				let picked = items[0]!;
+				if (items.length > 1) {
+					if (!ctx.ui?.select) {
+						ctx.ui?.notify?.(
+							`${items.length} blocked agents found. Run /rex agents --all --blocked to inspect.`,
+							"warning",
+						);
+						return;
+					}
+					const chosen = await ctx.ui.select(
+						"Jump to blocked Rex agent",
+						items.map((item) => item.label),
+					);
+					if (isAborted() || !chosen) return;
+					const match = items.find((item) => item.label === chosen);
+					if (!match) return;
+					picked = match;
+				}
+				const focused = await rex.focusBlock(
+					picked.id,
+					signal,
+					picked.host !== undefined ? { server: picked.host } : undefined,
+				);
+				if (isAborted()) return;
+				if (!focused.ok) {
+					ctx.ui?.notify?.(
+						`Failed to focus blocked agent [${shortBlockId(picked.id)}]: ${sanitizeSingleLine(focused.error, 200)}`,
+						"error",
+					);
+					return;
+				}
+				const agent = picked.host === undefined ? agents.find((a) => a.blockId === picked.id) : undefined;
+				const pane = blockedRemote.find((e) => e.blockId === picked.id && e.host === picked.host);
+				const label = sanitizeSingleLine(agent?.label ?? pane?.label ?? "", 64);
+				const ref = label ? formatPaneRef(label, picked.id) : `[${shortBlockId(picked.id)}]`;
+				const onHost = picked.host !== undefined ? ` on ${sanitizeSingleLine(picked.host, 64)}` : "";
+				ctx.ui?.notify?.(`Focused blocked agent ${ref}${onHost}.`, "info");
+			} catch (err) {
+				if (!isAborted()) {
+					const detail = err instanceof Error ? err.message : String(err);
+					ctx.ui?.notify?.(`Blocked-agent shortcut failed: ${sanitizeSingleLine(detail, 200)}`, "error");
+				}
+			}
+		}
+
 		if (rexBlock) {
 			const paneTool = createRexPaneTool({
 				rex,
@@ -718,6 +867,34 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			});
 			registerSyncedTool(paneTool);
 			registerSyncedTool(createRexRemoteTool({ rex, registry, forwards, resolveSessionId }));
+
+			const focusKey = loaded.config.shortcuts.focus;
+			const blockedKey = loaded.config.shortcuts.blocked;
+			if (focusKey !== false) {
+				pi.registerShortcut?.(focusKey, {
+					description: "Focus a Rex pane or agent",
+					handler: async (ctx) => {
+						if (!ctx?.hasUI || isSubagent(ctx)) return;
+						rememberUi(ctx);
+						try {
+							const note = await runRexCommand("focus", buildRexCommandDeps(ctx));
+							ctx.ui?.notify?.(note.message, note.level);
+						} catch (err) {
+							const detail = err instanceof Error ? err.message : String(err);
+							ctx.ui?.notify?.(
+								`Focus shortcut failed: ${sanitizeSingleLine(detail, 200)}`,
+								"error",
+							);
+						}
+					},
+				});
+			}
+			if (blockedKey !== false && blockedKey !== focusKey) {
+				pi.registerShortcut?.(blockedKey, {
+					description: "Jump to the next blocked Rex agent",
+					handler: jumpToBlockedAgent,
+				});
+			}
 		}
 
 		pi.registerMessageRenderer?.("omp-rex:pane-event", (message, rendererOptions, theme) =>
@@ -732,42 +909,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			},
 			handler: async (rawArgs: string, ctx: OmpExtensionContext) => {
 				rememberUi(ctx);
-				const ui = ctx.hasUI ? ctx.ui : undefined;
-				const select = ui?.select ? ui.select.bind(ui) : undefined;
-				const note = await runRexCommand(rawArgs, {
-					rex,
-					registry,
-					forwards,
-					config: loaded.config,
-					configWarning: loaded.warning,
-					rexBlock,
-					ownerPid,
-					watcherStatus: () => watcher.status(),
-					ambientRadarMode: () => ambientRadar?.mode(),
-					resolveSessionId,
-					getSessionClients: (sessionId) => clientCache.refresh(sessionId, shutdownAbort.signal),
-					signal: commandAbort.signal,
-					onRegistryChanged,
-					onSessionBlocksListed: updateSiblingTopology,
-					onBlocksClosed: pruneSiblingTopology,
-					suppressBlockEvents: watcher.suppressBlockEvents,
-					cwd: ctx.cwd ?? latestCwd,
-					subscribeBlockEvents: watcher.subscribeBlockEvents,
-					recordProbedStatus: watcher.recordProbedStatus,
-					nowMs,
-					select,
-					env,
-					homeDir: options.homeDir,
-					renderOmpLua: (luaOptions) =>
-						renderOmpLua({ ompBinPath, env, homeDir: options.homeDir, ...luaOptions }),
-					writeOmpLua: (luaOptions) =>
-						writeOmpLuaFile({
-							ompBinPath,
-							env,
-							homeDir: options.homeDir,
-							...luaOptions,
-						}),
-				});
+				const note = await runRexCommand(rawArgs, buildRexCommandDeps(ctx));
 				ctx.ui?.notify?.(note.message, note.level);
 			},
 		});
