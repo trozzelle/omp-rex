@@ -167,7 +167,7 @@ Commands:
 | `/rex panes [--host <host> [--session <session>]]` | Tracked panes and untracked terminals; with `--host`, also works outside Rex |
 | `/rex agents [--all] [--blocked] [--self] [--host <host> [--session <session>]]` | Agent Radar; with `--all` or `--host`, also works outside Rex |
 | `/rex focus [<pane>\|--all]` | Jump to a pane, or pick one |
-| `/rex peek [<pane>] [--lines N]` | Inspect a pane's trailing output in a scrollable inline overlay (press `r` to refresh, `f` to focus, `q`/`Esc` to close; opens a picker without a target) |
+| `/rex peek [<pane>] [--lines N]` | Inspect a pane's trailing output in a scrollable inline overlay (press `r` to refresh, `f` to focus, `q`/`Esc` to close; falls back to bounded notification text when custom overlays are unavailable, or requires a UI channel) |
 | `/rex widget [on\|off\|auto]` | Toggle or set the above-editor live pane widget for the current session |
 | `/rex watch`, `/rex unwatch` | Attach or detach one of your panes (opens a picker without a target) |
 | `/rex clean` | Close every pane the agent opened and every forward; watched panes stay |

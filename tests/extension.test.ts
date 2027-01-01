@@ -4950,9 +4950,12 @@ describe("omp-rex Phase 9 server-wide event-driven ambient radar", () => {
 		expect(inside.shortcuts.has("ctrl+alt+b")).toBe(true);
 		expect(inside.shortcuts.has("ctrl+alt+w")).toBe(true);
 
+		// Contract-faithful OMP setWidget mock: accepts undefined, string[], or (ui, theme) => rows factory.
+		const fakeHost = { requestRender: () => {}, size: () => ({ columns: 100, rows: 30 }) };
+		const fakeTheme = { fg: (_color: string, text: string) => text };
 		const widgetUpdates: Array<{
 			key: string;
-			content: { render(width: number): string[] } | undefined;
+			lines: string[] | undefined;
 			placement: string | undefined;
 		}> = [];
 		const notes: Array<{ msg: string; level: string }> = [];
@@ -4962,10 +4965,25 @@ describe("omp-rex Phase 9 server-wide event-driven ambient radar", () => {
 				notify: (msg: string, level: "info" | "warning" | "error") => notes.push({ msg, level }),
 				setWidget: (
 					key: string,
-					content: { render(width: number): string[] } | undefined,
+					content:
+						| readonly string[]
+						| ((ui: typeof fakeHost, theme: typeof fakeTheme) => { render(width: number): string[] })
+						| undefined,
 					opts?: { readonly placement?: "aboveEditor" | "belowEditor" },
 				) => {
-					widgetUpdates.push({ key, content, placement: opts?.placement });
+					if (content === undefined) {
+						widgetUpdates.push({ key, lines: undefined, placement: opts?.placement });
+						return;
+					}
+					if (Array.isArray(content)) {
+						widgetUpdates.push({ key, lines: [...content], placement: opts?.placement });
+						return;
+					}
+					if (typeof content !== "function") {
+						throw new TypeError("factory is not a function");
+					}
+					const rendered = content(fakeHost, fakeTheme).render(100);
+					widgetUpdates.push({ key, lines: rendered, placement: opts?.placement });
 				},
 			},
 		};
@@ -4973,10 +4991,10 @@ describe("omp-rex Phase 9 server-wide event-driven ambient radar", () => {
 		// 0 tracked panes in auto mode -> widget hidden (undefined)
 		await inside.handlers.get("session_start")?.({}, mainCtx);
 		expect(widgetUpdates.at(-1)?.key).toBe("omp-rex:panes");
-		expect(widgetUpdates.at(-1)?.content).toBeUndefined();
+		expect(widgetUpdates.at(-1)?.lines).toBeUndefined();
 		expect(widgetUpdates.at(-1)?.placement).toBe("aboveEditor");
 
-		// Spawning a companion pane mounts the aboveEditor widget containing the pane label
+		// Spawning a companion pane mounts the aboveEditor widget factory containing the pane label
 		const paneTool = inside.tools.get("rex_pane")!;
 		await paneTool.execute("call-spawn", {
 			action: "spawn",
@@ -4986,31 +5004,43 @@ describe("omp-rex Phase 9 server-wide event-driven ambient radar", () => {
 		const mounted = widgetUpdates.at(-1);
 		expect(mounted?.key).toBe("omp-rex:panes");
 		expect(mounted?.placement).toBe("aboveEditor");
-		expect(mounted?.content).toBeDefined();
-		expect(mounted!.content!.render(100).join("\n")).toContain("api-server");
+		expect(mounted?.lines).toBeDefined();
+		expect(mounted!.lines!.join("\n")).toContain("api-server");
 
 		// ctrl+alt+w shortcut hides widget, pressing again restores it
 		await inside.shortcuts.get("ctrl+alt+w")!.handler(mainCtx);
-		expect(widgetUpdates.at(-1)?.content).toBeUndefined();
+		expect(widgetUpdates.at(-1)?.lines).toBeUndefined();
 		expect(notes.at(-1)?.msg).toContain("off");
 
 		await inside.shortcuts.get("ctrl+alt+w")!.handler(mainCtx);
-		expect(widgetUpdates.at(-1)?.content).toBeDefined();
-		expect(widgetUpdates.at(-1)!.content!.render(100).join("\n")).toContain("api-server");
+		expect(widgetUpdates.at(-1)?.lines).toBeDefined();
+		expect(widgetUpdates.at(-1)!.lines!.join("\n")).toContain("api-server");
 
-		// Subagent context: shortcut and hooks never call setWidget
+		// Subagent context: shortcut, hooks, and /rex commands never mutate main UI or call setWidget/custom
 		const subWidgets: unknown[] = [];
+		const subNotes: string[] = [];
+		let subCustomCalled = false;
 		const subCtx = {
 			hasUI: true,
 			agent: { kind: "sub" as const },
 			ui: {
-				notify: () => {},
+				notify: (m: string) => subNotes.push(m),
 				setWidget: (_k: string, content: unknown) => subWidgets.push(content),
+				custom: async () => {
+					subCustomCalled = true;
+					return undefined;
+				},
 			},
 		};
+		const widgetCountBeforeSub = widgetUpdates.length;
 		await inside.shortcuts.get("ctrl+alt+w")!.handler(subCtx);
 		await inside.handlers.get("session_start")?.({}, subCtx);
+		await inside.commands.get("rex")!.handler("widget off", subCtx);
+		await inside.commands.get("rex")!.handler("peek api-server", subCtx);
 		expect(subWidgets).toEqual([]);
+		expect(subNotes).toEqual([]);
+		expect(subCustomCalled).toBe(false);
+		expect(widgetUpdates.length).toBe(widgetCountBeforeSub);
 
 		// /rex peek invokes ctx.ui.custom with { overlay: true, signal } and focuses on 'f'
 		const rexCmd = inside.commands.get("rex")!;
@@ -5057,9 +5087,40 @@ describe("omp-rex Phase 9 server-wide event-driven ambient radar", () => {
 		});
 		expect(focused).toEqual(["block:01a2-dev999"]);
 
-		// session_shutdown clears omp-rex:panes with undefined
+		// Unsupported host whose custom() returns undefined without mounting falls back to notification text
+		const rpcNotes: Array<{ msg: string; level: string }> = [];
+		await rexCmd.handler("peek api-server", {
+			...mainCtx,
+			ui: {
+				...mainCtx.ui,
+				notify: (msg, level) => rpcNotes.push({ msg, level }),
+				custom: async () => undefined,
+			},
+		});
+		expect(rpcNotes.at(-1)?.level).toBe("info");
+		expect(rpcNotes.at(-1)?.msg).toContain("listening on :3000");
+		expect(rpcNotes.at(-1)?.msg).not.toContain("Closed peek");
+
+		// Session switch resets widgetModeOverride back to configured default ("auto")
+		await rexCmd.handler("widget on", mainCtx);
+		expect(widgetUpdates.at(-1)?.lines).toBeDefined();
+		await inside.handlers.get("session_switch")?.({}, mainCtx);
+		// With 0 panes in new session and override reset to "auto", widget clears to undefined
+		expect(widgetUpdates.at(-1)?.lines).toBeUndefined();
+		const statusNotes: string[] = [];
+		await rexCmd.handler("status", {
+			...mainCtx,
+			ui: { ...mainCtx.ui, notify: (m) => statusNotes.push(m) },
+		});
+		expect(statusNotes.at(-1)).toContain("paneWidget=auto");
+		expect(statusNotes.at(-1)).not.toContain("(configured:");
+
+		// session_shutdown clears omp-rex:panes with undefined and blocks post-shutdown shortcut notifications
 		await inside.handlers.get("session_shutdown")?.({}, mainCtx);
 		expect(widgetUpdates.at(-1)?.key).toBe("omp-rex:panes");
-		expect(widgetUpdates.at(-1)?.content).toBeUndefined();
+		expect(widgetUpdates.at(-1)?.lines).toBeUndefined();
+		const noteCountAtShutdown = notes.length;
+		await inside.shortcuts.get("ctrl+alt+w")!.handler(mainCtx);
+		expect(notes.length).toBe(noteCountAtShutdown);
 	});
 });

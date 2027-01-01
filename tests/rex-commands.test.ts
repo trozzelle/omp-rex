@@ -2994,11 +2994,11 @@ describe("completions for hosts, open, and forward", () => {
 		expect(getRexArgumentCompletions("open ", registry)).toEqual([
 			{ value: "open --url-only", label: "--url-only" },
 			{ value: "open own111", label: "dev [own111]" },
-			{ value: "open rem777", label: "build [rem777]" },
+			{ value: "open rem777", label: "build [rem777] @gpu-box" },
 		]);
 		expect(getRexArgumentCompletions("open --url-only ", registry)).toEqual([
 			{ value: "open --url-only own111", label: "dev [own111]" },
-			{ value: "open --url-only rem777", label: "build [rem777]" },
+			{ value: "open --url-only rem777", label: "build [rem777] @gpu-box" },
 		]);
 		expect(getRexArgumentCompletions("open de", registry)).toEqual([
 			{ value: "open own111", label: "dev [own111]" },
@@ -4588,5 +4588,138 @@ describe("/rex remote --host and --session commands", () => {
 		});
 		expect(statusRes.message).toContain("paneWidget=always (configured: auto)");
 		expect(statusRes.message).toContain("widget=ctrl+alt+w");
+	});
+
+	test("/rex peek sanitizes adversarial metadata/errors, falls back when custom() does not mount, threads abort signal, and handles remote completions", async () => {
+		const capturedSignals: Array<AbortSignal | undefined> = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args, _timeoutMs, signal) => {
+				capturedSignals.push(signal);
+				if (args[0] === "capture" && args[1] === "-b") {
+					const many = Array.from({ length: 60 }, (_, i) => `row-${i + 1}`).join("\n");
+					return { ok: true, stdout: `${many}\n` };
+				}
+				if (args[0] === "block" && args[1] === "focus") {
+					return { ok: false, error: "\x1b[31mfocus boom\nsecond line" };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		// Adversarial label with ANSI, newline, and bidi override
+		registry.addOwned({
+			blockId: "block:01a2-bad001",
+			label: "evil\x1b[31m\n\u202elabel",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		// Two tracked panes on different hosts sharing the same blockId suffix
+		registry.upsertWatched({
+			blockId: "block:01a2-shared",
+			label: "local-pane",
+			createdAt: 2,
+		});
+		registry.upsertWatched({
+			blockId: "block:01a2-shared",
+			label: "gpu-pane",
+			host: "gpu-1",
+			sessionId: "session:r1",
+			createdAt: 3,
+		});
+
+		const baseDeps = {
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:local",
+			onRegistryChanged: () => {},
+		};
+
+		// H2: close notification and focus failure sanitize adversarial label & error
+		const closeRes = await runRexCommand("peek bad001", {
+			...baseDeps,
+			openCustomOverlay: async (factory) => {
+				let res: unknown;
+				const comp = factory(
+					{ requestRender: () => {}, size: () => ({ columns: 80, rows: 24 }) },
+					undefined,
+					(r) => {
+						res = r;
+					},
+				);
+				comp.handleInput("q");
+				comp.dispose();
+				return res as never;
+			},
+		});
+		expect(closeRes.message).not.toContain("\x1b[");
+		expect(closeRes.message).not.toContain("\n");
+		expect(closeRes.message).not.toContain("\u202e");
+
+		const focusFailRes = await runRexCommand("peek bad001", {
+			...baseDeps,
+			openCustomOverlay: async (factory) => {
+				let res: unknown;
+				const comp = factory(
+					{ requestRender: () => {}, size: () => ({ columns: 80, rows: 24 }) },
+					undefined,
+					(r) => {
+						res = r;
+					},
+				);
+				comp.handleInput("f");
+				comp.dispose();
+				return res as never;
+			},
+		});
+		expect(focusFailRes.level).toBe("error");
+		expect(focusFailRes.message).not.toContain("\x1b[");
+		expect(focusFailRes.message).not.toContain("\n");
+		expect(focusFailRes.message).not.toContain("\u202e");
+
+		// M4: openCustomOverlay returning undefined without calling factory falls back to bounded 40-line text
+		const unmountedRes = await runRexCommand("peek bad001", {
+			...baseDeps,
+			openCustomOverlay: async () => undefined,
+		});
+		expect(unmountedRes.level).toBe("info");
+		expect(unmountedRes.message).toContain("40 lines (truncated)");
+		expect(unmountedRes.message).toContain("row-60");
+		expect(unmountedRes.message).not.toContain("row-1\n");
+		expect(unmountedRes.message.split("\n")[0]).not.toContain("\x1b[");
+		expect(unmountedRes.message.split("\n")[0]).not.toContain("\u202e");
+
+		// M3: signal is passed to select dialog options and abort cancels cleanly
+		const controller = new AbortController();
+		let sawSelectSignal = false;
+		const abortedPick = await runRexCommand("peek", {
+			...baseDeps,
+			signal: controller.signal,
+			select: async (_title, _opts, dialogOpts) => {
+				sawSelectSignal = dialogOpts?.signal === controller.signal;
+				controller.abort();
+				return undefined;
+			},
+		});
+		expect(sawSelectSignal).toBe(true);
+		expect(abortedPick).toEqual({ level: "info", message: "Cancelled." });
+
+		// L2 & H2: completions sanitize labels, include @host, and pick unambiguous label when shortId collides
+		const completions = getRexArgumentCompletions("peek ", registry) ?? [];
+		const evilComp = completions.find((c) => c.value === "peek bad001");
+		expect(evilComp).toBeDefined();
+		expect(evilComp!.label).not.toContain("\x1b[");
+		expect(evilComp!.label).not.toContain("\n");
+		expect(evilComp!.label).not.toContain("\u202e");
+
+		const remoteComp = completions.find((c) => c.label.includes("@gpu-1"));
+		expect(remoteComp).toBeDefined();
+		expect(remoteComp!.value).toBe("peek gpu-pane");
+		const localComp = completions.find((c) => c.label.includes("local-pane"));
+		expect(localComp?.value).toBe("peek local-pane");
 	});
 });

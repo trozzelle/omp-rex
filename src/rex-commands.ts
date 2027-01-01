@@ -156,12 +156,16 @@ export interface RexCommandDeps {
 	readonly getSessionClients?: (sessionId: string) => Promise<SessionClientSummary | null>;
 	readonly nowMs?: () => number;
 	/** Interactive picker (OMP UI). When absent, commands that need a target keep their usage hints. */
-	readonly select?: (title: string, options: string[]) => Promise<string | undefined>;
+	readonly select?: (
+		title: string,
+		options: string[],
+		dialogOptions?: { readonly signal?: AbortSignal },
+	) => Promise<string | undefined>;
 	/** Current effective pane widget mode (including any session-local override). */
 	readonly getWidgetMode?: () => PaneWidgetMode;
 	/** Updates the session-local pane widget mode (null resets to configured default) and returns the applied mode. */
 	readonly setWidgetMode?: (mode: PaneWidgetMode | null) => PaneWidgetMode;
-	/** Opens an interactive OMP custom UI overlay (`ctx.ui.custom`). When absent, `/rex peek` falls back to formatted output. */
+	/** Opens an interactive OMP custom UI overlay (`ctx.ui.custom`). When absent (or when the host returns without mounting), `/rex peek` falls back to bounded text output. */
 	readonly openCustomOverlay?: <T>(
 		factory: (
 			host: RexUiHostLike,
@@ -169,7 +173,7 @@ export interface RexCommandDeps {
 			done: (result: T) => void,
 		) => InteractiveRexUiComponent,
 		options?: { readonly overlay?: boolean; readonly signal?: AbortSignal },
-	) => Promise<T>;
+	) => Promise<T | undefined>;
 	readonly renderOmpLua?: (options: OmpLuaGenerationOptions) => {
 		readonly lua: string;
 		readonly initLuaHint: string;
@@ -283,23 +287,64 @@ function completeExclusiveOptions(
 	return matches.length > 0 ? matches : null;
 }
 
+function isUnambiguousCompletionToken(token: string): boolean {
+	return token.length > 0 && !/\s/.test(token) && !token.startsWith("-");
+}
+
 /** Tracked panes whose label, short ID, or block ID starts with `current`, as completions. */
 function completePanes(
 	entries: readonly PaneEntry[],
 	current: string,
 	withPrefix: (candidate: string) => string,
 ): Array<{ value: string; label: string }> {
-	return entries
-		.filter(
-			(e) =>
+	const shortIdCounts = new Map<string, number>();
+	const blockIdCounts = new Map<string, number>();
+	const labelCounts = new Map<string, number>();
+	for (const e of entries) {
+		const sid = shortBlockId(e.blockId).toLowerCase();
+		shortIdCounts.set(sid, (shortIdCounts.get(sid) ?? 0) + 1);
+		const bid = e.blockId.toLowerCase();
+		blockIdCounts.set(bid, (blockIdCounts.get(bid) ?? 0) + 1);
+		const lbl = e.label.toLowerCase();
+		labelCounts.set(lbl, (labelCounts.get(lbl) ?? 0) + 1);
+	}
+	const out: Array<{ value: string; label: string }> = [];
+	for (const e of entries) {
+		if (
+			!(
 				e.label.toLowerCase().startsWith(current) ||
 				shortBlockId(e.blockId).toLowerCase().startsWith(current) ||
-				e.blockId.toLowerCase().startsWith(current),
-		)
-		.map((e) => ({
-			value: withPrefix(shortBlockId(e.blockId)),
-			label: `${e.label} [${shortBlockId(e.blockId)}]`,
-		}));
+				e.blockId.toLowerCase().startsWith(current)
+			)
+		) {
+			continue;
+		}
+		const shortId = shortBlockId(e.blockId);
+		let targetToken: string | null = null;
+		if ((shortIdCounts.get(shortId.toLowerCase()) ?? 0) === 1 && isUnambiguousCompletionToken(shortId)) {
+			targetToken = shortId;
+		} else if (
+			(labelCounts.get(e.label.toLowerCase()) ?? 0) === 1 &&
+			isUnambiguousCompletionToken(e.label)
+		) {
+			targetToken = e.label;
+		} else if (
+			(blockIdCounts.get(e.blockId.toLowerCase()) ?? 0) === 1 &&
+			isUnambiguousCompletionToken(e.blockId)
+		) {
+			targetToken = e.blockId;
+		}
+		if (targetToken === null) continue;
+		const cleanBlockId = display(e.blockId, 80);
+		const cleanShort = (cleanBlockId ? display(shortBlockId(cleanBlockId), 32) : "") || "pane";
+		const cleanLabel = display(e.label, MAX_PANE_LABEL_CHARS) || cleanShort;
+		const hostSuffix = e.host !== undefined ? ` @${display(e.host, MAX_HOST_CHARS)}` : "";
+		out.push({
+			value: withPrefix(targetToken),
+			label: `${cleanLabel} [${cleanShort}]${hostSuffix}`,
+		});
+	}
+	return out;
 }
 
 export function getRexArgumentCompletions(
@@ -631,21 +676,34 @@ async function pickItem(
 	select: SelectFn,
 	title: string,
 	items: readonly PickerItem[],
+	signal?: AbortSignal,
 ): Promise<PickOutcome> {
 	try {
-		const choice = await select(
-			title,
-			items.map((item) => item.label),
-		);
+		const options = items.map((item) => item.label);
+		const choice = signal ? await select(title, options, { signal }) : await select(title, options);
+		if (signal?.aborted) return {};
 		return { item: choice === undefined ? undefined : items.find((item) => item.label === choice) };
 	} catch (err) {
+		if (signal?.aborted) return {};
 		return {
 			failure: {
 				level: "error",
-				message: `Interactive picker failed: ${err instanceof Error ? err.message : String(err)}`,
+				message: `Interactive picker failed: ${display(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
 			},
 		};
 	}
+}
+
+/** Sanitizes a pane label, block ID, and optional host for human-facing display strings. */
+function displayPaneRef(label: string | undefined, blockId: string, host?: string): string {
+	const cleanBlockId = display(blockId, 80);
+	const cleanShort = (cleanBlockId ? display(shortBlockId(cleanBlockId), 32) : "") || "pane";
+	const cleanLabel = label !== undefined ? display(label, MAX_PANE_LABEL_CHARS) : "";
+	const base = cleanLabel
+		? formatPaneRef(cleanLabel, cleanShort)
+		: cleanBlockId || cleanShort;
+	const cleanHost = host !== undefined ? display(host, MAX_HOST_CHARS) : "";
+	return cleanHost ? `${base} on ${cleanHost}` : base;
 }
 
 async function handlePanes(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
@@ -884,7 +942,7 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 		const { blockId, label, host } = tracked.entry;
 		return { ok: true, blockId, label, host };
 	}
-	if (tracked.reason !== "not_found") return { ok: false, error: tracked.error };
+	if (tracked.reason !== "not_found") return { ok: false, error: display(tracked.error, MAX_ERROR_CHARS) };
 
 	// Every other source belongs to the local Rex server: a block is never matched to a tracked pane by its ID.
 	const local = (block: { readonly blockId: string; readonly label?: string }): FocusTarget => ({
@@ -894,18 +952,20 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 		host: undefined,
 	});
 
-	const notFound = (trimmed: string): string => `No Rex pane matching "${trimmed}".`;
+	const notFound = (trimmed: string): string => `No Rex pane matching "${display(trimmed, MAX_PANE_LABEL_CHARS)}".`;
 	const listErrors: string[] = [];
 	const currentSessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
+	if (deps.signal?.aborted) return { ok: false, error: "aborted" };
 	if (currentSessionId) {
-		const listed = await deps.rex.listBlocks(currentSessionId);
+		const listed = await deps.rex.listBlocks(currentSessionId, deps.signal);
+		if (deps.signal?.aborted) return { ok: false, error: "aborted" };
 		if (listed.ok) {
 			deps.onSessionBlocksListed?.(listed.blocks);
 			const matched = resolveBlockTarget(target, listed.blocks, notFound);
 			if (matched.ok) return local(matched.item);
-			if (matched.reason !== "not_found") return { ok: false, error: matched.error };
+			if (matched.reason !== "not_found") return { ok: false, error: display(matched.error, MAX_ERROR_CHARS) };
 		} else {
-			listErrors.push(listed.error);
+			listErrors.push(display(listed.error, MAX_ERROR_CHARS));
 		}
 	}
 
@@ -914,27 +974,29 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 	}
 
 	// Short IDs and labels listed by `/rex agents --all` can belong to other sessions.
-	const sessions = await deps.rex.listSessions();
+	const sessions = await deps.rex.listSessions(deps.signal);
+	if (deps.signal?.aborted) return { ok: false, error: "aborted" };
 	if (sessions.ok) {
 		const others = sessions.sessions.filter((s) => s.sessionId !== currentSessionId);
-		const listed = await listBlocksForSessions(deps.rex, others);
+		const listed = await listBlocksForSessions(deps.rex, others, deps.signal);
+		if (deps.signal?.aborted || listed.aborted) return { ok: false, error: "aborted" };
 		const blocks: RexBlockInfo[] = [];
 		for (const { res } of listed.listings) {
 			if (res.ok) blocks.push(...res.blocks);
-			else listErrors.push(res.error);
+			else listErrors.push(display(res.error, MAX_ERROR_CHARS));
 		}
 		const matched = resolveBlockTarget(target, blocks, notFound);
 		if (matched.ok) return local(matched.item);
-		if (matched.reason !== "not_found") return { ok: false, error: matched.error };
+		if (matched.reason !== "not_found") return { ok: false, error: display(matched.error, MAX_ERROR_CHARS) };
 	} else {
-		listErrors.push(sessions.error);
+		listErrors.push(display(sessions.error, MAX_ERROR_CHARS));
 	}
 
 	return {
 		ok: false,
 		error:
 			listErrors.length > 0
-				? `No Rex pane matching "${target}" (failed to list session blocks: ${listErrors[0]}).`
+				? `No Rex pane matching "${display(target, MAX_PANE_LABEL_CHARS)}" (failed to list session blocks: ${listErrors[0]}).`
 				: notFound(target),
 	};
 }
@@ -950,13 +1012,14 @@ async function focusBlockById(
 	deps: RexCommandDeps,
 	host?: string,
 ): Promise<RexCommandResult> {
-	const where = host !== undefined ? ` on ${display(host, MAX_HOST_CHARS)}` : "";
-	const ref = `${label ? formatPaneRef(label, blockId) : blockId}${where}`;
-	const focused = await deps.rex.focusBlock(blockId, undefined, paneServerScope({ host }));
+	if (deps.signal?.aborted) return CANCELLED;
+	const ref = displayPaneRef(label, blockId, host);
+	const focused = await deps.rex.focusBlock(blockId, deps.signal, paneServerScope({ host }));
+	if (deps.signal?.aborted) return CANCELLED;
 	if (!focused.ok) {
 		return {
 			level: "error",
-			message: `Failed to focus Rex pane ${ref}: ${focused.error}`,
+			message: `Failed to focus Rex pane ${ref}: ${display(focused.error, MAX_ERROR_CHARS)}`,
 		};
 	}
 
@@ -1064,8 +1127,9 @@ async function handleFocus(
 	}
 
 	const resolved = await resolveFocusTarget(positional[0], deps);
+	if (deps.signal?.aborted) return CANCELLED;
 	if (!resolved.ok) {
-		return { level: "error", message: resolved.error };
+		return { level: "error", message: display(resolved.error, MAX_ERROR_CHARS) };
 	}
 	return focusBlockById(resolved.blockId, resolved.label, deps, resolved.host);
 }
@@ -1201,7 +1265,7 @@ async function resolvePeekViaPicker(
 	const sessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
 	if (deps.signal?.aborted) return { kind: "result", result: CANCELLED };
 	if (deps.rexBlock && sessionId) {
-		const listed = await deps.rex.listBlocks(sessionId);
+		const listed = await deps.rex.listBlocks(sessionId, deps.signal);
 		if (deps.signal?.aborted) return { kind: "result", result: CANCELLED };
 		if (listed.ok) {
 			deps.onSessionBlocksListed?.(listed.blocks);
@@ -1213,7 +1277,7 @@ async function resolvePeekViaPicker(
 	if (items.length === 0) {
 		return { kind: "result", result: { level: "info", message: "No Rex panes to peek." } };
 	}
-	const outcome = await pickItem(select, "Peek Rex pane", items);
+	const outcome = await pickItem(select, "Peek Rex pane", items, deps.signal);
 	if (deps.signal?.aborted) return { kind: "result", result: CANCELLED };
 	if (outcome.failure) return { kind: "result", result: outcome.failure };
 	const picked = outcome.item;
@@ -1227,6 +1291,7 @@ async function handlePeek(
 	tokens: readonly string[],
 	deps: RexCommandDeps,
 ): Promise<RexCommandResult> {
+	if (deps.signal?.aborted) return CANCELLED;
 	const parsed = parsePeekArgs(tokens.slice(1));
 	if (!parsed.ok) {
 		return { level: "warning", message: parsed.error };
@@ -1255,7 +1320,7 @@ async function handlePeek(
 		const resolved = await resolveFocusTarget(parsed.target, deps);
 		if (deps.signal?.aborted) return CANCELLED;
 		if (!resolved.ok) {
-			return { level: "error", message: resolved.error };
+			return { level: "error", message: display(resolved.error, MAX_ERROR_CHARS) };
 		}
 		blockId = resolved.blockId;
 		label = resolved.label;
@@ -1266,8 +1331,7 @@ async function handlePeek(
 	const hasOverlay = typeof deps.openCustomOverlay === "function";
 	const maxLines = parsed.lines ?? (hasOverlay ? DEFAULT_PEEK_OVERLAY_LINES : DEFAULT_PEEK_FALLBACK_LINES);
 	const scope = paneServerScope({ host });
-	const where = host !== undefined ? ` on ${display(host, MAX_HOST_CHARS)}` : "";
-	const ref = `${label ? formatPaneRef(label, blockId) : blockId}${where}`;
+	const ref = displayPaneRef(label, blockId, host);
 
 	// Human-only inspection: never advances the agent's read cursor or mutates registry state.
 	const captureTail = async (signal?: AbortSignal): Promise<PeekRefreshResult> => {
@@ -1290,14 +1354,19 @@ async function handlePeek(
 		};
 	}
 
-	const title = label ? formatPaneRef(label, blockId) : shortBlockId(blockId);
+	const cleanBlockId = display(blockId, 80);
+	const cleanShort = (cleanBlockId ? display(shortBlockId(cleanBlockId), 32) : "") || "pane";
+	const cleanLabel = label !== undefined ? display(label, MAX_PANE_LABEL_CHARS) : "";
+	const title = cleanLabel ? formatPaneRef(cleanLabel, cleanShort) : cleanShort;
 	const subtitle = formatPeekSubtitle(entry, host);
 
 	if (deps.openCustomOverlay) {
+		let mounted = false;
 		try {
 			const outcome = await deps.openCustomOverlay<PeekOverlayResult>(
-				(hostUi, theme, done) =>
-					createPeekOverlay({
+				(hostUi, theme, done) => {
+					mounted = true;
+					return createPeekOverlay({
 						title,
 						subtitle,
 						initialLines: initial.lines,
@@ -1306,14 +1375,18 @@ async function handlePeek(
 						host: hostUi,
 						theme,
 						done,
-					}),
+					});
+				},
 				{ overlay: true, signal: deps.signal },
 			);
 			if (deps.signal?.aborted) return CANCELLED;
-			if (outcome?.action === "focus") {
-				return focusBlockById(blockId, label, deps, host);
+			if (mounted) {
+				if (outcome?.action === "focus") {
+					return focusBlockById(blockId, label, deps, host);
+				}
+				return { level: "info", message: `Closed peek of ${ref}.` };
 			}
-			return { level: "info", message: `Closed peek of ${ref}.` };
+			// Host exposes `custom()` without mounting (e.g. RPC mode): fall through to bounded text fallback.
 		} catch (err) {
 			if (deps.signal?.aborted) return CANCELLED;
 			return {
@@ -1323,11 +1396,15 @@ async function handlePeek(
 		}
 	}
 
-	const header = `Peek ${ref}${subtitle ? ` (${subtitle})` : ""} — ${initial.lines.length} line${initial.lines.length === 1 ? "" : "s"}${initial.truncated ? " (truncated)" : ""}`;
-	if (initial.lines.length === 0) {
+	const fallbackLimit = parsed.lines ?? DEFAULT_PEEK_FALLBACK_LINES;
+	const fallbackTruncated = initial.truncated === true || initial.lines.length > fallbackLimit;
+	const fallbackLines =
+		initial.lines.length > fallbackLimit ? initial.lines.slice(-fallbackLimit) : initial.lines;
+	const header = `Peek ${ref}${subtitle ? ` (${subtitle})` : ""} — ${fallbackLines.length} line${fallbackLines.length === 1 ? "" : "s"}${fallbackTruncated ? " (truncated)" : ""}`;
+	if (fallbackLines.length === 0) {
 		return { level: "info", message: `${header}\n  (no output yet)` };
 	}
-	const body = initial.lines.map((line) => `  ${sanitizeBodyLine(line, MAX_PEEK_FALLBACK_LINE_CHARS)}`);
+	const body = fallbackLines.map((line) => `  ${sanitizeBodyLine(line, MAX_PEEK_FALLBACK_LINE_CHARS)}`);
 	return { level: "info", message: [header, ...body].join("\n") };
 }
 

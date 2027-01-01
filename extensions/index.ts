@@ -62,6 +62,9 @@ import {
 import { sanitizeSingleLine } from "../src/text.ts";
 import { clearUnrefTimer, setUnrefTimer } from "../src/timers.ts";
 
+export type OmpWidgetFactory = (ui: RexUiHostLike, theme: RexUiTheme) => RexUiComponent;
+export type OmpWidgetContent = readonly string[] | OmpWidgetFactory | undefined;
+
 export interface OmpExtensionContext {
 	hasUI?: boolean;
 	cwd?: string;
@@ -78,7 +81,7 @@ export interface OmpExtensionContext {
 		setStatus?: (key: string, text: string | undefined) => void;
 		setWidget?: (
 			key: string,
-			content: RexUiComponent | undefined,
+			content: OmpWidgetContent,
 			options?: { readonly placement?: "aboveEditor" | "belowEditor" },
 		) => void;
 		custom?: <T>(
@@ -93,8 +96,12 @@ export interface OmpExtensionContext {
 				readonly fullscreen?: boolean;
 				readonly signal?: AbortSignal;
 			},
-		) => Promise<T>;
-		select?: (title: string, options: string[]) => Promise<string | undefined>;
+		) => Promise<T | undefined>;
+		select?: (
+			title: string,
+			options: string[],
+			dialogOptions?: { readonly signal?: AbortSignal },
+		) => Promise<string | undefined>;
 		theme?: RexUiTheme;
 	};
 }
@@ -292,17 +299,23 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					ui.setWidget("omp-rex:panes", undefined, { placement: "aboveEditor" });
 					return;
 				}
-				const component = renderRexPaneWidget(
-					registry.list(),
-					watcher.status(),
-					{
-						mode: effectiveWidgetMode(),
-						ambient: ambientRadar?.snapshot(),
-						shortcuts: loaded.config.shortcuts,
-					},
-					ui.theme,
+				const entries = registry.list();
+				const status = watcher.status();
+				const widgetOptions = {
+					mode: effectiveWidgetMode(),
+					ambient: ambientRadar?.snapshot(),
+					shortcuts: loaded.config.shortcuts,
+				};
+				const preview = renderRexPaneWidget(entries, status, widgetOptions, ui.theme);
+				if (!preview) {
+					ui.setWidget("omp-rex:panes", undefined, { placement: "aboveEditor" });
+					return;
+				}
+				ui.setWidget(
+					"omp-rex:panes",
+					(_host, theme) => renderRexPaneWidget(entries, status, widgetOptions, theme ?? ui.theme) ?? preview,
+					{ placement: "aboveEditor" },
 				);
-				ui.setWidget("omp-rex:panes", component, { placement: "aboveEditor" });
 			} catch {
 				// Pane widget rendering is cosmetic; never disrupt registry or watcher flows.
 			}
@@ -566,6 +579,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			reconcileAbort = abortController;
 			rememberUi(ctx);
 			activeGoalObjective = null;
+			widgetModeOverride = null;
 			watcher.resetSession();
 			ambientRadar?.resetSession();
 			clientCache.clear();
@@ -979,11 +993,16 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					description: "Toggle the live Rex panes widget",
 					handler: async (ctx) => {
 						if (!ctx?.hasUI || isSubagent(ctx)) return;
+						const signal = commandAbort.signal;
+						const isAborted = (): boolean => signal.aborted || shutdownAbort.signal.aborted;
+						if (isAborted()) return;
 						rememberUi(ctx);
 						try {
 							const note = await runRexCommand("widget", buildRexCommandDeps(ctx));
+							if (isAborted()) return;
 							ctx.ui?.notify?.(note.message, note.level);
 						} catch (err) {
+							if (isAborted()) return;
 							const detail = err instanceof Error ? err.message : String(err);
 							ctx.ui?.notify?.(
 								`Widget shortcut failed: ${sanitizeSingleLine(detail, 200)}`,
@@ -1006,6 +1025,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 				return getRexArgumentCompletions(prefix, registry, forwards, latestCwd);
 			},
 			handler: async (rawArgs: string, ctx: OmpExtensionContext) => {
+				if (isSubagent(ctx)) return;
 				rememberUi(ctx);
 				const note = await runRexCommand(rawArgs, buildRexCommandDeps(ctx));
 				ctx.ui?.notify?.(note.message, note.level);

@@ -9,8 +9,10 @@ import {
 	buildServerFocusPickerItems,
 	buildUnwatchPickerItems,
 	buildWatchPickerItems,
+	clipCells,
 	createPeekOverlay,
 	DEFAULT_PEEK_VIEWPORT_ROWS,
+	displayCellWidth,
 	formatRexStatusBar,
 	MAX_WIDGET_PANES,
 	renderPaneEventCard,
@@ -1721,5 +1723,112 @@ describe("createPeekOverlay", () => {
 		overlay.handleInput("f");
 		expect(host.renderCount).toBe(rendersBeforeDispose);
 		expect(results).toEqual([]);
+	});
+
+	test("handles wide CJK/emoji/combining cell widths, progress-only widget ranking, control-only blockId fallback, Kitty/app-cursor keys, and short terminal heights", async () => {
+		// M5: displayCellWidth and clipCells respect CJK (width 2), combining marks (width 0), emoji, and unpaired surrogates
+		expect(displayCellWidth("中文")).toBe(4);
+		expect(displayCellWidth("e\u0301")).toBe(1);
+		expect(displayCellWidth("🚀")).toBe(2);
+		expect(clipCells("中文测试", 5)).toBe("中文…");
+		expect(displayCellWidth(clipCells("中文测试", 5))).toBeLessThanOrEqual(5);
+		expect(clipCells("e\u0301x", 2)).toBe("e\u0301x");
+		// Unpaired surrogate is stripped cleanly
+		expect(clipCells("ok\uD800tail", 10)).toBe("oktail");
+
+		// Real ANSI styling theme preserves visible cell width without clipping escape sequences
+		const ansiTheme: RexUiTheme = { fg: (_color, text) => `\x1b[36m${text}\x1b[0m` };
+		const stripAnsi = (s: string): string => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+		// H2: control-only blockId never leaks raw escape bytes into widget row
+		const evilPane = pane("\x1b[31m\n\x07", { label: "\x1b[32m\u202e" });
+		const evilWidget = renderRexPaneWidget([evilPane], "running", { mode: "auto" }, ansiTheme);
+		expect(evilWidget).toBeDefined();
+		const evilPlain = evilWidget!.render(40).map(stripAnsi).join("\n");
+		expect(evilPlain).not.toContain("\x1b");
+		expect(evilPlain).not.toContain("\x07");
+		expect(evilPlain).not.toContain("\u202e");
+		expect(evilPlain).toContain("[pane]");
+
+		// L1: progress-only busy pane ranks ahead of 5 older idle panes
+		const idles = Array.from({ length: 5 }, (_, i) => pane(`block:01a2-idl00${i}`, { label: `idle-${i}` }));
+		const building = pane("block:01a2-bld001", {
+			label: "compiler",
+			progress: { state: "set", progress: 42 },
+		});
+		const rankedWidget = renderRexPaneWidget([...idles, building], "running", { mode: "auto" });
+		const rankedLines = rankedWidget!.render(80);
+		expect(rankedLines[1]).toContain("compiler");
+		expect(rankedLines[1]).toContain("●");
+		expect(rankedLines.join("\n")).toContain("+1 more");
+
+		// M5: CJK title in peek header fits exact terminal cell width without pushing status off-screen
+		const cjkHost: RexUiHostLike = { requestRender: () => {}, size: () => ({ columns: 50, rows: 16 }) };
+		const cjkOverlay = createPeekOverlay({
+			title: "中文服务名称",
+			initialLines: ["hello"],
+			host: cjkHost,
+			theme: ansiTheme,
+			done: () => {},
+		});
+		const cjkHeaderPlain = stripAnsi(cjkOverlay.render(50)[0]!);
+		expect(displayCellWidth(cjkHeaderPlain)).toBeLessThanOrEqual(50);
+		expect(cjkHeaderPlain).toContain("lines 1-1 of 1");
+
+		// M6: Kitty CSI-u Esc/Ctrl+C/f, application-cursor arrows, and rejection of modified chords & bracketed paste
+		const keyResults: PeekOverlayResult[] = [];
+		const keyHost: RexUiHostLike = { requestRender: () => {}, size: () => ({ columns: 60, rows: 16 }) };
+		const scrollLines = Array.from({ length: 30 }, (_, i) => `L${i + 1}`);
+		const keyOverlay = createPeekOverlay({
+			title: "keys",
+			initialLines: scrollLines,
+			host: keyHost,
+			done: (r) => keyResults.push(r),
+		});
+		const beforeUp = keyOverlay.render(60)[0]!;
+		// Application-cursor Up (\x1bOA) scrolls up
+		keyOverlay.handleInput("\x1bOA");
+		expect(keyOverlay.render(60)[0]!).not.toBe(beforeUp);
+		// Application-cursor Down (\x1bOB) scrolls back down
+		keyOverlay.handleInput("\x1bOB");
+		expect(keyOverlay.render(60)[0]!).toBe(beforeUp);
+		// Bracketed paste containing 'q' or 'f' is ignored
+		keyOverlay.handleInput("\x1b[200~qf\x1b[201~");
+		// Ctrl+F (\x1b[102;5u) and Kitty release event (\x1b[27;1:3u) are ignored
+		keyOverlay.handleInput("\x1b[102;5u");
+		keyOverlay.handleInput("\x1b[27;1:3u");
+		expect(keyResults).toEqual([]);
+		// Kitty Escape (\x1b[27u) closes overlay
+		keyOverlay.handleInput("\x1b[27u");
+		expect(keyResults).toEqual([{ action: "close" }]);
+
+		// Kitty Ctrl+C (\x1b[99;5u) closes overlay
+		const ctrlCResults: PeekOverlayResult[] = [];
+		const ctrlCOverlay = createPeekOverlay({
+			title: "keys",
+			initialLines: ["a"],
+			host: keyHost,
+			done: (r) => ctrlCResults.push(r),
+		});
+		ctrlCOverlay.handleInput("\x1b[99;5u");
+		expect(ctrlCResults).toEqual([{ action: "close" }]);
+
+		// L3: Very short terminal (6 rows) keeps total rendered lines <= host rows, even with refresh error banner
+		const shortHost: RexUiHostLike = { requestRender: () => {}, size: () => ({ columns: 80, rows: 6 }) };
+		const shortOverlay = createPeekOverlay({
+			title: "short",
+			initialLines: Array.from({ length: 20 }, (_, i) => `line ${i + 1}`),
+			onRefresh: async () => ({ ok: false, error: "timeout" }),
+			host: shortHost,
+			done: () => {},
+		});
+		expect(shortOverlay.render(80).length).toBeLessThanOrEqual(6);
+		shortOverlay.handleInput("r");
+		await Promise.resolve();
+		await Promise.resolve();
+		const shortWithError = shortOverlay.render(80);
+		expect(shortWithError.length).toBeLessThanOrEqual(6);
+		expect(shortWithError.join("\n")).toContain("timeout");
+		expect(shortWithError.at(-1)).toContain("close");
 	});
 });

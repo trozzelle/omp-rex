@@ -905,11 +905,113 @@ interface ColoredSegment {
 	readonly color?: string;
 }
 
+const GRAPHEME_SEGMENTER: Intl.Segmenter | null =
+	typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+		? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+		: null;
+const ZERO_WIDTH_ONLY_RE = /^[\p{Mn}\p{Me}\p{Cf}\uFE00-\uFE0F\u200D]+$/u;
+const EXTENDED_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
+const REGIONAL_INDICATOR_RE = /^[\u{1F1E6}-\u{1F1FF}]/u;
+
+function stripUnpairedSurrogates(text: string): string {
+	let out = "";
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code >= 0xd800 && code <= 0xdbff) {
+			const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				out += text[i]! + text[i + 1]!;
+				i++;
+			}
+			continue;
+		}
+		if (code >= 0xdc00 && code <= 0xdfff) continue;
+		out += text[i]!;
+	}
+	return out;
+}
+
+function splitGraphemes(text: string): string[] {
+	const safe = stripUnpairedSurrogates(text);
+	if (!safe) return [];
+	if (GRAPHEME_SEGMENTER) {
+		const out: string[] = [];
+		for (const part of GRAPHEME_SEGMENTER.segment(safe)) {
+			if (part.segment) out.push(part.segment);
+		}
+		return out;
+	}
+	return Array.from(safe);
+}
+
+function isWideCodePoint(cp: number): boolean {
+	return (
+		(cp >= 0x1100 && cp <= 0x115f) ||
+		cp === 0x2329 ||
+		cp === 0x232a ||
+		(cp >= 0x2e80 && cp <= 0x303e) ||
+		(cp >= 0x3040 && cp <= 0xa4cf) ||
+		(cp >= 0xac00 && cp <= 0xd7a3) ||
+		(cp >= 0xf900 && cp <= 0xfaff) ||
+		(cp >= 0xfe10 && cp <= 0xfe19) ||
+		(cp >= 0xfe30 && cp <= 0xfe6f) ||
+		(cp >= 0xff00 && cp <= 0xff60) ||
+		(cp >= 0xffe0 && cp <= 0xffe6) ||
+		(cp >= 0x1f300 && cp <= 0x1faff) ||
+		(cp >= 0x20000 && cp <= 0x3fffd)
+	);
+}
+
+function graphemeCellWidth(grapheme: string): number {
+	if (!grapheme || ZERO_WIDTH_ONLY_RE.test(grapheme)) return 0;
+	if (REGIONAL_INDICATOR_RE.test(grapheme)) return 2;
+	if (EXTENDED_PICTOGRAPHIC_RE.test(grapheme) && !grapheme.includes("\uFE0E")) return 2;
+	for (const ch of grapheme) {
+		if (ZERO_WIDTH_ONLY_RE.test(ch)) continue;
+		const cp = ch.codePointAt(0);
+		if (cp === undefined) return 0;
+		return isWideCodePoint(cp) ? 2 : 1;
+	}
+	return 0;
+}
+
+/** Visible terminal cell width of plain (non-ANSI) text, accounting for graphemes and wide characters. */
+export function displayCellWidth(text: string): number {
+	let width = 0;
+	for (const g of splitGraphemes(text)) {
+		width += graphemeCellWidth(g);
+	}
+	return width;
+}
+
+/** Clips plain (non-ANSI) text on whole grapheme boundaries to at most `maxCells` terminal cells. */
+export function clipCells(text: string, maxCells: number): string {
+	const limit = Number.isFinite(maxCells) ? Math.max(0, Math.floor(maxCells)) : DEFAULT_CARD_WIDTH;
+	if (limit <= 0) return "";
+	const graphemes = splitGraphemes(text);
+	let total = 0;
+	for (const g of graphemes) total += graphemeCellWidth(g);
+	if (total <= limit) return graphemes.join("");
+	if (limit === 1) return "…";
+	const budget = limit - 1;
+	let used = 0;
+	let out = "";
+	for (const g of graphemes) {
+		const w = graphemeCellWidth(g);
+		if (used + w > budget) break;
+		out += g;
+		used += w;
+	}
+	return `${out}…`;
+}
+
 function renderColoredSegments(
 	segments: readonly ColoredSegment[],
 	width: number,
 	theme?: RexUiTheme,
 ): string {
+	const limit = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : DEFAULT_CARD_WIDTH;
+	if (limit <= 0) return "";
 	const merged: ColoredSegment[] = [];
 	for (const seg of segments) {
 		if (!seg.text) continue;
@@ -920,18 +1022,51 @@ function renderColoredSegments(
 			merged.push(seg);
 		}
 	}
-	const full = merged.map((s) => s.text).join("");
-	const clippedChars = Array.from(clip(full, width));
-	let offset = 0;
-	let out = "";
-	for (const seg of merged) {
-		const segLen = Array.from(seg.text).length;
-		if (segLen === 0) continue;
-		const part = clippedChars.slice(offset, offset + segLen).join("");
-		offset += segLen;
-		if (!part) break;
-		out += seg.color ? paint(theme, seg.color, part) : part;
+	const segmented = merged.map((seg) => {
+		const graphemes = splitGraphemes(seg.text);
+		let cells = 0;
+		for (const g of graphemes) cells += graphemeCellWidth(g);
+		return { color: seg.color, graphemes, cells };
+	});
+	const totalCells = segmented.reduce((sum, s) => sum + s.cells, 0);
+	if (totalCells <= limit) {
+		return segmented
+			.map((s) => {
+				const text = s.graphemes.join("");
+				return s.color ? paint(theme, s.color, text) : text;
+			})
+			.join("");
 	}
+	if (limit === 1) {
+		const firstColor = segmented[0]?.color;
+		return firstColor ? paint(theme, firstColor, "…") : "…";
+	}
+	const budget = limit - 1;
+	let used = 0;
+	let out = "";
+	let lastColor: string | undefined;
+	for (const seg of segmented) {
+		let part = "";
+		for (const g of seg.graphemes) {
+			const w = graphemeCellWidth(g);
+			if (used + w > budget) {
+				if (part) {
+					out += seg.color ? paint(theme, seg.color, part) : part;
+					lastColor = seg.color;
+				}
+				const ellipsisColor = seg.color ?? lastColor;
+				out += ellipsisColor ? paint(theme, ellipsisColor, "…") : "…";
+				return out;
+			}
+			part += g;
+			used += w;
+		}
+		if (part) {
+			out += seg.color ? paint(theme, seg.color, part) : part;
+			lastColor = seg.color;
+		}
+	}
+	out += lastColor ? paint(theme, lastColor, "…") : "…";
 	return out;
 }
 
@@ -939,23 +1074,30 @@ function nonNegativeInt(value: number | undefined): number {
 	return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
 }
 
+function isProgressActive(entry: PaneEntry): boolean {
+	return entry.progress?.state === "set" || entry.progress?.state === "indeterminate";
+}
+
+function widgetPaneRank(entry: PaneEntry): number {
+	if (programState(entry) === "blocked") return 0;
+	if (isErrored(entry)) return 1;
+	if (programState(entry) === "working" || isProgressActive(entry)) return 2;
+	return 3;
+}
+
 function widgetPaneGlyph(entry: PaneEntry): { readonly glyph: string; readonly color: string } {
-	if (programState(entry) === "blocked") return { glyph: "!", color: "warning" };
-	if (isErrored(entry)) return { glyph: "✗", color: "error" };
-	if (
-		programState(entry) === "working" ||
-		entry.progress?.state === "set" ||
-		entry.progress?.state === "indeterminate"
-	) {
-		return { glyph: "●", color: "accent" };
-	}
+	const rank = widgetPaneRank(entry);
+	if (rank === 0) return { glyph: "!", color: "warning" };
+	if (rank === 1) return { glyph: "✗", color: "error" };
+	if (rank === 2) return { glyph: "●", color: "accent" };
 	return { glyph: "○", color: "dim" };
 }
 
 function widgetPaneRowSegments(entry: PaneEntry): readonly ColoredSegment[] {
 	const { glyph, color } = widgetPaneGlyph(entry);
-	const cleanId = sanitizeSingleLine(entry.blockId, MAX_DETAIL_CHARS) || entry.blockId;
-	const name = displayLabel(entry.label, cleanId);
+	const cleanBlockId = sanitizeSingleLine(entry.blockId, MAX_DETAIL_CHARS);
+	const cleanShortId = (cleanBlockId ? sanitizeSingleLine(shortBlockId(cleanBlockId), 32) : "") || "pane";
+	const name = displayLabel(entry.label, cleanShortId);
 	const tags: string[] = [];
 	if (entry.role === "owned" && entry.workerMode) {
 		tags.push("worker");
@@ -973,7 +1115,7 @@ function widgetPaneRowSegments(entry: PaneEntry): readonly ColoredSegment[] {
 		.map((p) => String(Math.trunc(p.port)));
 	const portsText = ports.length > 0 ? ` · ports: ${ports.join(",")}` : "";
 	return [
-		{ text: `  ${glyph} ${name} [${shortBlockId(cleanId)}]${tagText}`, color },
+		{ text: `  ${glyph} ${name} [${cleanShortId}]${tagText}`, color },
 		{ text: ` · ${paneStateText(entry)}${portsText}`, color: "dim" },
 	];
 }
@@ -1007,7 +1149,9 @@ export function renderRexPaneWidget(
 
 	if (options.mode === "auto" && entries.length === 0 && !hasAmbient) return undefined;
 	if (options.mode === "always" && entries.length === 0 && !hasAmbient) {
-		return makeLineComponent((w) => [paint(theme, "dim", clip("Rex panes: none tracked (/rex watch)", w))]);
+		return makeLineComponent((w) => [
+			paint(theme, "dim", clipCells("Rex panes: none tracked (/rex watch)", w)),
+		]);
 	}
 
 	const headerSegments: ColoredSegment[] = [
@@ -1025,7 +1169,7 @@ export function renderRexPaneWidget(
 		});
 	}
 
-	const sorted = [...entries].sort((a, b) => paneRank(a) - paneRank(b));
+	const sorted = [...entries].sort((a, b) => widgetPaneRank(a) - widgetPaneRank(b));
 	const visible = sorted.slice(0, MAX_WIDGET_PANES);
 	const overflow = Math.max(0, sorted.length - MAX_WIDGET_PANES);
 	const footer = widgetFooterText(overflow, options.shortcuts);
@@ -1035,7 +1179,7 @@ export function renderRexPaneWidget(
 		for (const entry of visible) {
 			lines.push(renderColoredSegments(widgetPaneRowSegments(entry), w, theme));
 		}
-		lines.push(paint(theme, "dim", clip(footer, w)));
+		lines.push(paint(theme, "dim", clipCells(footer, w)));
 		return lines;
 	});
 }
@@ -1056,24 +1200,119 @@ export interface PeekOverlayOptions {
 	readonly done: (result: PeekOverlayResult) => void;
 }
 
-function computePeekViewportRows(host: RexUiHostLike): number {
+type PeekAction =
+	| "down"
+	| "up"
+	| "page_down"
+	| "page_up"
+	| "top"
+	| "bottom"
+	| "refresh"
+	| "focus"
+	| "close";
+
+const KITTY_CSI_U_RE = /^\x1b\[(\d+)(?::\d+)*(?:;(\d+)(?::(\d+))?)?u$/;
+
+/**
+ * Normalizes raw terminal input for the peek overlay across legacy VT sequences,
+ * application-cursor arrows, and Kitty keyboard disambiguation encodings.
+ * Rejects bracketed paste sequences, key-release events, and unrelated modified chords.
+ */
+function normalizePeekAction(data: string): PeekAction | null {
+	if (!data || data.includes("\x1b[200~") || data.includes("\x1b[201~")) return null;
+	switch (data) {
+		case "j":
+		case "\x1b[B":
+		case "\x1bOB":
+		case "\x1b[1;1B":
+		case "\x1b[1;1:1B":
+		case "\x1b[1;1:2B":
+			return "down";
+		case "k":
+		case "\x1b[A":
+		case "\x1bOA":
+		case "\x1b[1;1A":
+		case "\x1b[1;1:1A":
+		case "\x1b[1;1:2A":
+			return "up";
+		case "d":
+		case "\x1b[6~":
+		case "\x1b[6;1~":
+		case "\x1b[6;1:1~":
+		case "\x1b[6;1:2~":
+			return "page_down";
+		case "u":
+		case "\x1b[5~":
+		case "\x1b[5;1~":
+		case "\x1b[5;1:1~":
+		case "\x1b[5;1:2~":
+			return "page_up";
+		case "g":
+			return "top";
+		case "G":
+			return "bottom";
+		case "r":
+			return "refresh";
+		case "f":
+			return "focus";
+		case "q":
+		case "\x1b":
+		case "\x03":
+			return "close";
+		default:
+			break;
+	}
+
+	const kitty = KITTY_CSI_U_RE.exec(data);
+	if (!kitty) return null;
+	const codepoint = Number.parseInt(kitty[1]!, 10);
+	const rawMods = kitty[2] !== undefined ? Number.parseInt(kitty[2], 10) : 1;
+	const eventType = kitty[3] !== undefined ? Number.parseInt(kitty[3], 10) : 1;
+	// Ignore Kitty key-release events (3).
+	if (eventType === 3) return null;
+	// Kitty modifier bitmask is (rawMods - 1); mask out lock bits (CapsLock=64, NumLock=128).
+	const mods = Math.max(0, rawMods - 1) & ~(64 | 128);
+
+	if (codepoint === 27 && mods === 0) return "close"; // Escape
+	if ((codepoint === 99 || codepoint === 67) && mods === 4) return "close"; // Ctrl+C
+	if (codepoint === 113 && mods === 0) return "close"; // q
+	if (codepoint === 102 && mods === 0) return "focus"; // unmodified f
+	if (codepoint === 114 && mods === 0) return "refresh"; // r
+	if (codepoint === 106 && mods === 0) return "down"; // j
+	if (codepoint === 107 && mods === 0) return "up"; // k
+	if (codepoint === 100 && mods === 0) return "page_down"; // d
+	if (codepoint === 117 && mods === 0) return "page_up"; // u
+	if (codepoint === 103 && mods === 0) return "top"; // g
+	if ((codepoint === 103 && mods === 1) || (codepoint === 71 && (mods === 0 || mods === 1))) {
+		return "bottom"; // G / Shift+g
+	}
+	return null;
+}
+
+function computePeekViewportRows(host: RexUiHostLike, chromeRows = 2): number {
 	const rows = host.size().rows;
 	if (typeof rows !== "number" || !Number.isFinite(rows)) {
 		return DEFAULT_PEEK_VIEWPORT_ROWS;
 	}
-	return Math.max(6, Math.min(30, Math.floor(rows) - 8));
+	const totalRows = Math.max(1, Math.floor(rows));
+	const maxAvailable = Math.max(1, totalRows - chromeRows);
+	const comfortable = Math.max(1, totalRows - Math.max(chromeRows, 8));
+	const preferred = maxAvailable <= 6 ? maxAvailable : Math.max(6, comfortable);
+	return Math.min(30, maxAvailable, preferred);
 }
 
 function formatPeekHeader(left: string, right: string, width: number): string {
-	const leftLen = Array.from(left).length;
-	const rightLen = Array.from(right).length;
-	if (leftLen + 2 + rightLen <= width) {
-		return `${left}${" ".repeat(width - leftLen - rightLen)}${right}`;
+	const leftWidth = displayCellWidth(left);
+	const rightWidth = displayCellWidth(right);
+	if (leftWidth + 2 + rightWidth <= width) {
+		return `${left}${" ".repeat(width - leftWidth - rightWidth)}${right}`;
 	}
-	if (rightLen + 4 <= width) {
-		return `${clip(left, width - rightLen - 2)}  ${right}`;
+	if (rightWidth + 4 <= width) {
+		const clippedLeft = clipCells(left, width - rightWidth - 2);
+		const gap = Math.max(2, width - displayCellWidth(clippedLeft) - rightWidth);
+		return `${clippedLeft}${" ".repeat(gap)}${right}`;
 	}
-	return clip(`${left}  ${right}`, width);
+	return clipCells(`${left}  ${right}`, width);
 }
 
 /** Creates an interactive scrollable inline peek overlay for captured pane output. */
@@ -1090,7 +1329,8 @@ export function createPeekOverlay(options: PeekOverlayOptions): InteractiveRexUi
 	let closed = false;
 	let activeRefreshController: AbortController | undefined;
 
-	const initialViewport = computePeekViewportRows(options.host);
+	const currentChromeRows = (): number => 2 + (errorMessage !== undefined ? 1 : 0);
+	const initialViewport = computePeekViewportRows(options.host, currentChromeRows());
 	let scrollOffset = Math.max(0, lines.length - initialViewport);
 	let pinnedToBottom = true;
 
@@ -1111,7 +1351,7 @@ export function createPeekOverlay(options: PeekOverlayOptions): InteractiveRexUi
 				lines = result.lines.map((line) => sanitizeBodyLine(line, MAX_LINE_CHARS));
 				truncated = result.truncated === true;
 				errorMessage = undefined;
-				const viewport = computePeekViewportRows(options.host);
+				const viewport = computePeekViewportRows(options.host, currentChromeRows());
 				const nextMaxScroll = Math.max(0, lines.length - viewport);
 				if (pinnedToBottom) {
 					scrollOffset = nextMaxScroll;
@@ -1143,7 +1383,7 @@ export function createPeekOverlay(options: PeekOverlayOptions): InteractiveRexUi
 		invalidate() {},
 		render(width: number): string[] {
 			const w = Number.isFinite(width) ? Math.max(1, Math.floor(width)) : DEFAULT_CARD_WIDTH;
-			const viewport = computePeekViewportRows(options.host);
+			const viewport = computePeekViewportRows(options.host, currentChromeRows());
 			const maxScroll = Math.max(0, lines.length - viewport);
 			if (pinnedToBottom) {
 				scrollOffset = maxScroll;
@@ -1161,21 +1401,23 @@ export function createPeekOverlay(options: PeekOverlayOptions): InteractiveRexUi
 			if (refreshing) statusParts.push("refreshing…");
 			const out: string[] = [paint(theme, "accent", formatPeekHeader(left, statusParts.join(" "), w))];
 			if (errorMessage !== undefined) {
-				out.push(paint(theme, "error", clip(errorMessage, w)));
+				out.push(paint(theme, "error", clipCells(errorMessage, w)));
 			}
 			if (lines.length === 0) {
-				out.push(paint(theme, "dim", clip("(no output)", w)));
+				out.push(paint(theme, "dim", clipCells("(no output)", w)));
 			} else {
 				for (const line of visible) {
-					out.push(paint(theme, "toolOutput", clip(line, w)));
+					out.push(paint(theme, "toolOutput", clipCells(line, w)));
 				}
 			}
-			out.push(paint(theme, "dim", clip(footerText, w)));
+			out.push(paint(theme, "dim", clipCells(footerText, w)));
 			return out;
 		},
 		handleInput(data: string): void {
 			if (closed) return;
-			const viewport = computePeekViewportRows(options.host);
+			const action = normalizePeekAction(data);
+			if (!action) return;
+			const viewport = computePeekViewportRows(options.host, currentChromeRows());
 			const maxScroll = Math.max(0, lines.length - viewport);
 			const pageStep = Math.max(1, Math.floor(viewport / 2));
 
@@ -1188,30 +1430,26 @@ export function createPeekOverlay(options: PeekOverlayOptions): InteractiveRexUi
 				}
 			};
 
-			switch (data) {
-				case "j":
-				case "\x1b[B":
+			switch (action) {
+				case "down":
 					setScroll(scrollOffset + 1);
 					return;
-				case "k":
-				case "\x1b[A":
+				case "up":
 					setScroll(scrollOffset - 1);
 					return;
-				case "d":
-				case "\x1b[6~":
+				case "page_down":
 					setScroll(scrollOffset + pageStep);
 					return;
-				case "u":
-				case "\x1b[5~":
+				case "page_up":
 					setScroll(scrollOffset - pageStep);
 					return;
-				case "g":
+				case "top":
 					setScroll(0);
 					return;
-				case "G":
+				case "bottom":
 					setScroll(maxScroll);
 					return;
-				case "r": {
+				case "refresh": {
 					if (!options.onRefresh || refreshing) return;
 					const controller = new AbortController();
 					activeRefreshController = controller;
@@ -1220,15 +1458,11 @@ export function createPeekOverlay(options: PeekOverlayOptions): InteractiveRexUi
 					void runRefresh(controller);
 					return;
 				}
-				case "f":
+				case "focus":
 					finish({ action: "focus" });
 					return;
-				case "q":
-				case "\x1b":
-				case "\x03":
+				case "close":
 					finish({ action: "close" });
-					return;
-				default:
 					return;
 			}
 		},
