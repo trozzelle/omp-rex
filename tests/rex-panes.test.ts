@@ -738,6 +738,10 @@ describe("RexClient pane and event operations", () => {
 			label: "omp-rex",
 			windowCount: 2,
 			activeWindowId: "window:w1",
+			windows: [
+				{ windowId: "window:w1", label: "", blocks: [] },
+				{ windowId: "window:w2", label: "", blocks: [] },
+			],
 		});
 
 		expect(await rex.queryServerStatus()).toEqual({

@@ -1,3 +1,4 @@
+import { mapBounded, REX_PROBE_CONCURRENCY } from "./concurrency.ts";
 import type { OmpRexConfig, PaneWidgetMode } from "./config.ts";
 import { normalizeCaptureLines } from "./pane-output.ts";
 import {
@@ -20,7 +21,13 @@ import type {
 	SuppressBlockEventsOptions,
 	WatcherStatus,
 } from "./pane-watcher.ts";
-import { formatAgentRadar, listBlocksForSessions, scanAgents } from "./rex-agents.ts";
+import {
+	MAX_AGENT_SCAN_BLOCKS,
+	formatAgentRadar,
+	listBlocksForSessions,
+	scanAgents,
+	type ScanAgentsResult,
+} from "./rex-agents.ts";
 import type { AmbientRadarTransportMode } from "./rex-ambient-radar.ts";
 import type { SessionClientSummary } from "./rex-clients.ts";
 import {
@@ -48,8 +55,13 @@ import {
 	buildServerFocusPickerItems,
 	buildUnwatchPickerItems,
 	buildWatchPickerItems,
+	createAgentsOverlay,
+	createLayoutOverlay,
 	createPeekOverlay,
+	type AgentsOverlayResult,
+	type AgentsRefreshResult,
 	type InteractiveRexUiComponent,
+	type LayoutOverlayResult,
 	type PeekOverlayResult,
 	type PeekRefreshResult,
 	type PickerItem,
@@ -58,9 +70,13 @@ import {
 } from "./rex-ui.ts";
 import {
 	MAX_PRESET_NAME_CHARS,
+	collectSnapshotTerminalBlockIds,
+	formatLayoutTreePreview,
 	formatPresetsList,
 	launchLayoutPreset,
 	loadProjectPresets,
+	saveProjectPreset,
+	snapshotWindowToLayoutPreset,
 	type LayoutPreset,
 } from "./rex-layout.ts";
 import {
@@ -75,6 +91,8 @@ import {
 	type RexHostCheckEntry,
 	type RexHostInfo,
 	type RexServerForwardInfo,
+	type RexSessionWindowLayoutNode,
+	type RexSessionWindowView,
 	type RexSimpleResult,
 	type RexProgramStatus,
 	type RuleVariant,
@@ -236,7 +254,9 @@ const LUA_ARG_SET: ReadonlySet<string> = new Set(LUA_ARGS);
 const RULE_USAGE = "/rex rule [full|minimal] [--write] [--env|--no-env]";
 const LUA_USAGE = "/rex lua [full|minimal] [--write] [--env|--no-env] [--no-actions]";
 const FOCUS_USAGE = "Usage: /rex focus <target> | /rex focus [--all]";
-const LAYOUT_USAGE = "Usage: /rex layout [list | <preset>]";
+const LAYOUT_USAGE = "Usage: /rex layout [list | save <name> [--force] [--description <text>] | <preset>]";
+const LAYOUT_SAVE_USAGE = "/rex layout save <name> [--force] [--description <text>]";
+const LAYOUT_SAVE_FLAGS = ["--force", "--description"] as const;
 const WATCH_USAGE =
 	"Usage: /rex watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake]";
 const PANES_USAGE = "/rex panes [--host <host> [--session <session>]]";
@@ -540,16 +560,45 @@ export function getRexArgumentCompletions(
 	}
 
 	if (sub === "layout") {
-		if (leadingTokens.length !== 1) return null;
-		const names = ["list"];
-		if (cwd) {
-			const loaded = loadProjectPresets(cwd);
-			if (loaded.ok && loaded.found) names.push(...loaded.presets.map((preset) => preset.name));
+		if (leadingTokens.length === 1) {
+			const names = ["list", "save"];
+			if (cwd) {
+				const loaded = loadProjectPresets(cwd);
+				if (loaded.ok && loaded.found) names.push(...loaded.presets.map((preset) => preset.name));
+			}
+			const out = names
+				.filter((name) => name.toLowerCase().startsWith(current))
+				.map((name) => ({ value: withPrefix(name), label: name }));
+			return out.length > 0 ? out : null;
 		}
-		const out = names
-			.filter((name) => name.toLowerCase().startsWith(current))
-			.map((name) => ({ value: withPrefix(name), label: name }));
-		return out.length > 0 ? out : null;
+		if (leadingTokens[1]?.toLowerCase() === "save") {
+			const scan = scanLayoutSaveForCompletion(prefix);
+			if (scan === null) return null;
+			const { leadingPrefix: saveLeading, currentLower, hasName, hasForce, hasDescription } = scan;
+			const withSavePrefix = (candidate: string): string => `${saveLeading} ${candidate}`;
+			const out: Array<{ value: string; label: string }> = [];
+			if (!hasName && !currentLower.startsWith("-") && cwd) {
+				const loaded = loadProjectPresets(cwd);
+				if (loaded.ok && loaded.found) {
+					for (const preset of loaded.presets) {
+						if (preset.name.toLowerCase().startsWith(currentLower)) {
+							out.push({ value: withSavePrefix(preset.name), label: preset.name });
+						}
+					}
+				}
+			}
+			if (hasName || currentLower.startsWith("-")) {
+				for (const flag of LAYOUT_SAVE_FLAGS) {
+					if (flag === "--force" && hasForce) continue;
+					if (flag === "--description" && hasDescription) continue;
+					if (flag.startsWith(currentLower)) {
+						out.push({ value: withSavePrefix(flag), label: flag });
+					}
+				}
+			}
+			return out.length > 0 ? out : null;
+		}
+		return null;
 	}
 
 	if (sub === "setup") {
@@ -809,6 +858,7 @@ async function handleAgents(
 	deps: RexCommandDeps,
 	nowMs: () => number,
 ): Promise<RexCommandResult> {
+	if (deps.signal?.aborted) return CANCELLED;
 	const parsed = parseHostSessionFlags(tokens.slice(1));
 	if (!parsed.ok) {
 		return { level: "error", message: `${parsed.error} Usage: ${AGENTS_USAGE}` };
@@ -818,7 +868,7 @@ async function handleAgents(
 	if (unknown !== undefined) {
 		return {
 			level: "error",
-			message: `Unknown /rex agents option "${unknown}". Usage: ${AGENTS_USAGE}`,
+			message: `Unknown /rex agents option "${display(unknown, 40)}". Usage: ${AGENTS_USAGE}`,
 		};
 	}
 
@@ -826,8 +876,12 @@ async function handleAgents(
 	const hasAll = flags.has("--all");
 	const hasBlocked = flags.has("--blocked");
 	const hasSelf = flags.has("--self");
+	const host = parsed.host;
 
-	if (parsed.host !== undefined) {
+	let remoteSessionId: string | undefined;
+	let currentSessionId: string | null = null;
+
+	if (host !== undefined) {
 		if (hasSelf) {
 			return {
 				level: "error",
@@ -840,91 +894,167 @@ async function handleAgents(
 				message: "Cannot combine --all and --session with --host.",
 			};
 		}
-		let remoteSessionId: string | undefined;
 		if (parsed.session !== undefined) {
 			const resolved = await resolveRemoteSessionsForHost(
 				deps.rex,
-				parsed.host,
+				host,
 				parsed.session,
 				deps.signal,
 			);
 			if (deps.signal?.aborted) return CANCELLED;
 			if (!resolved.ok) {
-				return { level: "error", message: resolved.error };
+				return { level: "error", message: display(resolved.error, MAX_ERROR_CHARS) };
 			}
 			remoteSessionId = resolved.sessions[0]?.sessionId;
 		}
-		const res = await scanAgents(
-			{
-				rex: deps.rex,
-				registry: deps.registry,
-				currentSessionId: null,
-				currentBlockId: null,
-			},
-			{
-				host: parsed.host,
-				scope: remoteSessionId ? "session" : "server",
-				...(remoteSessionId ? { sessionId: remoteSessionId } : {}),
-				state: hasBlocked ? "blocked" : "all",
-				includeSelf: false,
-				signal: deps.signal,
-			},
-		);
-		if (deps.signal?.aborted) return CANCELLED;
-		if (!res.ok) {
+	} else {
+		if (!hasAll && !deps.rexBlock) {
 			return {
-				level: "error",
-				message: `Failed to scan Rex agents on ${display(parsed.host, MAX_HOST_CHARS)}: ${res.error}`,
+				level: "warning",
+				message:
+					"Not running inside a Rex pane (REX_BLOCK unset). Use /rex agents --all or --host <host> to scan across Rex sessions.",
 			};
 		}
-		const hasAlert = res.agents.some((agent) => agent.state === "blocked" || agent.state === "error");
-		return {
-			level: hasAlert ? "warning" : "info",
-			message: `Rex host: ${display(parsed.host, MAX_HOST_CHARS)}\n${formatAgentRadar(res, nowMs())}`,
-		};
+		currentSessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
+		if (deps.signal?.aborted) return CANCELLED;
+		if (!hasAll && !currentSessionId) {
+			return {
+				level: "error",
+				message: "Could not resolve current Rex session ID.",
+			};
+		}
 	}
 
-	if (!hasAll && !deps.rexBlock) {
-		return {
-			level: "warning",
-			message:
-				"Not running inside a Rex pane (REX_BLOCK unset). Use /rex agents --all or --host <host> to scan across Rex sessions.",
-		};
-	}
+	const hasOverlay = typeof deps.openCustomOverlay === "function";
+	const runScan = (state: "all" | "blocked", signal?: AbortSignal) =>
+		host !== undefined
+			? scanAgents(
+					{
+						rex: deps.rex,
+						registry: deps.registry,
+						currentSessionId: null,
+						currentBlockId: null,
+					},
+					{
+						host,
+						scope: remoteSessionId ? "session" : "server",
+						...(remoteSessionId ? { sessionId: remoteSessionId } : {}),
+						state,
+						includeSelf: false,
+						signal,
+					},
+				)
+			: scanAgents(
+					{
+						rex: deps.rex,
+						registry: deps.registry,
+						currentSessionId,
+						currentBlockId: deps.rexBlock,
+					},
+					{
+						scope: hasAll ? "server" : "session",
+						state,
+						includeSelf: hasSelf,
+						signal,
+					},
+				);
 
-	const currentSessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
-	if (!hasAll && !currentSessionId) {
-		return {
-			level: "error",
-			message: "Could not resolve current Rex session ID.",
-		};
-	}
-
-	const res = await scanAgents(
-		{
-			rex: deps.rex,
-			registry: deps.registry,
-			currentSessionId,
-			currentBlockId: deps.rexBlock,
-		},
-		{
-			scope: hasAll ? "server" : "session",
-			state: hasBlocked ? "blocked" : "all",
-			includeSelf: hasSelf,
-		},
-	);
+	// In overlay mode scan all states so the user can toggle `b` (blocked-only) in-place.
+	const res = await runScan(hasOverlay ? "all" : hasBlocked ? "blocked" : "all", deps.signal);
+	if (deps.signal?.aborted) return CANCELLED;
 	if (!res.ok) {
+		const hostNote = host !== undefined ? ` on ${display(host, MAX_HOST_CHARS)}` : "";
 		return {
 			level: "error",
-			message: `Failed to scan Rex agents: ${res.error}`,
+			message: `Failed to scan Rex agents${hostNote}: ${display(res.error, MAX_ERROR_CHARS)}`,
 		};
 	}
 
-	const hasAlert = res.agents.some((agent) => agent.state === "blocked" || agent.state === "error");
+	if (deps.openCustomOverlay) {
+		const title =
+			host !== undefined
+				? `Rex agents (@${display(host, MAX_HOST_CHARS)})`
+				: hasAll
+					? "Rex agents (all sessions)"
+					: "Rex agents";
+		let mounted = false;
+		try {
+			const outcome = await deps.openCustomOverlay<AgentsOverlayResult>(
+				(hostUi, theme, done) => {
+					mounted = true;
+					return createAgentsOverlay({
+						title,
+						initialAgents: res.agents,
+						initialFilterBlocked: hasBlocked,
+						initialWarnings: buildAgentScanNotices(res),
+						initialIncomplete: isAgentScanIncomplete(res),
+						nowMs,
+						onRefresh: async (refreshSignal): Promise<AgentsRefreshResult> => {
+							const refreshed = await runScan("all", refreshSignal);
+							if (!refreshed.ok) return { ok: false, error: refreshed.error };
+							return {
+								ok: true,
+								agents: refreshed.agents,
+								warnings: buildAgentScanNotices(refreshed),
+								incomplete: isAgentScanIncomplete(refreshed),
+							};
+						},
+						host: hostUi,
+						theme,
+						done,
+					});
+				},
+				{ overlay: true, signal: deps.signal },
+			);
+			if (deps.signal?.aborted) return CANCELLED;
+			if (mounted) {
+				if (outcome?.action === "focus") {
+					return focusBlockById(outcome.agent.blockId, outcome.agent.label, deps, host);
+				}
+				if (outcome?.action === "peek") {
+					return peekResolvedPane(
+						outcome.agent.blockId,
+						outcome.agent.label || undefined,
+						host,
+						deps.registry.get(outcome.agent.blockId, { host }),
+						undefined,
+						deps,
+					);
+				}
+				return { level: "info", message: "Closed Agent Radar." };
+			}
+			// Host exposes `custom()` without mounting (e.g. RPC mode): fall through to formatted text.
+		} catch (err) {
+			if (deps.signal?.aborted) return CANCELLED;
+			return {
+				level: "error",
+				message: `Agent Radar overlay failed: ${display(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+			};
+		}
+	}
 
+	const failedProbes = res.failedProbes ?? 0;
+	const extraWarnings =
+		failedProbes > 0
+			? [...res.warnings, `${failedProbes} pane ${failedProbes === 1 ? "probe" : "probes"} failed.`]
+			: res.warnings;
+	const textResult = {
+		...res,
+		warnings: extraWarnings,
+		...(hasOverlay && hasBlocked
+			? {
+					stateFilter: "blocked" as const,
+					agents: res.agents.filter((agent) => agent.state === "blocked"),
+				}
+			: {}),
+	};
+	const hasAlert =
+		failedProbes > 0 ||
+		textResult.agents.some((agent) => agent.state === "blocked" || agent.state === "error");
+	const formatted = formatAgentRadar(textResult, nowMs());
 	return {
 		level: hasAlert ? "warning" : "info",
-		message: formatAgentRadar(res, nowMs()),
+		message: host !== undefined ? `Rex host: ${display(host, MAX_HOST_CHARS)}\n${formatted}` : formatted,
 	};
 }
 
@@ -1290,49 +1420,22 @@ async function resolvePeekViaPicker(
 	return { kind: "picked", blockId: picked.id, label, host: picked.host, entry };
 }
 
-async function handlePeek(
-	tokens: readonly string[],
+async function peekResolvedPane(
+	blockId: string,
+	label: string | undefined,
+	host: string | undefined,
+	entry: PaneEntry | undefined,
+	requestedLines: number | undefined,
 	deps: RexCommandDeps,
 ): Promise<RexCommandResult> {
-	if (deps.signal?.aborted) return CANCELLED;
-	const parsed = parsePeekArgs(tokens.slice(1));
-	if (!parsed.ok) {
-		return { level: "warning", message: parsed.error };
-	}
 	const captureBlock = deps.rex.captureBlock;
 	if (!captureBlock) {
 		return { level: "error", message: "Rex pane capture is unavailable." };
 	}
 
-	let blockId: string;
-	let label: string | undefined;
-	let host: string | undefined;
-	let entry: PaneEntry | undefined;
-
-	if (parsed.target === undefined) {
-		if (!deps.select) {
-			return { level: "warning", message: `Usage: ${PEEK_USAGE}` };
-		}
-		const picked = await resolvePeekViaPicker(deps.select, deps);
-		if (picked.kind === "result") return picked.result;
-		blockId = picked.blockId;
-		label = picked.label;
-		host = picked.host;
-		entry = picked.entry;
-	} else {
-		const resolved = await resolveFocusTarget(parsed.target, deps);
-		if (deps.signal?.aborted) return CANCELLED;
-		if (!resolved.ok) {
-			return { level: "error", message: display(resolved.error, MAX_ERROR_CHARS) };
-		}
-		blockId = resolved.blockId;
-		label = resolved.label;
-		host = resolved.host;
-		entry = deps.registry.get(blockId, { host });
-	}
-
 	const hasOverlay = typeof deps.openCustomOverlay === "function";
-	const maxLines = parsed.lines ?? (hasOverlay ? DEFAULT_PEEK_OVERLAY_LINES : DEFAULT_PEEK_FALLBACK_LINES);
+	const maxLines =
+		requestedLines ?? (hasOverlay ? DEFAULT_PEEK_OVERLAY_LINES : DEFAULT_PEEK_FALLBACK_LINES);
 	const scope = paneServerScope({ host });
 	const ref = displayPaneRef(label, blockId, host);
 
@@ -1399,7 +1502,7 @@ async function handlePeek(
 		}
 	}
 
-	const fallbackLimit = parsed.lines ?? DEFAULT_PEEK_FALLBACK_LINES;
+	const fallbackLimit = requestedLines ?? DEFAULT_PEEK_FALLBACK_LINES;
 	const fallbackTruncated = initial.truncated === true || initial.lines.length > fallbackLimit;
 	const fallbackLines =
 		initial.lines.length > fallbackLimit ? initial.lines.slice(-fallbackLimit) : initial.lines;
@@ -1409,6 +1512,49 @@ async function handlePeek(
 	}
 	const body = fallbackLines.map((line) => `  ${sanitizeBodyLine(line, MAX_PEEK_FALLBACK_LINE_CHARS)}`);
 	return { level: "info", message: [header, ...body].join("\n") };
+}
+
+async function handlePeek(
+	tokens: readonly string[],
+	deps: RexCommandDeps,
+): Promise<RexCommandResult> {
+	if (deps.signal?.aborted) return CANCELLED;
+	const parsed = parsePeekArgs(tokens.slice(1));
+	if (!parsed.ok) {
+		return { level: "warning", message: parsed.error };
+	}
+	if (!deps.rex.captureBlock) {
+		return { level: "error", message: "Rex pane capture is unavailable." };
+	}
+
+	let blockId: string;
+	let label: string | undefined;
+	let host: string | undefined;
+	let entry: PaneEntry | undefined;
+
+	if (parsed.target === undefined) {
+		if (!deps.select) {
+			return { level: "warning", message: `Usage: ${PEEK_USAGE}` };
+		}
+		const picked = await resolvePeekViaPicker(deps.select, deps);
+		if (picked.kind === "result") return picked.result;
+		blockId = picked.blockId;
+		label = picked.label;
+		host = picked.host;
+		entry = picked.entry;
+	} else {
+		const resolved = await resolveFocusTarget(parsed.target, deps);
+		if (deps.signal?.aborted) return CANCELLED;
+		if (!resolved.ok) {
+			return { level: "error", message: display(resolved.error, MAX_ERROR_CHARS) };
+		}
+		blockId = resolved.blockId;
+		label = resolved.label;
+		host = resolved.host;
+		entry = deps.registry.get(blockId, { host });
+	}
+
+	return peekResolvedPane(blockId, label, host, entry, parsed.lines, deps);
 }
 
 async function handleWatch(
@@ -2301,10 +2447,456 @@ function findPreset(presets: readonly LayoutPreset[], arg: string): LayoutPreset
 	};
 }
 
-async function handleLayout(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
+function buildAgentScanNotices(res: Extract<ScanAgentsResult, { readonly ok: true }>): string[] {
+	const notices: string[] = [...res.warnings];
+	if (res.truncated) {
+		notices.push(
+			`Scanned first ${MAX_AGENT_SCAN_BLOCKS} terminal blocks (${res.skippedBlocks} skipped).`,
+		);
+	}
+	const failedProbes = res.failedProbes ?? 0;
+	if (failedProbes > 0) {
+		notices.push(`${failedProbes} pane ${failedProbes === 1 ? "probe" : "probes"} failed.`);
+	}
+	return notices;
+}
+
+function isAgentScanIncomplete(res: Extract<ScanAgentsResult, { readonly ok: true }>): boolean {
+	return res.truncated || (res.failedProbes ?? 0) > 0 || res.warnings.length > 0;
+}
+
+type LayoutSaveToken =
+	| { readonly kind: "word"; readonly raw: string; readonly start: number; readonly end: number }
+	| {
+			readonly kind: "description";
+			readonly value: string;
+			readonly quoted: boolean;
+			readonly start: number;
+			readonly end: number;
+			readonly open?: boolean;
+	  };
+
+function readQuotedSegment(
+	input: string,
+	start: number,
+):
+	| { readonly ok: true; readonly value: string; readonly nextIndex: number }
+	| { readonly ok: false; readonly unterminated: true } {
+	const quote = input[start]!;
+	let value = "";
+	for (let i = start + 1; i < input.length; i++) {
+		const ch = input[i]!;
+		if (ch === "\\" && quote === '"' && i + 1 < input.length) {
+			value += input[i + 1]!;
+			i++;
+			continue;
+		}
+		if (ch === quote) {
+			return { ok: true, value, nextIndex: i + 1 };
+		}
+		value += ch;
+	}
+	return { ok: false, unterminated: true };
+}
+
+function skipWhitespace(input: string, idx: number): number {
+	let i = idx;
+	while (i < input.length && /\s/.test(input[i]!)) i++;
+	return i;
+}
+
+function readWordEnd(input: string, start: number): number {
+	let i = start;
+	while (i < input.length && !/\s/.test(input[i]!)) i++;
+	return i;
+}
+
+interface ScannedLayoutSave {
+	readonly prefixEnd: number;
+	readonly tokens: readonly LayoutSaveToken[];
+	readonly awaitingDescriptionValue: boolean;
+	readonly unterminatedQuote: boolean;
+	readonly trailingAfterQuote: boolean;
+	readonly trailingSpace: boolean;
+}
+
+/**
+ * Shared scanner for `/rex layout save ...` arguments used by both execution parsing and tab
+ * completion. Preset names stay literal (whitespace-delimited without stripping quotes), while
+ * `--description` values support single/double quoting for spaces and flag-like text.
+ */
+function scanLayoutSaveInput(rawInput: string): ScannedLayoutSave | null {
+	const match = /^\s*layout\s+save(?=$|\s)/i.exec(rawInput);
+	if (!match) return null;
+	const prefixEnd = match[0].length;
+	const tokens: LayoutSaveToken[] = [];
+	const trailingSpace = /\s$/.test(rawInput);
+	let i = skipWhitespace(rawInput, prefixEnd);
+
+	while (i < rawInput.length) {
+		const start = i;
+		// Check for --description=... (quote-aware on RHS)
+		if (/^--description=/i.test(rawInput.slice(start))) {
+			const rhsStart = start + "--description=".length;
+			if (rhsStart >= rawInput.length || /\s/.test(rawInput[rhsStart]!)) {
+				tokens.push({ kind: "description", value: "", quoted: false, start, end: rhsStart });
+				i = skipWhitespace(rawInput, rhsStart);
+				continue;
+			}
+			const firstRhs = rawInput[rhsStart]!;
+			if (firstRhs === '"' || firstRhs === "'") {
+				const q = readQuotedSegment(rawInput, rhsStart);
+				if (!q.ok) {
+					tokens.push({ kind: "description", value: "", quoted: true, start, end: rawInput.length, open: true });
+					return {
+						prefixEnd,
+						tokens,
+						awaitingDescriptionValue: false,
+						unterminatedQuote: true,
+						trailingAfterQuote: false,
+						trailingSpace,
+					};
+				}
+				if (q.nextIndex < rawInput.length && !/\s/.test(rawInput[q.nextIndex]!)) {
+					return {
+						prefixEnd,
+						tokens,
+						awaitingDescriptionValue: false,
+						unterminatedQuote: false,
+						trailingAfterQuote: true,
+						trailingSpace,
+					};
+				}
+				tokens.push({ kind: "description", value: q.value, quoted: true, start, end: q.nextIndex });
+				i = skipWhitespace(rawInput, q.nextIndex);
+				continue;
+			}
+			const wordEnd = readWordEnd(rawInput, rhsStart);
+			tokens.push({
+				kind: "description",
+				value: rawInput.slice(rhsStart, wordEnd),
+				quoted: false,
+				start,
+				end: wordEnd,
+			});
+			i = skipWhitespace(rawInput, wordEnd);
+			continue;
+		}
+
+		const wordEnd = readWordEnd(rawInput, start);
+		const word = rawInput.slice(start, wordEnd);
+		if (word.toLowerCase() === "--description") {
+			const valStart = skipWhitespace(rawInput, wordEnd);
+			if (valStart >= rawInput.length) {
+				return {
+					prefixEnd,
+					tokens,
+					awaitingDescriptionValue: true,
+					unterminatedQuote: false,
+					trailingAfterQuote: false,
+					trailingSpace,
+				};
+			}
+			const firstVal = rawInput[valStart]!;
+			if (firstVal === '"' || firstVal === "'") {
+				const q = readQuotedSegment(rawInput, valStart);
+				if (!q.ok) {
+					tokens.push({ kind: "description", value: "", quoted: true, start, end: rawInput.length, open: true });
+					return {
+						prefixEnd,
+						tokens,
+						awaitingDescriptionValue: false,
+						unterminatedQuote: true,
+						trailingAfterQuote: false,
+						trailingSpace,
+					};
+				}
+				if (q.nextIndex < rawInput.length && !/\s/.test(rawInput[q.nextIndex]!)) {
+					return {
+						prefixEnd,
+						tokens,
+						awaitingDescriptionValue: false,
+						unterminatedQuote: false,
+						trailingAfterQuote: true,
+						trailingSpace,
+					};
+				}
+				tokens.push({ kind: "description", value: q.value, quoted: true, start, end: q.nextIndex });
+				i = skipWhitespace(rawInput, q.nextIndex);
+				continue;
+			}
+			const valEnd = readWordEnd(rawInput, valStart);
+			const valRaw = rawInput.slice(valStart, valEnd);
+			tokens.push({ kind: "description", value: valRaw, quoted: false, start, end: valEnd });
+			i = skipWhitespace(rawInput, valEnd);
+			continue;
+		}
+
+		tokens.push({ kind: "word", raw: word, start, end: wordEnd });
+		i = skipWhitespace(rawInput, wordEnd);
+	}
+
+	return {
+		prefixEnd,
+		tokens,
+		awaitingDescriptionValue: false,
+		unterminatedQuote: false,
+		trailingAfterQuote: false,
+		trailingSpace,
+	};
+}
+
+function scanLayoutSaveForCompletion(prefix: string): {
+	readonly leadingPrefix: string;
+	readonly currentLower: string;
+	readonly hasName: boolean;
+	readonly hasForce: boolean;
+	readonly hasDescription: boolean;
+} | null {
+	const scanned = scanLayoutSaveInput(prefix);
+	if (!scanned) return null;
+	if (scanned.unterminatedQuote || scanned.trailingAfterQuote) return null;
+	// If user typed `--description ` or is mid-way through a `--description ...` token, suppress completions.
+	if (scanned.awaitingDescriptionValue && scanned.trailingSpace) return null;
+
+	let completedTokens = scanned.tokens;
+	let currentLower = "";
+	let leadingPrefix = prefix.trimEnd();
+	if (!scanned.trailingSpace && scanned.awaitingDescriptionValue) {
+		// User is finishing the `--description` flag itself; nothing to complete for it.
+		return null;
+	}
+	if (!scanned.trailingSpace && scanned.tokens.length > 0) {
+		const last = scanned.tokens[scanned.tokens.length - 1]!;
+		if (last.kind === "description") return null;
+		completedTokens = scanned.tokens.slice(0, -1);
+		currentLower = last.raw.toLowerCase();
+		leadingPrefix = prefix.slice(0, last.start).trimEnd();
+	}
+
+	let hasName = false;
+	let hasForce = false;
+	let hasDescription = false;
+	for (const tok of completedTokens) {
+		if (tok.kind === "description") {
+			hasDescription = true;
+		} else if (tok.raw.toLowerCase() === "--force") {
+			hasForce = true;
+		} else if (!tok.raw.startsWith("-")) {
+			hasName = true;
+		}
+	}
+	return { leadingPrefix, currentLower, hasName, hasForce, hasDescription };
+}
+
+type ParsedLayoutSaveArgs =
+	| {
+			readonly ok: true;
+			readonly name: string;
+			readonly force: boolean;
+			readonly description?: string;
+	  }
+	| { readonly ok: false; readonly error: string };
+
+function parseLayoutSaveArgs(rawArgs: string): ParsedLayoutSaveArgs {
+	const scanned = scanLayoutSaveInput(rawArgs);
+	if (!scanned) {
+		return { ok: false, error: `Usage: ${LAYOUT_SAVE_USAGE}` };
+	}
+	if (scanned.unterminatedQuote) {
+		return { ok: false, error: `Unterminated quote in --description. Usage: ${LAYOUT_SAVE_USAGE}` };
+	}
+	if (scanned.trailingAfterQuote) {
+		return {
+			ok: false,
+			error: `Unexpected characters after closing quote in --description. Usage: ${LAYOUT_SAVE_USAGE}`,
+		};
+	}
+	if (scanned.awaitingDescriptionValue) {
+		return { ok: false, error: `Missing value for --description. Usage: ${LAYOUT_SAVE_USAGE}` };
+	}
+
+	let name: string | undefined;
+	let force = false;
+	let description: string | undefined;
+	for (const tok of scanned.tokens) {
+		if (tok.kind === "description") {
+			if (description !== undefined) {
+				return { ok: false, error: `Duplicate --description option. Usage: ${LAYOUT_SAVE_USAGE}` };
+			}
+			if (tok.value.trim().length === 0) {
+				return { ok: false, error: `Empty value for --description. Usage: ${LAYOUT_SAVE_USAGE}` };
+			}
+			// Reject unquoted flag-like values after `--description` (e.g. `--description --force`),
+			// unless passed with explicit `=` or quotes.
+			const isEqualsForm = /^--description=/i.test(rawArgs.slice(tok.start, tok.end));
+			if (!tok.quoted && !isEqualsForm && tok.value.startsWith("-")) {
+				return {
+					ok: false,
+					error: `Missing value for --description (quote flag-like descriptions, e.g. --description "--text"). Usage: ${LAYOUT_SAVE_USAGE}`,
+				};
+			}
+			description = tok.value;
+			continue;
+		}
+		const token = tok.raw;
+		const lower = token.toLowerCase();
+		if (lower === "--force") {
+			if (force) return { ok: false, error: `Duplicate --force option. Usage: ${LAYOUT_SAVE_USAGE}` };
+			force = true;
+			continue;
+		}
+		if (token.startsWith("-")) {
+			return {
+				ok: false,
+				error: `Unknown /rex layout save option "${display(token, 40)}". Usage: ${LAYOUT_SAVE_USAGE}`,
+			};
+		}
+		if (name !== undefined) {
+			return {
+				ok: false,
+				error: `Unexpected argument "${display(token, 40)}". Usage: ${LAYOUT_SAVE_USAGE}`,
+			};
+		}
+		name = token;
+	}
+	if (!name) {
+		return { ok: false, error: `Usage: ${LAYOUT_SAVE_USAGE}` };
+	}
+	return {
+		ok: true,
+		name,
+		force,
+		...(description !== undefined ? { description } : {}),
+	};
+}
+
+function collectWindowLayoutBlockIds(node: RexSessionWindowLayoutNode | undefined, out: Set<string>): void {
+	if (!node) return;
+	if (node.kind === "block") {
+		out.add(node.blockId);
+		return;
+	}
+	collectWindowLayoutBlockIds(node.before, out);
+	collectWindowLayoutBlockIds(node.after, out);
+}
+
+/** Matches ONLY a window positively containing `rexBlock`; never falls back to an unrelated window. */
+function selectWindowForSnapshot(
+	windows: readonly RexSessionWindowView[],
+	rexBlock: string,
+): RexSessionWindowView | undefined {
+	return windows.find((win) => {
+		if (win.blocks.some((b) => b.blockId === rexBlock)) return true;
+		const ids = new Set<string>();
+		collectWindowLayoutBlockIds(win.tiledLayout, ids);
+		return ids.has(rexBlock);
+	});
+}
+
+async function handleLayoutSave(rawArgs: string, deps: RexCommandDeps): Promise<RexCommandResult> {
+	if (deps.signal?.aborted) return CANCELLED;
+	const parsed = parseLayoutSaveArgs(rawArgs);
+	if (!parsed.ok) {
+		return { level: "warning", message: parsed.error };
+	}
+	if (!deps.rexBlock) {
+		return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
+	}
+	const sessionId = await deps.resolveSessionId();
+	if (deps.signal?.aborted) return CANCELLED;
+	if (!sessionId) {
+		return { level: "error", message: "Could not resolve current Rex session." };
+	}
+	const inspected = await deps.rex.inspectSession(sessionId, deps.signal);
+	if (deps.signal?.aborted) return CANCELLED;
+	if (!inspected.ok) {
+		return {
+			level: "error",
+			message: `Failed to inspect current Rex session: ${display(inspected.error, MAX_ERROR_CHARS)}`,
+		};
+	}
+	const windows = inspected.windows ?? [];
+	const targetWindow = selectWindowForSnapshot(windows, deps.rexBlock);
+	if (!targetWindow) {
+		return {
+			level: "error",
+			message:
+				"Could not locate the current Rex pane in session inspect output; refusing to snapshot an unrelated window.",
+		};
+	}
+
+	// Validate and prune the tiled tree BEFORE probing pane processes so oversized/invalid windows
+	// fail fast without unbounded subprocess fan-out.
+	const validatedIds = collectSnapshotTerminalBlockIds(targetWindow);
+	if (!validatedIds.ok) {
+		return { level: "error", message: display(validatedIds.error, MAX_ERROR_CHARS) };
+	}
+
+	const cwdsByBlockId = new Map<string, string>();
+	await mapBounded(
+		validatedIds.blockIds,
+		REX_PROBE_CONCURRENCY,
+		async (blockId) => {
+			// Prefer live process cwd; fall back only to a locally-scoped tracked pane cwd (never a remote host's).
+			const proc = await deps.rex.queryBlockProcess(blockId, deps.signal);
+			if (proc.ok && proc.foreground?.cwd) {
+				cwdsByBlockId.set(blockId, proc.foreground.cwd);
+				return;
+			}
+			const localTrackedCwd = deps.registry.get(blockId, { host: undefined })?.cwd;
+			if (localTrackedCwd) {
+				cwdsByBlockId.set(blockId, localTrackedCwd);
+			}
+		},
+		() => Boolean(deps.signal?.aborted),
+	);
+	if (deps.signal?.aborted) return CANCELLED;
+
+	const projectCwd = deps.cwd || process.cwd();
+	const snapshot = snapshotWindowToLayoutPreset(targetWindow, {
+		projectCwd,
+		...(parsed.description !== undefined ? { description: parsed.description } : {}),
+		cwdsByBlockId,
+	});
+	if (!snapshot.ok) {
+		return { level: "error", message: display(snapshot.error, MAX_ERROR_CHARS) };
+	}
+
+	const saved = saveProjectPreset(projectCwd, parsed.name, snapshot.preset, {
+		force: parsed.force,
+	});
+	if (!saved.ok) {
+		const isOverwriteGuard = saved.error.includes("--force");
+		return {
+			level: isOverwriteGuard ? "warning" : "error",
+			message: display(saved.error, MAX_ERROR_CHARS),
+		};
+	}
+
+	const verb = saved.overwritten ? "Updated" : "Saved";
+	const lines = [
+		`${verb} layout preset ${JSON.stringify(display(parsed.name, MAX_PRESET_NAME_CHARS))} (${snapshot.paneCount} ${snapshot.paneCount === 1 ? "pane" : "panes"}) to ${display(saved.path)}.`,
+		...formatLayoutTreePreview(snapshot.parsed.layout, projectCwd).map((line) => `  ${line}`),
+	];
+	for (const warning of snapshot.warnings) {
+		lines.push(`Warning: ${display(warning, MAX_ERROR_CHARS)}`);
+	}
+	return { level: snapshot.warnings.length > 0 ? "warning" : "info", message: lines.join("\n") };
+}
+
+async function handleLayout(
+	tokens: readonly string[],
+	rawArgs: string,
+	deps: RexCommandDeps,
+): Promise<RexCommandResult> {
+	if (tokens[1]?.toLowerCase() === "save") {
+		return handleLayoutSave(rawArgs, deps);
+	}
 	if (tokens.length > 2) return { level: "warning", message: LAYOUT_USAGE };
 
-	const loaded = loadProjectPresets(deps.cwd || process.cwd());
+	const projectCwd = deps.cwd || process.cwd();
+	const loaded = loadProjectPresets(projectCwd);
 	if (!loaded.ok) {
 		return { level: "error", message: `Failed to load ${display(loaded.path)}: ${display(loaded.error)}` };
 	}
@@ -2313,21 +2905,63 @@ async function handleLayout(tokens: readonly string[], deps: RexCommandDeps): Pr
 	}
 
 	const arg = tokens[1];
-	if (arg?.toLowerCase() === "list" || (arg === undefined && !deps.select)) {
+	if (arg?.toLowerCase() === "list" || (arg === undefined && !deps.openCustomOverlay && !deps.select)) {
 		return { level: "info", message: formatPresetsList(loaded.presets, loaded.path) };
 	}
-	// Only a pane of Rex can launch a window, so anyone outside one hears so before a picker is offered.
+	// Only a pane of Rex can launch a window, so anyone outside one hears so before an overlay or picker is offered.
 	if (!deps.rexBlock) {
 		return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
 	}
 
 	let preset: LayoutPreset | undefined;
 	if (arg === undefined) {
-		const picked = await pickItem(deps.select!, "Launch layout preset", buildLayoutPresetPickerItems(loaded.presets));
-		if (picked.failure) return picked.failure;
-		if (!picked.item) return CANCELLED;
-		preset = loaded.presets.find((candidate) => candidate.name === picked.item?.id);
-		if (!preset) return CANCELLED;
+		if (deps.openCustomOverlay) {
+			let mounted = false;
+			try {
+				const outcome = await deps.openCustomOverlay<LayoutOverlayResult>(
+					(hostUi, theme, done) => {
+						mounted = true;
+						return createLayoutOverlay({
+							presets: loaded.presets,
+							renderPreview: (p) => formatLayoutTreePreview(p.layout, projectCwd),
+							host: hostUi,
+							theme,
+							done,
+						});
+					},
+					{ overlay: true, signal: deps.signal },
+				);
+				if (deps.signal?.aborted) return LAYOUT_CANCELLED;
+				if (mounted) {
+					if (outcome?.action !== "launch") return CANCELLED;
+					preset = loaded.presets.find((candidate) => candidate.name === outcome.presetName);
+					if (!preset) return CANCELLED;
+				}
+				// Host exposes `custom()` without mounting (e.g. RPC mode): fall through to select() or list.
+			} catch (err) {
+				if (deps.signal?.aborted) return LAYOUT_CANCELLED;
+				return {
+					level: "error",
+					message: `Layout overlay failed: ${display(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+				};
+			}
+		}
+		if (preset === undefined) {
+			if (!deps.select) {
+				return { level: "info", message: formatPresetsList(loaded.presets, loaded.path) };
+			}
+			const picked = await pickItem(
+				deps.select,
+				"Launch layout preset",
+				buildLayoutPresetPickerItems(loaded.presets),
+				deps.signal,
+			);
+			if (deps.signal?.aborted) return LAYOUT_CANCELLED;
+			if (picked.failure) return picked.failure;
+			if (!picked.item) return CANCELLED;
+			preset = loaded.presets.find((candidate) => candidate.name === picked.item?.id);
+			if (!preset) return CANCELLED;
+		}
 	} else {
 		const found = findPreset(loaded.presets, arg);
 		if ("level" in found) return found;
@@ -2477,7 +3111,7 @@ export async function runRexCommand(
 		case "forward":
 			return handleForward(tokens, deps);
 		case "layout":
-			return handleLayout(tokens, deps);
+			return handleLayout(tokens, rawArgs, deps);
 		case "doctor":
 			return handleDoctor(tokens, deps);
 		case "setup":
@@ -2487,7 +3121,7 @@ export async function runRexCommand(
 		default:
 			return {
 				level: "warning",
-				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | doctor | setup [--dry-run|--apply] | panes [--host <host> [--session <session>]] | agents [--all] [--blocked] [--self] [--host <host> [--session <session>]] | focus <target> | focus [--all] | peek [<target>] [--lines N] | widget [on|off|auto] | watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | layout [list | <preset>] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
+				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | doctor | setup [--dry-run|--apply] | panes [--host <host> [--session <session>]] | agents [--all] [--blocked] [--self] [--host <host> [--session <session>]] | focus <target> | focus [--all] | peek [<target>] [--lines N] | widget [on|off|auto] | watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | layout [list | save <name> [--force] [--description <text>] | <preset>] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
 			};
 	}
 }

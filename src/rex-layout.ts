@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { compileOutputPattern, formatPatternDisplay } from "./pane-output.ts";
@@ -14,12 +15,15 @@ import type { ReleaseBlockSuppression, SuppressBlockEventsOptions } from "./pane
 import {
 	MAX_TERMINAL_PWD_CHARS,
 	REX_TERMINAL_CREATOR,
+	type RexBlockInfo,
 	type RexClient,
 	type RexLayoutDirection,
 	type RexLayoutNode,
 	type RexLayoutSide,
+	type RexSessionWindowLayoutNode,
+	type RexSessionWindowView,
 } from "./rex.ts";
-import { sanitizeSingleLine } from "./text.ts";
+import { sanitizeSingleLine, stripUnpairedSurrogates } from "./text.ts";
 import { clearUnrefTimer, setUnrefTimer } from "./timers.ts";
 
 export const LAYOUT_OPS = ["zoom", "resize", "float", "dock", "move", "swap", "park", "presets"] as const;
@@ -61,6 +65,10 @@ const MAX_SPLIT_RATIO = 0.9;
 const DEFAULT_SPLIT_RATIO = 0.5;
 const MAX_ERROR_DISPLAY_CHARS = 200;
 const MAX_PRESETS_FILE_BYTES = 256 * 1024;
+const AUTO_WINDOW_LABEL_RE = /^Window [0-9a-f]{6,}$/i;
+const MAX_SNAPSHOT_RAW_DEPTH = 64;
+const MAX_PREVIEW_CMD_CHARS = 60;
+const MAX_PREVIEW_CWD_CHARS = 80;
 
 export type PresetShellMode = "login" | "interactive" | "none";
 
@@ -159,7 +167,9 @@ function presetNameProblem(name: string): string | undefined {
 	}
 	if (UNSAFE_NAME_CHARS_RE.test(name)) return "must not contain whitespace or control characters";
 	if (name.startsWith("-")) return 'must not start with "-"';
-	if (name.toLowerCase() === "list") return '"list" is reserved for /rex layout list';
+	const lower = name.toLowerCase();
+	if (lower === "list") return '"list" is reserved for /rex layout list';
+	if (lower === "save") return '"save" is reserved for /rex layout save';
 	return undefined;
 }
 
@@ -809,4 +819,862 @@ export async function launchLayoutPreset(
 		warnings,
 		summary: summarizeLaunch(preset, created.windowId, panes, readyChecks, warnings),
 	};
+}
+
+function isRelativeSubpath(rel: string): boolean {
+	return (
+		rel.length > 0 &&
+		rel !== ".." &&
+		!rel.startsWith(`..${path.sep}`) &&
+		!rel.startsWith("../") &&
+		!path.isAbsolute(rel)
+	);
+}
+
+function formatPreviewCwd(paneCwd: string, projectCwd: string | undefined): string | undefined {
+	if (projectCwd === undefined || projectCwd.length === 0) return undefined;
+	const resolvedProject = path.resolve(projectCwd);
+	const resolvedPane = path.resolve(resolvedProject, paneCwd);
+	if (resolvedPane === resolvedProject) return undefined;
+	const rel = path.relative(resolvedProject, resolvedPane);
+	const display = isRelativeSubpath(rel) ? rel.split(path.sep).join("/") : resolvedPane;
+	const safe = sanitizeSingleLine(display, MAX_PREVIEW_CWD_CHARS);
+	return safe.length > 0 ? safe : undefined;
+}
+
+function formatPreviewReady(ready: PresetReadySpec): string {
+	if (ready.kind === "port") {
+		return ready.port !== undefined ? `ready :${ready.port}` : "ready :port";
+	}
+	return `ready ${formatPatternDisplay({ source: ready.pattern, ignoreCase: ready.ignoreCase })}`;
+}
+
+function formatPreviewPaneLine(pane: LayoutPresetPaneSpec, projectCwd: string | undefined): string {
+	const label = sanitizeSingleLine(pane.label, MAX_PRESET_LABEL_CHARS) || "pane";
+	const parts: string[] = [label];
+	if (pane.command && pane.command.length > 0) {
+		const cmdText = sanitizeSingleLine(pane.command.join(" "), MAX_PREVIEW_CMD_CHARS);
+		if (cmdText.length > 0) parts.push(`[${cmdText}]`);
+	}
+	const cwdText = formatPreviewCwd(pane.cwd, projectCwd);
+	if (cwdText !== undefined) parts.push(`(${cwdText})`);
+	if (pane.ready) parts.push(formatPreviewReady(pane.ready));
+	if (pane.wakeOnFail) parts.push("wake");
+	return parts.join("  ");
+}
+
+function appendLayoutPreviewLines(
+	node: LayoutPresetNode,
+	prefix: string,
+	connector: string,
+	childPrefix: string,
+	projectCwd: string | undefined,
+	out: string[],
+): void {
+	if (node.kind === "pane") {
+		out.push(`${prefix}${connector}${formatPreviewPaneLine(node.pane, projectCwd)}`);
+		return;
+	}
+	const dir = node.direction === "vertical" ? "vertical" : "horizontal";
+	const boundedRatio = Number.isFinite(node.ratio) ? Math.min(1, Math.max(0, node.ratio)) : DEFAULT_SPLIT_RATIO;
+	const beforePct = Math.round(boundedRatio * 100);
+	const afterPct = 100 - beforePct;
+	out.push(`${prefix}${connector}split ${dir} (${beforePct}% / ${afterPct}%)`);
+	const nextPrefix = `${prefix}${childPrefix}`;
+	appendLayoutPreviewLines(node.before, nextPrefix, "├─ ", "│  ", projectCwd, out);
+	appendLayoutPreviewLines(node.after, nextPrefix, "└─ ", "   ", projectCwd, out);
+}
+
+/**
+ * Renders a `LayoutPresetNode` as an indented ASCII split-tree preview.
+ * Untrusted labels, commands, paths, and ready patterns are sanitized to single lines.
+ */
+export function formatLayoutTreePreview(layout: LayoutPresetNode, projectCwd?: string): string[] {
+	const lines: string[] = [];
+	appendLayoutPreviewLines(layout, "", "", "", projectCwd, lines);
+	return lines;
+}
+
+export type SerializedLayoutPresetPane = {
+	readonly label: string;
+	readonly cwd?: string;
+	readonly command?: readonly string[];
+	readonly shell?: PresetShellMode;
+	readonly keepOpen?: boolean;
+	readonly wakeOnFail?: boolean;
+	readonly ready?:
+		| { readonly port: number; readonly timeoutSeconds?: number }
+		| { readonly pattern: string; readonly ignoreCase?: boolean; readonly timeoutSeconds?: number };
+};
+
+export type SerializedLayoutPresetNode =
+	| { readonly pane: SerializedLayoutPresetPane }
+	| {
+			readonly split: {
+				readonly direction: RexLayoutDirection;
+				readonly ratio: number;
+				readonly before: SerializedLayoutPresetNode;
+				readonly after: SerializedLayoutPresetNode;
+			};
+	  };
+
+export type SerializedLayoutPreset = {
+	readonly description?: string;
+	readonly windowLabel?: string;
+	readonly focus?: boolean;
+	readonly layout: SerializedLayoutPresetNode;
+};
+
+export interface SnapshotWindowLayoutOptions {
+	readonly projectCwd: string;
+	readonly description?: string;
+	readonly cwdsByBlockId?: ReadonlyMap<string, string>;
+}
+
+export type SnapshotWindowLayoutResult =
+	| {
+			readonly ok: true;
+			readonly preset: SerializedLayoutPreset;
+			readonly parsed: LayoutPreset;
+			readonly paneCount: number;
+			readonly warnings: readonly string[];
+	  }
+	| { readonly ok: false; readonly error: string };
+
+type PrunedWindowNode =
+	| { readonly kind: "block"; readonly block: RexBlockInfo }
+	| {
+			readonly kind: "split";
+			readonly direction: RexLayoutDirection;
+			readonly ratio: number;
+			readonly before: PrunedWindowNode;
+			readonly after: PrunedWindowNode;
+	  };
+
+interface PruneState {
+	skippedNonTerminal: number;
+}
+
+interface SerializeState {
+	paneCount: number;
+	readonly takenLabels: Set<string>;
+	readonly resolvedProjectCwd: string;
+	readonly cwdsByBlockId?: ReadonlyMap<string, string>;
+}
+
+function normalizeSplitRatio(ratio: number): number {
+	if (!Number.isFinite(ratio)) return DEFAULT_SPLIT_RATIO;
+	const clamped = Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, ratio));
+	return Math.round(clamped * 100) / 100;
+}
+
+function pruneWindowLayoutNode(
+	node: RexSessionWindowLayoutNode,
+	blocksById: ReadonlyMap<string, RexBlockInfo>,
+	state: PruneState,
+	rawDepth: number,
+): PrunedWindowNode | null {
+	if (rawDepth > MAX_SNAPSHOT_RAW_DEPTH) {
+		throw new PresetError(`Window layout exceeds maximum inspection depth of ${MAX_SNAPSHOT_RAW_DEPTH}.`);
+	}
+	if (node.kind === "block") {
+		const info = blocksById.get(node.blockId);
+		if (!info || info.creatorName !== REX_TERMINAL_CREATOR) {
+			state.skippedNonTerminal++;
+			return null;
+		}
+		return { kind: "block", block: info };
+	}
+	const before = pruneWindowLayoutNode(node.before, blocksById, state, rawDepth + 1);
+	const after = pruneWindowLayoutNode(node.after, blocksById, state, rawDepth + 1);
+	if (!before && !after) return null;
+	if (!before) return after;
+	if (!after) return before;
+	return {
+		kind: "split",
+		direction: node.direction,
+		ratio: normalizeSplitRatio(node.ratio),
+		before,
+		after,
+	};
+}
+
+function uniquePresetLabel(base: string, taken: Set<string>): string {
+	let label = base;
+	for (let n = 2; taken.has(label.toLowerCase()); n++) {
+		const suffix = `-${n}`;
+		const prefix = stripUnpairedSurrogates(base.slice(0, MAX_PRESET_LABEL_CHARS - suffix.length));
+		label = `${prefix}${suffix}`;
+	}
+	taken.add(label.toLowerCase());
+	return label;
+}
+
+function normalizeSnapshotCwd(rawCwd: string | undefined, resolvedProjectCwd: string): string | undefined {
+	if (rawCwd === undefined || rawCwd.length === 0) return undefined;
+	if (rawCwd.length > MAX_TERMINAL_PWD_CHARS || CONTROL_CHARS_RE.test(rawCwd)) return undefined;
+	const resolvedCwd = path.resolve(resolvedProjectCwd, rawCwd);
+	if (resolvedCwd.length > MAX_TERMINAL_PWD_CHARS || CONTROL_CHARS_RE.test(resolvedCwd)) return undefined;
+	if (resolvedCwd === resolvedProjectCwd) return undefined;
+	const rel = path.relative(resolvedProjectCwd, resolvedCwd);
+	if (isRelativeSubpath(rel)) {
+		const posixRel = rel.split(path.sep).join("/");
+		if (posixRel.length <= MAX_TERMINAL_PWD_CHARS && !CONTROL_CHARS_RE.test(posixRel)) {
+			return posixRel;
+		}
+		return undefined;
+	}
+	return resolvedCwd;
+}
+
+function collectValidatedPrunedIds(
+	node: PrunedWindowNode,
+	depth: number,
+	out: string[],
+): string | undefined {
+	if (depth > MAX_LAYOUT_DEPTH) {
+		return `Layout is nested deeper than ${MAX_LAYOUT_DEPTH} levels.`;
+	}
+	if (node.kind === "block") {
+		if (out.length >= MAX_PRESET_PANES) {
+			return `Layout has more than ${MAX_PRESET_PANES} panes.`;
+		}
+		out.push(node.block.blockId);
+		return undefined;
+	}
+	return (
+		collectValidatedPrunedIds(node.before, depth + 1, out) ??
+		collectValidatedPrunedIds(node.after, depth + 1, out)
+	);
+}
+
+/**
+ * Validates and prunes a window's tiled layout before probing pane processes, returning at most
+ * `MAX_PRESET_PANES` terminal block IDs so callers never fan out unbounded probes on invalid layouts.
+ */
+export function collectSnapshotTerminalBlockIds(
+	windowView: RexSessionWindowView,
+): { readonly ok: true; readonly blockIds: readonly string[] } | { readonly ok: false; readonly error: string } {
+	if (!windowView.tiledLayout) {
+		return { ok: false, error: "Current Rex window has no tiled layout to snapshot." };
+	}
+	const blocksById = new Map<string, RexBlockInfo>();
+	for (const block of windowView.blocks) {
+		if (!blocksById.has(block.blockId)) blocksById.set(block.blockId, block);
+	}
+	let pruned: PrunedWindowNode | null;
+	try {
+		pruned = pruneWindowLayoutNode(windowView.tiledLayout, blocksById, { skippedNonTerminal: 0 }, 1);
+	} catch (err) {
+		if (err instanceof PresetError) return { ok: false, error: err.message };
+		throw err;
+	}
+	if (!pruned) {
+		return { ok: false, error: "Current Rex window has no terminal panes to snapshot." };
+	}
+	const blockIds: string[] = [];
+	const limitError = collectValidatedPrunedIds(pruned, 1, blockIds);
+	if (limitError) return { ok: false, error: limitError };
+	return { ok: true, blockIds };
+}
+
+function serializePrunedWindowNode(
+	node: PrunedWindowNode,
+	depth: number,
+	state: SerializeState,
+): SerializedLayoutPresetNode {
+	if (depth > MAX_LAYOUT_DEPTH) {
+		throw new PresetError(`Layout is nested deeper than ${MAX_LAYOUT_DEPTH} levels.`);
+	}
+	if (node.kind === "block") {
+		if (state.paneCount >= MAX_PRESET_PANES) {
+			throw new PresetError(`Layout has more than ${MAX_PRESET_PANES} panes.`);
+		}
+		state.paneCount++;
+		const baseLabel = sanitizeSingleLine(node.block.label, MAX_PRESET_LABEL_CHARS) || "pane";
+		const label = uniquePresetLabel(baseLabel, state.takenLabels);
+		const cwd = normalizeSnapshotCwd(state.cwdsByBlockId?.get(node.block.blockId), state.resolvedProjectCwd);
+		return {
+			pane: {
+				label,
+				...(cwd !== undefined ? { cwd } : {}),
+			},
+		};
+	}
+	const before = serializePrunedWindowNode(node.before, depth + 1, state);
+	const after = serializePrunedWindowNode(node.after, depth + 1, state);
+	return {
+		split: {
+			direction: node.direction,
+			ratio: node.ratio,
+			before,
+			after,
+		},
+	};
+}
+
+/**
+ * Snapshots a live Rex window's tiled layout into a portable preset validated against
+ * `parseProjectPresets`. Non-terminal blocks are pruned cleanly with warnings; `command` is never recorded.
+ */
+export function snapshotWindowToLayoutPreset(
+	windowView: RexSessionWindowView,
+	options: SnapshotWindowLayoutOptions,
+): SnapshotWindowLayoutResult {
+	if (!windowView.tiledLayout) {
+		return { ok: false, error: "The window has no tiled layout to save." };
+	}
+
+	const blocksById = new Map<string, RexBlockInfo>();
+	for (const block of windowView.blocks) {
+		blocksById.set(block.blockId, block);
+	}
+
+	const pruneState: PruneState = { skippedNonTerminal: 0 };
+	let pruned: PrunedWindowNode | null;
+	try {
+		pruned = pruneWindowLayoutNode(windowView.tiledLayout, blocksById, pruneState, 1);
+	} catch (err) {
+		if (err instanceof PresetError) return { ok: false, error: err.message };
+		throw err;
+	}
+
+	if (!pruned) {
+		const skippedNote =
+			pruneState.skippedNonTerminal > 0
+				? ` (skipped ${plural(pruneState.skippedNonTerminal, "non-terminal block")})`
+				: "";
+		return { ok: false, error: `The window has no terminal panes to save${skippedNote}.` };
+	}
+
+	const resolvedProjectCwd = path.resolve(options.projectCwd);
+	const serializeState: SerializeState = {
+		paneCount: 0,
+		takenLabels: new Set(),
+		resolvedProjectCwd,
+		cwdsByBlockId: options.cwdsByBlockId,
+	};
+
+	let layout: SerializedLayoutPresetNode;
+	try {
+		layout = serializePrunedWindowNode(pruned, 1, serializeState);
+	} catch (err) {
+		if (err instanceof PresetError) return { ok: false, error: err.message };
+		throw err;
+	}
+
+	const sanitizedDescription =
+		options.description !== undefined ? sanitizeSingleLine(options.description, MAX_PRESET_DESC_CHARS) : "";
+	const description = sanitizedDescription.length > 0 ? sanitizedDescription : undefined;
+
+	const sanitizedWindowLabel = sanitizeSingleLine(windowView.label, MAX_PRESET_WINDOW_LABEL_CHARS);
+	const windowLabel =
+		sanitizedWindowLabel.length > 0 && !AUTO_WINDOW_LABEL_RE.test(sanitizedWindowLabel)
+			? sanitizedWindowLabel
+			: undefined;
+
+	const preset: SerializedLayoutPreset = {
+		...(description !== undefined ? { description } : {}),
+		...(windowLabel !== undefined ? { windowLabel } : {}),
+		layout,
+	};
+
+	const validated = parseProjectPresets(
+		{ version: 1, presets: { snapshot: preset } },
+		resolvedProjectCwd,
+		resolveProjectPresetsPath(resolvedProjectCwd),
+	);
+	if (!validated.ok) {
+		return { ok: false, error: validated.error };
+	}
+
+	const parsed = validated.presets[0]!;
+	const warnings: string[] = [];
+	if (pruneState.skippedNonTerminal > 0) {
+		warnings.push(`Skipped ${plural(pruneState.skippedNonTerminal, "non-terminal block")}.`);
+	}
+
+	return {
+		ok: true,
+		preset,
+		parsed,
+		paneCount: parsed.paneCount,
+		warnings,
+	};
+}
+
+export interface SaveProjectPresetOptions {
+	readonly force?: boolean;
+}
+
+export type SaveProjectPresetResult =
+	| {
+			readonly ok: true;
+			readonly path: string;
+			readonly overwritten: boolean;
+			readonly presetCount: number;
+	  }
+	| {
+			readonly ok: false;
+			readonly path: string;
+			readonly error: string;
+	  };
+
+interface FileIdentity {
+	readonly dev: number;
+	readonly ino: number;
+}
+
+interface ExistingFileSnapshot extends FileIdentity {
+	readonly size: number;
+	readonly mtimeMs: number;
+	readonly ctimeMs: number;
+	readonly mode: number;
+}
+
+interface PinnedPresetsDir {
+	readonly fd: number;
+	readonly identity: FileIdentity;
+}
+
+const PRESETS_LOCK_FILENAME = ".omp-rex.json.lock";
+const PRESETS_LOCK_BUSY_ERROR = "Another layout preset save is already in progress; retry once it completes.";
+const PRESETS_CONCURRENT_MODIFY_ERROR =
+	"The presets file changed while saving; re-run `/rex layout save` to avoid losing updates.";
+const PRESETS_DIR_CHANGED_ERROR = "The .omp directory changed during save; refusing to write.";
+const PRESETS_TMP_CHANGED_ERROR = "The temporary presets file changed during save; refusing to commit.";
+
+function sameIdentity(a: FileIdentity, b: FileIdentity): boolean {
+	return a.dev === b.dev && a.ino === b.ino;
+}
+
+function pinPresetsDir(
+	projectCwd: string,
+	dirPath: string,
+): { readonly ok: true; readonly dir: PinnedPresetsDir } | { readonly ok: false; readonly error: string } {
+	let needsCreate = false;
+	try {
+		const stat = fs.lstatSync(dirPath);
+		if (stat.isSymbolicLink() || !stat.isDirectory()) {
+			return { ok: false, error: PRESETS_DIR_SYMLINK_ERROR };
+		}
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code === "ENOENT") {
+			needsCreate = true;
+		} else {
+			return { ok: false, error: `Failed to inspect .omp directory: ${describeError(err)}` };
+		}
+	}
+	if (needsCreate) {
+		try {
+			fs.mkdirSync(dirPath, { mode: 0o755 });
+		} catch (err) {
+			const code = err instanceof Error && "code" in err ? err.code : undefined;
+			if (code !== "EEXIST") {
+				return { ok: false, error: `Failed to create .omp directory: ${describeError(err)}` };
+			}
+		}
+	}
+
+	const dirFlags =
+		fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+	let fd: number;
+	try {
+		fd = fs.openSync(dirPath, dirFlags);
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code === "ELOOP" || code === "ENOTDIR") {
+			return { ok: false, error: PRESETS_DIR_SYMLINK_ERROR };
+		}
+		return { ok: false, error: `Failed to open .omp directory: ${describeError(err)}` };
+	}
+
+	try {
+		const stat = fs.fstatSync(fd);
+		if (!stat.isDirectory()) {
+			fs.closeSync(fd);
+			return { ok: false, error: PRESETS_DIR_SYMLINK_ERROR };
+		}
+		const realProject = fs.realpathSync(projectCwd);
+		const realDir = fs.realpathSync(dirPath);
+		if (realDir !== path.join(realProject, ".omp")) {
+			fs.closeSync(fd);
+			return { ok: false, error: PRESETS_DIR_SYMLINK_ERROR };
+		}
+		const lstatAfter = fs.lstatSync(dirPath);
+		if (
+			lstatAfter.isSymbolicLink() ||
+			!lstatAfter.isDirectory() ||
+			!sameIdentity(lstatAfter, stat)
+		) {
+			fs.closeSync(fd);
+			return { ok: false, error: PRESETS_DIR_CHANGED_ERROR };
+		}
+		return { ok: true, dir: { fd, identity: { dev: stat.dev, ino: stat.ino } } };
+	} catch (err) {
+		try {
+			fs.closeSync(fd);
+		} catch {
+			// Ignore close error.
+		}
+		return { ok: false, error: `Failed to verify .omp directory: ${describeError(err)}` };
+	}
+}
+
+function verifyPinnedDirUnchanged(dirPath: string, pinned: PinnedPresetsDir): string | undefined {
+	try {
+		const current = fs.lstatSync(dirPath);
+		if (current.isSymbolicLink() || !current.isDirectory()) {
+			return PRESETS_DIR_SYMLINK_ERROR;
+		}
+		if (!sameIdentity(current, pinned.identity)) {
+			return PRESETS_DIR_CHANGED_ERROR;
+		}
+		return undefined;
+	} catch (err) {
+		return `Failed to verify .omp directory: ${describeError(err)}`;
+	}
+}
+
+function acquirePresetsLock(
+	dirPath: string,
+	pinned: PinnedPresetsDir,
+): { readonly ok: true; readonly release: () => void } | { readonly ok: false; readonly error: string } {
+	const dirErr = verifyPinnedDirUnchanged(dirPath, pinned);
+	if (dirErr) return { ok: false, error: dirErr };
+
+	const lockPath = path.join(dirPath, PRESETS_LOCK_FILENAME);
+	const lockFlags =
+		fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+	let lockFd: number;
+	try {
+		lockFd = fs.openSync(lockPath, lockFlags, 0o600);
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code === "EEXIST") return { ok: false, error: PRESETS_LOCK_BUSY_ERROR };
+		if (code === "ELOOP") return { ok: false, error: PRESETS_SYMLINK_ERROR };
+		return { ok: false, error: `Failed to acquire presets lock: ${describeError(err)}` };
+	}
+
+	let lockIdentity: FileIdentity | null = null;
+	const releaseLock = (allowUnidentified = false): void => {
+		if (!lockIdentity && !allowUnidentified) return;
+		if (verifyPinnedDirUnchanged(dirPath, pinned) !== undefined) return;
+		try {
+			const st = fs.lstatSync(lockPath);
+			if (st.isSymbolicLink() || !st.isFile()) return;
+			if (lockIdentity && !sameIdentity(st, lockIdentity)) return;
+			fs.unlinkSync(lockPath);
+		} catch {
+			// Best-effort cleanup of our own lock file only.
+		}
+	};
+
+	let initError: unknown;
+	let closed = false;
+	try {
+		const stat = fs.fstatSync(lockFd);
+		lockIdentity = { dev: stat.dev, ino: stat.ino };
+		fs.writeSync(lockFd, `${process.pid}\n`);
+		fs.closeSync(lockFd);
+		closed = true;
+	} catch (err) {
+		initError = err;
+	} finally {
+		if (!closed) {
+			try {
+				fs.closeSync(lockFd);
+			} catch {
+				// Preserve primary initialization error.
+			}
+		}
+	}
+
+	if (initError !== undefined) {
+		// We created lockPath exclusively with O_CREAT|O_EXCL; if fstatSync failed before capturing
+		// lockIdentity, allow safe cleanup inside the still-verified pinned directory.
+		releaseLock(true);
+		return { ok: false, error: `Failed to initialize presets lock: ${describeError(initError)}` };
+	}
+
+	const afterErr = verifyPinnedDirUnchanged(dirPath, pinned);
+	if (afterErr) {
+		releaseLock();
+		return { ok: false, error: afterErr };
+	}
+
+	return {
+		ok: true,
+		release: releaseLock,
+	};
+}
+
+function readExistingRawPresetsForSave(
+	filePath: string,
+):
+	| {
+			readonly ok: true;
+			readonly presets: Record<string, unknown>;
+			readonly snapshot: ExistingFileSnapshot | null;
+	  }
+	| { readonly ok: false; readonly error: string } {
+	const out: Record<string, unknown> = Object.create(null);
+
+	try {
+		const file = fs.lstatSync(filePath);
+		if (file.isSymbolicLink()) return { ok: false, error: PRESETS_SYMLINK_ERROR };
+		if (!file.isFile()) return { ok: false, error: PRESETS_NOT_FILE_ERROR };
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code === "ENOENT") return { ok: true, presets: out, snapshot: null };
+		return { ok: false, error: `Failed to read the presets file: ${describeError(err)}` };
+	}
+
+	let fd: number;
+	try {
+		const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+		fd = fs.openSync(filePath, flags);
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code === "ELOOP") return { ok: false, error: PRESETS_SYMLINK_ERROR };
+		if (code === "ENOENT") return { ok: true, presets: out, snapshot: null };
+		return { ok: false, error: `Failed to read the presets file: ${describeError(err)}` };
+	}
+
+	let existingText: string;
+	let snapshot: ExistingFileSnapshot;
+	try {
+		const stat = fs.fstatSync(fd);
+		if (!stat.isFile()) return { ok: false, error: PRESETS_NOT_FILE_ERROR };
+		if (stat.size > MAX_PRESETS_FILE_BYTES) return { ok: false, error: PRESETS_TOO_LARGE_ERROR };
+		snapshot = {
+			dev: stat.dev,
+			ino: stat.ino,
+			size: stat.size,
+			mtimeMs: stat.mtimeMs,
+			ctimeMs: stat.ctimeMs,
+			mode: stat.mode & 0o777,
+		};
+		const buf = Buffer.allocUnsafe(MAX_PRESETS_FILE_BYTES + 1);
+		let total = 0;
+		while (total <= MAX_PRESETS_FILE_BYTES) {
+			const read = fs.readSync(fd, buf, total, buf.length - total, null);
+			if (read === 0) break;
+			total += read;
+		}
+		if (total > MAX_PRESETS_FILE_BYTES) return { ok: false, error: PRESETS_TOO_LARGE_ERROR };
+		existingText = buf.toString("utf8", 0, total);
+	} catch (err) {
+		return { ok: false, error: `Failed to read the presets file: ${describeError(err)}` };
+	} finally {
+		try {
+			fs.closeSync(fd);
+		} catch {
+			// Never escape saveProjectPreset's non-throwing result contract.
+		}
+	}
+
+	let rawDoc: unknown;
+	try {
+		rawDoc = JSON.parse(existingText);
+	} catch (err) {
+		return { ok: false, error: `Invalid JSON in existing presets file: ${describeError(err)}` };
+	}
+	if (!isPlainObject(rawDoc)) {
+		return { ok: false, error: "Expected a JSON object at the top level of the existing presets file." };
+	}
+	if (rawDoc.version !== 1) {
+		return { ok: false, error: 'Existing presets file must have "version": 1.' };
+	}
+	const unknownTop = Object.keys(rawDoc).find((key) => !TOP_LEVEL_KEYS.includes(key));
+	if (unknownTop !== undefined) {
+		return {
+			ok: false,
+			error: `Unknown field ${quoted(unknownTop)} in existing presets file (allowed: ${TOP_LEVEL_KEYS.join(", ")}).`,
+		};
+	}
+	if (!isPlainObject(rawDoc.presets)) {
+		return { ok: false, error: 'Existing presets file "presets" must be an object.' };
+	}
+	for (const [k, v] of Object.entries(rawDoc.presets)) {
+		out[k] = v;
+	}
+	return { ok: true, presets: out, snapshot };
+}
+
+function writePresetsAtomically(
+	dirPath: string,
+	pinned: PinnedPresetsDir,
+	filePath: string,
+	serialized: string,
+	existingSnapshot: ExistingFileSnapshot | null,
+): string | undefined {
+	const beforeCreateErr = verifyPinnedDirUnchanged(dirPath, pinned);
+	if (beforeCreateErr) return beforeCreateErr;
+
+	const nonce = crypto.randomBytes(6).toString("hex");
+	const tmpPath = path.join(dirPath, `.omp-rex.json.tmp.${process.pid}.${nonce}`);
+	const openFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+
+	// Always create the temp file privately (0600) so contents are never exposed during write.
+	let fd: number;
+	try {
+		fd = fs.openSync(tmpPath, openFlags, 0o600);
+	} catch (err) {
+		return `Failed to create temporary presets file: ${describeError(err)}`;
+	}
+
+	let tmpIdentity: FileIdentity | null = null;
+	let committed = false;
+	try {
+		const buf = Buffer.from(serialized, "utf8");
+		try {
+			const tmpStat = fs.fstatSync(fd);
+			tmpIdentity = { dev: tmpStat.dev, ino: tmpStat.ino };
+			let written = 0;
+			while (written < buf.length) {
+				written += fs.writeSync(fd, buf, written, buf.length - written);
+			}
+			// Preserve an existing file's restrictive permissions (never widening beyond 0644 or private 0600).
+			if (existingSnapshot !== null) {
+				const targetMode = existingSnapshot.mode & 0o644;
+				if (targetMode !== 0o600) {
+					fs.fchmodSync(fd, targetMode);
+				}
+			}
+			fs.fsyncSync(fd);
+		} finally {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Never mask write errors or escape non-throwing contract.
+			}
+		}
+
+		const dirErr = verifyPinnedDirUnchanged(dirPath, pinned);
+		if (dirErr) return dirErr;
+
+		const tmpCheck = fs.lstatSync(tmpPath);
+		if (tmpCheck.isSymbolicLink() || !tmpCheck.isFile() || !tmpIdentity || !sameIdentity(tmpCheck, tmpIdentity)) {
+			return PRESETS_TMP_CHANGED_ERROR;
+		}
+
+		try {
+			const targetStat = fs.lstatSync(filePath);
+			if (targetStat.isSymbolicLink()) return PRESETS_SYMLINK_ERROR;
+			if (!targetStat.isFile()) return PRESETS_NOT_FILE_ERROR;
+			if (
+				existingSnapshot === null ||
+				!sameIdentity(targetStat, existingSnapshot) ||
+				targetStat.size !== existingSnapshot.size ||
+				targetStat.mtimeMs !== existingSnapshot.mtimeMs ||
+				targetStat.ctimeMs !== existingSnapshot.ctimeMs ||
+				(targetStat.mode & 0o777) !== existingSnapshot.mode
+			) {
+				return PRESETS_CONCURRENT_MODIFY_ERROR;
+			}
+		} catch (err) {
+			const code = err instanceof Error && "code" in err ? err.code : undefined;
+			if (code === "ENOENT") {
+				if (existingSnapshot !== null) return PRESETS_CONCURRENT_MODIFY_ERROR;
+			} else {
+				return `Failed to inspect target presets file: ${describeError(err)}`;
+			}
+		}
+
+		fs.renameSync(tmpPath, filePath);
+		committed = true;
+		return undefined;
+	} catch (err) {
+		return `Failed to write presets file: ${describeError(err)}`;
+	} finally {
+		if (!committed && tmpIdentity !== null && verifyPinnedDirUnchanged(dirPath, pinned) === undefined) {
+			try {
+				const st = fs.lstatSync(tmpPath);
+				if (!st.isSymbolicLink() && st.isFile() && sameIdentity(st, tmpIdentity)) {
+					fs.unlinkSync(tmpPath);
+				}
+			} catch {
+				// Best-effort cleanup of our own uncommitted temp file only.
+			}
+		}
+	}
+}
+
+/**
+ * Validates and atomically saves `preset` under `name` in `<projectCwd>/.omp/omp-rex.json`.
+ * Preserves sibling raw presets verbatim, serializes concurrent saves with an exclusive lock,
+ * pins `.omp` against symlink substitution, preserves private permissions, and requires
+ * `options.force` to overwrite an existing preset name.
+ */
+export function saveProjectPreset(
+	projectCwd: string,
+	name: string,
+	preset: SerializedLayoutPreset,
+	options?: SaveProjectPresetOptions,
+): SaveProjectPresetResult {
+	const filePath = resolveProjectPresetsPath(projectCwd);
+	const fail = (error: string): SaveProjectPresetResult => ({ ok: false, path: filePath, error });
+
+	const nameError = presetNameProblem(name);
+	if (nameError) {
+		return fail(`Preset name ${quoted(name)} is invalid: ${nameError}.`);
+	}
+
+	const dirPath = path.dirname(filePath);
+	const pinnedRes = pinPresetsDir(projectCwd, dirPath);
+	if (!pinnedRes.ok) return fail(pinnedRes.error);
+	const pinned = pinnedRes.dir;
+
+	try {
+		const lock = acquirePresetsLock(dirPath, pinned);
+		if (!lock.ok) return fail(lock.error);
+		try {
+			const existing = readExistingRawPresetsForSave(filePath);
+			if (!existing.ok) return fail(existing.error);
+
+			const nextPresets = existing.presets;
+			const overwritten = Object.prototype.hasOwnProperty.call(nextPresets, name);
+			if (overwritten && !options?.force) {
+				return fail(`Preset ${quoted(name)} already exists. Re-run with --force to overwrite it.`);
+			}
+
+			nextPresets[name] = preset;
+			const presetCount = Object.keys(nextPresets).length;
+			if (presetCount > MAX_LAYOUT_PRESETS) {
+				return fail(`Too many presets (${presetCount}); the maximum is ${MAX_LAYOUT_PRESETS}.`);
+			}
+
+			const nextDoc = { version: 1, presets: nextPresets };
+			const validated = parseProjectPresets(nextDoc, projectCwd, filePath);
+			if (!validated.ok) return fail(validated.error);
+
+			const serialized = `${JSON.stringify(nextDoc, null, 2)}\n`;
+			const byteLength = Buffer.byteLength(serialized, "utf8");
+			if (byteLength > MAX_PRESETS_FILE_BYTES) {
+				return fail(
+					`The presets file exceeds ${MAX_PRESETS_FILE_BYTES / 1024} KiB (${byteLength} bytes).`,
+				);
+			}
+
+			const writeError = writePresetsAtomically(dirPath, pinned, filePath, serialized, existing.snapshot);
+			if (writeError) return fail(writeError);
+
+			return {
+				ok: true,
+				path: filePath,
+				overwritten,
+				presetCount,
+			};
+		} finally {
+			lock.release();
+		}
+	} finally {
+		try {
+			fs.closeSync(pinned.fd);
+		} catch {
+			// Ignore close error.
+		}
+	}
 }

@@ -2391,4 +2391,118 @@ describe("parseServerEventLine and subscribeServerEvents", () => {
 		});
 		expect(badErr).toBe("invalid_rex_host");
 	});
+
+	test("inspectSession parses tiled window layout trees and block metadata safely", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({
+				ok: true,
+				stdout: JSON.stringify({
+					session_id: "session:s1",
+					label: "dev",
+					active_window_id: "window:w1",
+					windows: [
+						{
+							window_id: "window:w1",
+							label: "Main",
+							focused_block_id: "block:b1",
+							layers: [
+								{
+									layer_id: "layer:t1",
+									kind: "tiled",
+									layout: {
+										rect: [0, 0, 1, 1],
+										split: {
+											direction: "horizontal",
+											ratio: 0.4,
+											before: { rect: [0, 0, 0.4, 1], block_id: "block:b1" },
+											after: {
+												rect: [0.4, 0, 0.6, 1],
+												split: {
+													direction: "vertical",
+													ratio: 0.65,
+													before: { block_id: "block:b2" },
+													after: { block_id: "block:b3" },
+												},
+											},
+										},
+									},
+									blocks: [
+										{
+											block_id: "block:b1",
+											label: "omp",
+											creator_name: "com.superlogical.terminal",
+											flavor: "com.superlogical.terminal.shell",
+										},
+										{
+											block_id: "block:b2",
+											label: "api",
+											creator_name: "com.superlogical.terminal",
+											flavor: "com.superlogical.terminal.shell",
+										},
+										{
+											block_id: "block:b3",
+											label: "tests",
+											creator_name: "com.superlogical.terminal",
+											flavor: "com.superlogical.terminal.shell",
+										},
+									],
+								},
+								{
+									layer_id: "layer:f1",
+									kind: "float",
+									blocks: [
+										{
+											block_id: "block:b4",
+											label: "docs",
+											creator_name: "com.superlogical.browser",
+											flavor: "browser",
+										},
+									],
+								},
+							],
+						},
+						{
+							window_id: "window:w2",
+							label: "Malformed",
+							layers: [
+								{
+									layer_id: "layer:bad",
+									kind: "tiled",
+									layout: { split: { direction: "diagonal", ratio: 0.5, before: {}, after: {} } },
+									blocks: [],
+								},
+							],
+						},
+					],
+				}),
+			}),
+		});
+		const client = createRexClient({ processPort: proc });
+		const res = await client.inspectSession("session:s1");
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.windowCount).toBe(2);
+		expect(res.activeWindowId).toBe("window:w1");
+		expect(res.windows).toHaveLength(2);
+		const w1 = res.windows![0]!;
+		expect(w1.windowId).toBe("window:w1");
+		expect(w1.focusedBlockId).toBe("block:b1");
+		expect(w1.tiledLayout).toEqual({
+			kind: "split",
+			direction: "horizontal",
+			ratio: 0.4,
+			before: { kind: "block", blockId: "block:b1" },
+			after: {
+				kind: "split",
+				direction: "vertical",
+				ratio: 0.65,
+				before: { kind: "block", blockId: "block:b2" },
+				after: { kind: "block", blockId: "block:b3" },
+			},
+		});
+		expect(w1.blocks.map((b) => b.blockId)).toEqual(["block:b1", "block:b2", "block:b3", "block:b4"]);
+		expect(w1.blocks[0]?.windowId).toBe("window:w1");
+		// Malformed layout is omitted safely rather than failing inspectSession
+		expect(res.windows![1]?.tiledLayout).toBeUndefined();
+	});
 });

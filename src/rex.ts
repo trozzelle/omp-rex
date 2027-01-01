@@ -262,6 +262,24 @@ export type RexWaitResult =
 	| { readonly ok: true; readonly outcome: "timed_out" }
 	| { readonly ok: false; readonly error: string };
 
+export type RexSessionWindowLayoutNode =
+	| { readonly kind: "block"; readonly blockId: string }
+	| {
+			readonly kind: "split";
+			readonly direction: RexLayoutDirection;
+			readonly ratio: number;
+			readonly before: RexSessionWindowLayoutNode;
+			readonly after: RexSessionWindowLayoutNode;
+	  };
+
+export interface RexSessionWindowView {
+	readonly windowId: string;
+	readonly label: string;
+	readonly focusedBlockId?: string;
+	readonly tiledLayout?: RexSessionWindowLayoutNode;
+	readonly blocks: readonly RexBlockInfo[];
+}
+
 export type RexSessionInspectResult =
 	| {
 			readonly ok: true;
@@ -269,6 +287,7 @@ export type RexSessionInspectResult =
 			readonly label: string;
 			readonly windowCount: number;
 			readonly activeWindowId?: string;
+			readonly windows?: readonly RexSessionWindowView[];
 	  }
 	| { readonly ok: false; readonly error: string };
 
@@ -1558,6 +1577,64 @@ function parseBlockInfo(raw: unknown): RexBlockInfo | null {
 	};
 }
 
+const MAX_SESSION_LAYOUT_PARSE_DEPTH = 32;
+
+function parseSessionWindowLayoutNode(raw: unknown, depth: number): RexSessionWindowLayoutNode | null {
+	if (depth > MAX_SESSION_LAYOUT_PARSE_DEPTH) return null;
+	const rec = asRecord(raw);
+	if (!rec) return null;
+	if (typeof rec.block_id === "string" && rec.block_id.length > 0 && rec.split === undefined) {
+		return { kind: "block", blockId: rec.block_id };
+	}
+	const split = asRecord(rec.split);
+	if (!split) return null;
+	const direction = split.direction;
+	if (direction !== "horizontal" && direction !== "vertical") return null;
+	const ratio = typeof split.ratio === "number" && Number.isFinite(split.ratio) ? split.ratio : 0.5;
+	const before = parseSessionWindowLayoutNode(split.before, depth + 1);
+	const after = parseSessionWindowLayoutNode(split.after, depth + 1);
+	if (!before || !after) return null;
+	return { kind: "split", direction, ratio, before, after };
+}
+
+function parseSessionWindowView(raw: unknown): RexSessionWindowView | null {
+	const rec = asRecord(raw);
+	if (!rec || typeof rec.window_id !== "string" || rec.window_id.length === 0) return null;
+	const windowId = rec.window_id;
+	const label = typeof rec.label === "string" ? rec.label : "";
+	const focusedBlockId =
+		typeof rec.focused_block_id === "string" && rec.focused_block_id.length > 0
+			? rec.focused_block_id
+			: undefined;
+	const layers = Array.isArray(rec.layers) ? rec.layers : [];
+	let tiledLayout: RexSessionWindowLayoutNode | undefined;
+	const blocks: RexBlockInfo[] = [];
+	const seenBlockIds = new Set<string>();
+	for (const rawLayer of layers) {
+		const layer = asRecord(rawLayer);
+		if (!layer) continue;
+		if (layer.kind === "tiled" && tiledLayout === undefined && layer.layout !== undefined) {
+			const parsedLayout = parseSessionWindowLayoutNode(layer.layout, 1);
+			if (parsedLayout) tiledLayout = parsedLayout;
+		}
+		if (Array.isArray(layer.blocks)) {
+			for (const rawBlock of layer.blocks) {
+				const parsedBlock = parseBlockInfo(rawBlock);
+				if (!parsedBlock || seenBlockIds.has(parsedBlock.blockId)) continue;
+				seenBlockIds.add(parsedBlock.blockId);
+				blocks.push(parsedBlock.windowId ? parsedBlock : { ...parsedBlock, windowId });
+			}
+		}
+	}
+	return {
+		windowId,
+		label,
+		...(focusedBlockId ? { focusedBlockId } : {}),
+		...(tiledLayout ? { tiledLayout } : {}),
+		blocks,
+	};
+}
+
 function parseJsonObject(raw: string): Record<string, unknown> | null {
 	try {
 		return asRecord(JSON.parse(raw));
@@ -2315,6 +2392,9 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 			if (!id) return { ok: false, error: "invalid_rex_json" };
 			const label = typeof obj?.label === "string" ? obj.label : "";
 			const windows = Array.isArray(obj?.windows) ? obj.windows : [];
+			const parsedWindows = windows
+				.map(parseSessionWindowView)
+				.filter((w): w is RexSessionWindowView => w !== null);
 			const activeWindowId =
 				typeof obj?.active_window_id === "string" ? obj.active_window_id : undefined;
 			return {
@@ -2323,6 +2403,7 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
 				label,
 				windowCount: windows.length,
 				...(activeWindowId ? { activeWindowId } : {}),
+				...(parsedWindows.length > 0 ? { windows: parsedWindows } : {}),
 			};
 		},
 

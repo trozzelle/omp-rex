@@ -1188,6 +1188,21 @@ export interface PeekOverlayOptions {
 	readonly done: (result: PeekOverlayResult) => void;
 }
 
+type OverlayKey =
+	| "down"
+	| "up"
+	| "page_down"
+	| "page_up"
+	| "top"
+	| "bottom"
+	| "enter"
+	| "r"
+	| "f"
+	| "p"
+	| "b"
+	| "l"
+	| "close";
+
 type PeekAction =
 	| "down"
 	| "up"
@@ -1214,11 +1229,11 @@ function normalizeKittyMods(rawModsStr: string | undefined, eventTypeStr: string
 }
 
 /**
- * Normalizes raw terminal input for the peek overlay across legacy VT sequences,
+ * Normalizes raw terminal input for interactive overlays across legacy VT sequences,
  * application-cursor arrows, and Kitty keyboard disambiguation encodings.
  * Rejects bracketed paste sequences, key-release events, and unrelated modified chords.
  */
-function normalizePeekAction(data: string): PeekAction | null {
+function normalizeOverlayKey(data: string): OverlayKey | null {
 	if (!data || data.includes("\x1b[200~") || data.includes("\x1b[201~")) return null;
 	switch (data) {
 		case "j":
@@ -1239,10 +1254,19 @@ function normalizePeekAction(data: string): PeekAction | null {
 			return "top";
 		case "G":
 			return "bottom";
+		case "\r":
+		case "\n":
+			return "enter";
 		case "r":
-			return "refresh";
+			return "r";
 		case "f":
-			return "focus";
+			return "f";
+		case "p":
+			return "p";
+		case "b":
+			return "b";
+		case "l":
+			return "l";
 		case "q":
 		case "\x1b":
 		case "\x03":
@@ -1271,11 +1295,15 @@ function normalizePeekAction(data: string): PeekAction | null {
 	const mods = normalizeKittyMods(kitty[2], kitty[3]);
 	if (mods === null) return null;
 
+	if (codepoint === 13 && mods === 0) return "enter"; // Enter
 	if (codepoint === 27 && mods === 0) return "close"; // Escape
 	if ((codepoint === 99 || codepoint === 67) && mods === 4) return "close"; // Ctrl+C
 	if (codepoint === 113 && mods === 0) return "close"; // q
-	if (codepoint === 102 && mods === 0) return "focus"; // unmodified f
-	if (codepoint === 114 && mods === 0) return "refresh"; // r
+	if (codepoint === 102 && mods === 0) return "f"; // unmodified f
+	if (codepoint === 114 && mods === 0) return "r"; // r
+	if (codepoint === 112 && mods === 0) return "p"; // p
+	if (codepoint === 98 && mods === 0) return "b"; // b
+	if (codepoint === 108 && mods === 0) return "l"; // l
 	if (codepoint === 106 && mods === 0) return "down"; // j
 	if (codepoint === 107 && mods === 0) return "up"; // k
 	if (codepoint === 100 && mods === 0) return "page_down"; // d
@@ -1285,6 +1313,33 @@ function normalizePeekAction(data: string): PeekAction | null {
 		return "bottom"; // G / Shift+g
 	}
 	return null;
+}
+
+function normalizePeekAction(data: string): PeekAction | null {
+	const key = normalizeOverlayKey(data);
+	switch (key) {
+		case "down":
+		case "up":
+		case "page_down":
+		case "page_up":
+		case "top":
+		case "bottom":
+		case "close":
+			return key;
+		case "r":
+			return "refresh";
+		case "f":
+			return "focus";
+		default:
+			return null;
+	}
+}
+
+function resolveHostRows(host: RexUiHostLike, fallbackChromeRows = 2): number {
+	const rawRows = host.size().rows;
+	return typeof rawRows === "number" && Number.isFinite(rawRows)
+		? Math.max(1, Math.floor(rawRows))
+		: DEFAULT_PEEK_VIEWPORT_ROWS + fallbackChromeRows;
 }
 
 function computePeekViewportRows(host: RexUiHostLike, chromeRows = 2): number {
@@ -1299,7 +1354,24 @@ function computePeekViewportRows(host: RexUiHostLike, chromeRows = 2): number {
 	return Math.min(30, maxAvailable, preferred);
 }
 
-function formatPeekHeader(left: string, right: string, width: number): string {
+function syncListScroll(
+	selectedIndex: number,
+	currentScroll: number,
+	itemCount: number,
+	viewportRows: number,
+): number {
+	if (itemCount <= 0 || viewportRows <= 0) return 0;
+	const maxScroll = Math.max(0, itemCount - viewportRows);
+	let next = Math.max(0, Math.min(maxScroll, currentScroll));
+	if (selectedIndex < next) {
+		next = selectedIndex;
+	} else if (selectedIndex >= next + viewportRows) {
+		next = selectedIndex - viewportRows + 1;
+	}
+	return Math.max(0, Math.min(maxScroll, next));
+}
+
+function formatOverlayHeader(left: string, right: string, width: number): string {
 	const safeLeft = stripUnpairedSurrogates(left);
 	const safeRight = stripUnpairedSurrogates(right);
 	const leftWidth = displayCellWidth(safeLeft);
@@ -1408,7 +1480,7 @@ export function createPeekOverlay(options: PeekOverlayOptions): InteractiveRexUi
 			];
 			if (truncated) statusParts.push("(truncated)");
 			if (refreshing) statusParts.push("refreshing…");
-			const headerLine = paint(theme, "accent", formatPeekHeader(left, statusParts.join(" "), w));
+			const headerLine = paint(theme, "accent", formatOverlayHeader(left, statusParts.join(" "), w));
 			if (hostRows <= 1) return [headerLine];
 			const footerLine = paint(theme, "dim", clipCells(footerText, w));
 			if (hostRows === 2) {
@@ -1492,6 +1564,645 @@ export function createPeekOverlay(options: PeekOverlayOptions): InteractiveRexUi
 			activeRefreshController?.abort();
 			activeRefreshController = undefined;
 			refreshing = false;
+		},
+	};
+}
+
+export type AgentsOverlayResult =
+	| { readonly action: "close" }
+	| { readonly action: "focus"; readonly agent: AgentRadarEntry }
+	| { readonly action: "peek"; readonly agent: AgentRadarEntry };
+
+export type AgentsRefreshResult =
+	| {
+			readonly ok: true;
+			readonly agents: readonly AgentRadarEntry[];
+			readonly warnings?: readonly string[];
+			readonly incomplete?: boolean;
+	  }
+	| { readonly ok: false; readonly error: string };
+
+export interface AgentsOverlayOptions {
+	readonly title: string;
+	readonly initialAgents: readonly AgentRadarEntry[];
+	readonly initialFilterBlocked?: boolean;
+	readonly initialWarnings?: readonly string[];
+	readonly initialIncomplete?: boolean;
+	readonly nowMs?: () => number;
+	readonly onRefresh?: (signal: AbortSignal) => Promise<AgentsRefreshResult>;
+	readonly host: RexUiHostLike;
+	readonly theme?: RexUiTheme;
+	readonly done: (result: AgentsOverlayResult) => void;
+}
+
+function agentStateGlyph(state: AgentRadarEntry["state"]): { readonly glyph: string; readonly color: string } {
+	if (state === "blocked") return { glyph: "!", color: "warning" };
+	if (state === "error") return { glyph: "✗", color: "error" };
+	if (state === "working") return { glyph: "●", color: "accent" };
+	return { glyph: "○", color: "dim" };
+}
+
+function formatRelativeAge(updatedAt: string | undefined, nowMs: number): string | null {
+	if (!updatedAt) return null;
+	const ts = Date.parse(updatedAt);
+	if (!Number.isFinite(ts)) return null;
+	const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+	const diffSec = Math.max(0, Math.floor((safeNow - ts) / 1000));
+	if (diffSec < 5) return "just now";
+	if (diffSec < 60) return `${diffSec}s ago`;
+	const diffMin = Math.floor(diffSec / 60);
+	if (diffMin < 60) return `${diffMin}m ago`;
+	const diffHours = Math.floor(diffMin / 60);
+	if (diffHours < 24) return `${diffHours}h ago`;
+	const diffDays = Math.floor(diffHours / 24);
+	return `${diffDays}d ago`;
+}
+
+function sanitizeOverlayWarnings(raw: readonly string[] | undefined): string[] {
+	if (!raw || raw.length === 0) return [];
+	const out: string[] = [];
+	for (const item of raw) {
+		const cleaned = sanitizeSingleLine(item, MAX_REASON_CHARS);
+		if (cleaned) out.push(cleaned);
+	}
+	return out;
+}
+
+function agentRowSegments(
+	entry: AgentRadarEntry,
+	selected: boolean,
+	multiSession: boolean,
+	nowMs: number,
+): readonly ColoredSegment[] {
+	const { glyph, color } = agentStateGlyph(entry.state);
+	const shortId = safeShortBlockId(entry.blockId);
+	const name = displayLabel(entry.label, entry.blockId);
+	const app = sanitizeSingleLine(entry.status.app ?? entry.status.owner?.name ?? "agent", 32) || "agent";
+	let stateText = formatProgramState(entry.status);
+	if (entry.rootless !== true && entry.status.progress !== undefined && Number.isFinite(entry.status.progress)) {
+		stateText = `${stateText} ${Math.trunc(entry.status.progress)}%`;
+	}
+	if (normalizeProgramState(entry.status.state) !== entry.state) {
+		const urgentChild = (entry.children ?? []).find((c) => normalizeProgramState(c.state) === entry.state);
+		stateText = `${stateText} (child ${urgentChild ? formatProgramState(urgentChild) : entry.state})`;
+	}
+	let sessionText = "";
+	if (multiSession) {
+		const cleanedId = entry.sessionId.replace(/^session:/, "");
+		const fallbackSession =
+			sanitizeSingleLine(cleanedId.length <= 8 ? cleanedId : cleanedId.slice(-8), 16) || "session";
+		const sessionName = sanitizeSingleLine(entry.sessionLabel, 32) || fallbackSession;
+		sessionText = ` · session ${sessionName}`;
+	}
+	const age = formatRelativeAge(entry.status.updatedAt, nowMs);
+	const ageText = age ? ` · ${age}` : "";
+	const detail = formatStatusDetail(entry.status);
+	const detailText = detail ? `: ${detail}` : "";
+
+	return selected
+		? [
+				{ text: "▸ ", color: "accent" },
+				{ text: `${glyph} ${name} [${shortId}]`, color },
+				{ text: ` · ${app} · ${stateText}${sessionText}${ageText}${detailText}`, color: "dim" },
+			]
+		: [
+				{ text: `  ${glyph} ${name} [${shortId}]`, color },
+				{ text: ` · ${app} · ${stateText}${sessionText}${ageText}${detailText}`, color: "dim" },
+			];
+}
+
+/** Creates an interactive scrollable inline overlay for Agent Radar entries. */
+export function createAgentsOverlay(options: AgentsOverlayOptions): InteractiveRexUiComponent {
+	const title = sanitizeSingleLine(options.title, MAX_LABEL_CHARS) || "Rex agents";
+	const theme = options.theme;
+	const nowMsFn = options.nowMs ?? Date.now;
+
+	let agents: readonly AgentRadarEntry[] = [...options.initialAgents];
+	let filterBlocked = options.initialFilterBlocked === true;
+	let warnings: string[] = sanitizeOverlayWarnings(options.initialWarnings);
+	let incomplete = options.initialIncomplete === true;
+	let errorMessage: string | undefined;
+	let refreshing = false;
+	let closed = false;
+	let activeRefreshController: AbortController | undefined;
+	let selectedIndex = 0;
+	let scrollOffset = 0;
+
+	const filteredAgents = (): readonly AgentRadarEntry[] =>
+		filterBlocked ? agents.filter((entry) => entry.state === "blocked") : agents;
+
+	const hasMultipleSessions = (): boolean => {
+		if (agents.length <= 1) return false;
+		const first = agents[0]!.sessionId;
+		for (let i = 1; i < agents.length; i++) {
+			if (agents[i]!.sessionId !== first) return true;
+		}
+		return false;
+	};
+
+	const bannerInfo = (): { readonly text: string; readonly color: string } | undefined => {
+		if (errorMessage !== undefined) {
+			return { text: errorMessage, color: "error" };
+		}
+		if (warnings.length > 0) {
+			const text =
+				warnings.length === 1
+					? `Warning: ${warnings[0]}`
+					: `Warning: ${warnings[0]} (+${warnings.length - 1} more)`;
+			return { text, color: "warning" };
+		}
+		return undefined;
+	};
+
+	const currentChromeRows = (): number => 2 + (bannerInfo() !== undefined ? 1 : 0);
+
+	const selectedAgent = (): AgentRadarEntry | undefined => {
+		const list = filteredAgents();
+		if (list.length === 0) return undefined;
+		const idx = Math.max(0, Math.min(list.length - 1, selectedIndex));
+		return list[idx];
+	};
+
+	const clampSelectionAndScroll = (viewport: number): void => {
+		const list = filteredAgents();
+		if (list.length === 0) {
+			selectedIndex = 0;
+			scrollOffset = 0;
+			return;
+		}
+		selectedIndex = Math.max(0, Math.min(list.length - 1, selectedIndex));
+		scrollOffset = syncListScroll(selectedIndex, scrollOffset, list.length, Math.max(1, viewport));
+	};
+
+	const finish = (result: AgentsOverlayResult): void => {
+		if (closed) return;
+		closed = true;
+		activeRefreshController?.abort();
+		activeRefreshController = undefined;
+		refreshing = false;
+		options.done(result);
+	};
+
+	const runRefresh = async (controller: AbortController): Promise<void> => {
+		try {
+			const result = await options.onRefresh!(controller.signal);
+			if (closed || activeRefreshController !== controller) return;
+			if (result.ok) {
+				const prev = selectedAgent();
+				agents = [...result.agents];
+				warnings = sanitizeOverlayWarnings(result.warnings);
+				incomplete = result.incomplete === true;
+				errorMessage = undefined;
+				const nextList = filteredAgents();
+				if (prev) {
+					const idx = nextList.findIndex(
+						(entry) => entry.blockId === prev.blockId && entry.sessionId === prev.sessionId,
+					);
+					selectedIndex = idx >= 0 ? idx : Math.max(0, Math.min(selectedIndex, nextList.length - 1));
+				} else {
+					selectedIndex = 0;
+				}
+				const viewport = computePeekViewportRows(options.host, currentChromeRows());
+				clampSelectionAndScroll(viewport);
+			} else {
+				errorMessage = sanitizeSingleLine(result.error, MAX_REASON_CHARS) || "Refresh failed";
+			}
+		} catch (err) {
+			if (closed || activeRefreshController !== controller) return;
+			const msg = err instanceof Error ? err.message : String(err);
+			errorMessage = sanitizeSingleLine(msg, MAX_REASON_CHARS) || "Refresh failed";
+		} finally {
+			if (!closed && activeRefreshController === controller) {
+				refreshing = false;
+				activeRefreshController = undefined;
+				options.host.requestRender();
+			}
+		}
+	};
+
+	const footerText = options.onRefresh
+		? "j/k ↑/↓ move · Enter/f focus · p peek · b blocked · r refresh · q/Esc close"
+		: "j/k ↑/↓ move · Enter/f focus · p peek · b blocked · q/Esc close";
+
+	return {
+		invalidate() {},
+		render(width: number): string[] {
+			const w = Number.isFinite(width) ? Math.max(1, Math.floor(width)) : DEFAULT_CARD_WIDTH;
+			const chromeRows = currentChromeRows();
+			const hostRows = resolveHostRows(options.host, chromeRows);
+			const bodyCapacity = Math.max(0, hostRows - chromeRows);
+			const viewport = bodyCapacity === 0 ? 0 : computePeekViewportRows(options.host, chromeRows);
+			clampSelectionAndScroll(viewport);
+
+			let blockedCount = 0;
+			let errorCount = 0;
+			for (const entry of agents) {
+				if (entry.state === "blocked") blockedCount++;
+				else if (entry.state === "error") errorCount++;
+			}
+			const countParts = [`${agents.length} ${agents.length === 1 ? "agent" : "agents"}`];
+			if (blockedCount > 0) countParts.push(`${blockedCount} blocked`);
+			if (errorCount > 0) countParts.push(`${errorCount} ${errorCount === 1 ? "error" : "errors"}`);
+			const statusParts = [countParts.join(" · ")];
+			if (filterBlocked) statusParts.push("[blocked only]");
+			if (incomplete) statusParts.push("(incomplete)");
+			if (errorMessage !== undefined) statusParts.push("[refresh failed]");
+			if (refreshing) statusParts.push("refreshing…");
+
+			const headerLine = paint(theme, "accent", formatOverlayHeader(title, statusParts.join(" "), w));
+			if (hostRows <= 1) return [headerLine];
+			const banner = bannerInfo();
+			const footerLine = paint(theme, "dim", clipCells(footerText, w));
+			const list = filteredAgents();
+			const multiSession = hasMultipleSessions();
+			const nowMs = nowMsFn();
+			const renderSelectedRow = (): string =>
+				renderColoredSegments(
+					agentRowSegments(list[selectedIndex]!, true, multiSession, nowMs),
+					w,
+					theme,
+				);
+			const emptyText =
+				filterBlocked && incomplete
+					? "No blocked agents in checked panes (scan incomplete; press b to show all)."
+					: filterBlocked && agents.length > 0
+						? "No blocked agents (press b to show all)."
+						: incomplete
+							? "No active agents in checked panes (scan incomplete)."
+							: "No active agents found.";
+
+			// In 2-row terminals (or 3-row terminals with a banner), prioritize showing the selected agent
+			// over footer chrome so users always see what Enter/f/p will act on.
+			if (hostRows === 2) {
+				if (list.length > 0) return [headerLine, renderSelectedRow()];
+				return [
+					headerLine,
+					banner !== undefined
+						? paint(theme, banner.color, clipCells(banner.text, w))
+						: paint(theme, "dim", clipCells(emptyText, w)),
+				];
+			}
+			if (hostRows === 3 && banner !== undefined) {
+				return [
+					headerLine,
+					paint(theme, banner.color, clipCells(banner.text, w)),
+					list.length > 0 ? renderSelectedRow() : paint(theme, "dim", clipCells(emptyText, w)),
+				];
+			}
+
+			const out: string[] = [headerLine];
+			if (banner !== undefined) {
+				out.push(paint(theme, banner.color, clipCells(banner.text, w)));
+			}
+			if (bodyCapacity > 0 && viewport > 0) {
+				if (list.length === 0) {
+					out.push(paint(theme, "dim", clipCells(emptyText, w)));
+				} else {
+					const visible = list.slice(scrollOffset, scrollOffset + viewport);
+					for (let i = 0; i < visible.length; i++) {
+						const absIdx = scrollOffset + i;
+						out.push(
+							renderColoredSegments(
+								agentRowSegments(visible[i]!, absIdx === selectedIndex, multiSession, nowMs),
+								w,
+								theme,
+							),
+						);
+					}
+				}
+			}
+			out.push(footerLine);
+			return out;
+		},
+		handleInput(data: string): void {
+			if (closed) return;
+			const key = normalizeOverlayKey(data);
+			if (!key) return;
+			const chromeRows = currentChromeRows();
+			const hostRows = resolveHostRows(options.host, chromeRows);
+			const list = filteredAgents();
+			const selectionVisible = hostRows >= 2 && list.length > 0;
+			const viewport = computePeekViewportRows(options.host, chromeRows);
+			const pageStep = Math.max(1, Math.floor(viewport / 2));
+
+			const moveSelection = (nextIdx: number): void => {
+				if (!selectionVisible) return;
+				const clamped = Math.max(0, Math.min(list.length - 1, nextIdx));
+				const nextScroll = syncListScroll(clamped, scrollOffset, list.length, Math.max(1, viewport));
+				if (clamped !== selectedIndex || nextScroll !== scrollOffset) {
+					selectedIndex = clamped;
+					scrollOffset = nextScroll;
+					options.host.requestRender();
+				}
+			};
+
+			switch (key) {
+				case "down":
+					moveSelection(selectedIndex + 1);
+					return;
+				case "up":
+					moveSelection(selectedIndex - 1);
+					return;
+				case "page_down":
+					moveSelection(selectedIndex + pageStep);
+					return;
+				case "page_up":
+					moveSelection(selectedIndex - pageStep);
+					return;
+				case "top":
+					moveSelection(0);
+					return;
+				case "bottom":
+					moveSelection(Math.max(0, list.length - 1));
+					return;
+				case "b": {
+					const prev = selectedAgent();
+					filterBlocked = !filterBlocked;
+					const nextList = filteredAgents();
+					if (prev) {
+						const idx = nextList.findIndex(
+							(entry) => entry.blockId === prev.blockId && entry.sessionId === prev.sessionId,
+						);
+						selectedIndex = idx >= 0 ? idx : 0;
+					} else {
+						selectedIndex = 0;
+					}
+					scrollOffset = 0;
+					clampSelectionAndScroll(viewport);
+					options.host.requestRender();
+					return;
+				}
+				case "r": {
+					if (!options.onRefresh || refreshing) return;
+					const controller = new AbortController();
+					activeRefreshController = controller;
+					refreshing = true;
+					options.host.requestRender();
+					void runRefresh(controller);
+					return;
+				}
+				case "f":
+				case "enter": {
+					if (!selectionVisible) return;
+					const agent = selectedAgent();
+					if (!agent) return;
+					finish({ action: "focus", agent });
+					return;
+				}
+				case "p": {
+					if (!selectionVisible) return;
+					const agent = selectedAgent();
+					if (!agent) return;
+					finish({ action: "peek", agent });
+					return;
+				}
+				case "close":
+					finish({ action: "close" });
+					return;
+			}
+		},
+		dispose(): void {
+			if (closed) return;
+			closed = true;
+			activeRefreshController?.abort();
+			activeRefreshController = undefined;
+			refreshing = false;
+		},
+	};
+}
+
+export type LayoutOverlayResult =
+	| { readonly action: "cancel" }
+	| { readonly action: "launch"; readonly presetName: string };
+
+export interface LayoutOverlayOptions {
+	readonly title?: string;
+	readonly presets: readonly LayoutPreset[];
+	readonly renderPreview: (preset: LayoutPreset) => readonly string[];
+	readonly host: RexUiHostLike;
+	readonly theme?: RexUiTheme;
+	readonly done: (result: LayoutOverlayResult) => void;
+}
+
+interface LayoutViewportPlan {
+	readonly listRows: number;
+	readonly showDivider: boolean;
+	readonly previewRows: number;
+}
+
+function computeLayoutViewport(
+	hostRows: number,
+	presetCount: number,
+	previewCount: number,
+): LayoutViewportPlan {
+	if (hostRows <= 2) {
+		return { listRows: 0, showDivider: false, previewRows: 0 };
+	}
+	if (hostRows === 3) {
+		return { listRows: 1, showDivider: false, previewRows: 0 };
+	}
+	const bodyBudget = Math.min(30, hostRows - 2);
+	if (presetCount <= 0) {
+		return { listRows: 1, showDivider: false, previewRows: 0 };
+	}
+	if (bodyBudget <= 2) {
+		return { listRows: Math.min(presetCount, bodyBudget), showDivider: false, previewRows: 0 };
+	}
+	const effectivePreview = Math.max(1, previewCount);
+	const minPreviewRows = Math.min(effectivePreview, Math.max(1, Math.floor(bodyBudget / 2)));
+	const listRows = Math.min(presetCount, Math.max(1, bodyBudget - 1 - minPreviewRows));
+	const previewRows = Math.max(1, bodyBudget - listRows - 1);
+	return { listRows, showDivider: true, previewRows };
+}
+
+function layoutPresetRowSegments(preset: LayoutPreset, selected: boolean): readonly ColoredSegment[] {
+	const name = sanitizeSingleLine(preset.name, MAX_LABEL_CHARS) || "preset";
+	const paneCount = Math.max(0, Math.trunc(preset.paneCount));
+	const readyCount = Math.max(0, Math.trunc(preset.readyCount));
+	const paneNoun = paneCount === 1 ? "pane" : "panes";
+	const desc = preset.description ? sanitizeSingleLine(preset.description, MAX_REASON_CHARS) : "";
+	const meta = ` (${paneCount} ${paneNoun}, ${readyCount} ready)${desc ? ` — ${desc}` : ""}`;
+	return selected
+		? [
+				{ text: "▸ ", color: "accent" },
+				{ text: name, color: "accent" },
+				{ text: meta, color: "dim" },
+			]
+		: [
+				{ text: `  ${name}` },
+				{ text: meta, color: "dim" },
+			];
+}
+
+/** Creates an interactive layout preset selector overlay with live split-tree preview. */
+export function createLayoutOverlay(options: LayoutOverlayOptions): InteractiveRexUiComponent {
+	const baseTitle = options.title ? sanitizeSingleLine(options.title, MAX_LABEL_CHARS) || "Rex layouts" : "Rex layouts";
+	const presets = [...options.presets];
+	const theme = options.theme;
+
+	let selectedIndex = 0;
+	let listScrollOffset = 0;
+	let closed = false;
+
+	const sanitizePreview = (preset: LayoutPreset): string[] =>
+		options.renderPreview(preset).map((line) => sanitizeBodyLine(line, MAX_LINE_CHARS));
+
+	let cachedPreviewIdx = presets.length > 0 ? 0 : -1;
+	let cachedPreviewLines: string[] = presets.length > 0 ? sanitizePreview(presets[0]!) : [];
+
+	const getPreviewLines = (): readonly string[] => {
+		if (presets.length === 0) return [];
+		if (cachedPreviewIdx !== selectedIndex) {
+			cachedPreviewIdx = selectedIndex;
+			cachedPreviewLines = sanitizePreview(presets[selectedIndex]!);
+		}
+		return cachedPreviewLines;
+	};
+
+	const finish = (result: LayoutOverlayResult): void => {
+		if (closed) return;
+		closed = true;
+		options.done(result);
+	};
+
+	const footerText = "j/k ↑/↓ select · Enter/l launch · q/Esc cancel";
+	const headerLeft = `${baseTitle} (${presets.length})`;
+
+	return {
+		invalidate() {
+			if (presets.length > 0) {
+				cachedPreviewIdx = selectedIndex;
+				cachedPreviewLines = sanitizePreview(presets[selectedIndex]!);
+			}
+		},
+		render(width: number): string[] {
+			const w = Number.isFinite(width) ? Math.max(1, Math.floor(width)) : DEFAULT_CARD_WIDTH;
+			const hostRows = resolveHostRows(options.host, 2);
+			const rightText = presets.length > 0 ? `${selectedIndex + 1}/${presets.length}` : "empty";
+			const headerLine = paint(theme, "accent", formatOverlayHeader(headerLeft, rightText, w));
+			if (hostRows <= 1) return [headerLine];
+			const footerLine = paint(theme, "dim", clipCells(footerText, w));
+			// On a 2-row terminal, prioritize displaying the selected preset over the footer so users
+			// never trigger Enter/l on an invisible preset.
+			if (hostRows === 2) {
+				if (presets.length === 0) return [headerLine, footerLine];
+				return [
+					headerLine,
+					renderColoredSegments(layoutPresetRowSegments(presets[selectedIndex]!, true), w, theme),
+				];
+			}
+
+			const previewLines = getPreviewLines();
+			const plan = computeLayoutViewport(hostRows, presets.length, previewLines.length);
+			const out: string[] = [headerLine];
+
+			if (presets.length === 0) {
+				out.push(paint(theme, "dim", clipCells("No layout presets found.", w)));
+				out.push(footerLine);
+				return out;
+			}
+
+			listScrollOffset = syncListScroll(selectedIndex, listScrollOffset, presets.length, plan.listRows);
+			const visiblePresets = presets.slice(listScrollOffset, listScrollOffset + plan.listRows);
+			for (let i = 0; i < visiblePresets.length; i++) {
+				const absIdx = listScrollOffset + i;
+				out.push(
+					renderColoredSegments(
+						layoutPresetRowSegments(visiblePresets[i]!, absIdx === selectedIndex),
+						w,
+						theme,
+					),
+				);
+			}
+
+			if (plan.showDivider) {
+				out.push(paint(theme, "dim", "─".repeat(w)));
+			}
+
+			if (plan.previewRows > 0) {
+				if (previewLines.length === 0) {
+					out.push(paint(theme, "dim", clipCells("(empty preview)", w)));
+				} else if (previewLines.length <= plan.previewRows) {
+					for (const line of previewLines) {
+						out.push(paint(theme, "toolOutput", clipCells(line, w)));
+					}
+				} else if (plan.previewRows === 1) {
+					out.push(
+						paint(
+							theme,
+							"dim",
+							clipCells(`… +${previewLines.length} more ${lineNoun(previewLines.length)}`, w),
+						),
+					);
+				} else {
+					const shownCount = plan.previewRows - 1;
+					const hiddenCount = previewLines.length - shownCount;
+					for (let i = 0; i < shownCount; i++) {
+						out.push(paint(theme, "toolOutput", clipCells(previewLines[i]!, w)));
+					}
+					out.push(
+						paint(theme, "dim", clipCells(`… +${hiddenCount} more ${lineNoun(hiddenCount)}`, w)),
+					);
+				}
+			}
+
+			out.push(footerLine);
+			return out;
+		},
+		handleInput(data: string): void {
+			if (closed) return;
+			const key = normalizeOverlayKey(data);
+			if (!key) return;
+			const hostRows = resolveHostRows(options.host, 2);
+			const selectionVisible = hostRows >= 2 && presets.length > 0;
+			const previewLines = getPreviewLines();
+			const plan = computeLayoutViewport(hostRows, presets.length, previewLines.length);
+			const visibleListRows = hostRows === 2 ? 1 : Math.max(1, plan.listRows);
+			const pageStep = Math.max(1, Math.floor(visibleListRows / 2));
+
+			const moveSelection = (nextIdx: number): void => {
+				if (!selectionVisible) return;
+				const clamped = Math.max(0, Math.min(presets.length - 1, nextIdx));
+				const nextScroll = syncListScroll(clamped, listScrollOffset, presets.length, visibleListRows);
+				if (clamped !== selectedIndex || nextScroll !== listScrollOffset) {
+					selectedIndex = clamped;
+					listScrollOffset = nextScroll;
+					options.host.requestRender();
+				}
+			};
+
+			switch (key) {
+				case "down":
+					moveSelection(selectedIndex + 1);
+					return;
+				case "up":
+					moveSelection(selectedIndex - 1);
+					return;
+				case "page_down":
+					moveSelection(selectedIndex + pageStep);
+					return;
+				case "page_up":
+					moveSelection(selectedIndex - pageStep);
+					return;
+				case "top":
+					moveSelection(0);
+					return;
+				case "bottom":
+					moveSelection(Math.max(0, presets.length - 1));
+					return;
+				case "enter":
+				case "l":
+					if (!selectionVisible) return;
+					finish({ action: "launch", presetName: presets[selectedIndex]!.name });
+					return;
+				case "close":
+					finish({ action: "cancel" });
+					return;
+			}
+		},
+		dispose(): void {
+			if (closed) return;
+			closed = true;
 		},
 	};
 }
