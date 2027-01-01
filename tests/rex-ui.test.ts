@@ -2731,8 +2731,11 @@ describe("createWorktreesOverlay", () => {
 			branch: `omp-rex/${slug}`,
 			headCommit: "abc1234",
 			repoRoot: "/tmp/repo",
+			locked: false,
 			modifiedCount: 0,
 			untrackedCount: 0,
+			ignoredCount: 0,
+			hasSubmodules: false,
 			unmergedCommits: 0,
 			activePanes: [],
 			protectedReasons: [],
@@ -3075,21 +3078,38 @@ describe("createWorktreesOverlay", () => {
 		oneRow.handleInput("q");
 		expect(oneRowResults).toEqual([{ action: "close" }]);
 
-		// 2-row terminal renders [headerLine, selectedRow] and shows [refresh failed] in header on error
+		// 2-row terminal renders [headerLine, selectedRow] and prioritizes [refresh failed] even at narrow widths
 		const twoRowErr = createWorktreesOverlay({
-			title: "Worktrees",
+			title: "Very Long Worktrees Title",
 			initialWorktrees: [cleanWt],
 			onRefresh: async () => ({ ok: false, error: "git timeout" }),
-			host: makeHost(2, 80),
+			host: makeHost(2, 24),
 			done: () => {},
 		});
 		twoRowErr.handleInput("r");
 		await Promise.resolve();
 		await Promise.resolve();
-		const twoRowView = twoRowErr.render(80);
+		const twoRowView = twoRowErr.render(24);
 		expect(twoRowView).toHaveLength(2);
-		expect(twoRowView[0]).toContain("[refresh failed]");
+		expect(twoRowView[0]).toStartWith("[refresh failed]");
 		expect(twoRowView[1]).toContain("clean-2");
+
+		// Narrow terminal (< 12 cols) disables x/Enter/f so users never act on unreadable clipped rows
+		const narrowResults: WorktreesOverlayResult[] = [];
+		const narrowOv = createWorktreesOverlay({
+			title: "Worktrees",
+			initialWorktrees: [cleanWt],
+			host: makeHost(10, 6),
+			done: (r) => narrowResults.push(r),
+		});
+		narrowOv.render(6);
+		narrowOv.handleInput("x");
+		narrowOv.handleInput("\r");
+		narrowOv.handleInput("f");
+		narrowOv.handleInput("j");
+		expect(narrowResults).toEqual([]);
+		narrowOv.handleInput("q");
+		expect(narrowResults).toEqual([{ action: "close" }]);
 
 		// 2-row empty with banner renders [headerLine, banner]
 		const twoRowEmptyBanner = createWorktreesOverlay({

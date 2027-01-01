@@ -2304,6 +2304,7 @@ export function createWorktreesOverlay(options: WorktreesOverlayOptions): Intera
 	let activeRefreshController: AbortController | undefined;
 	let selectedIndex = 0;
 	let scrollOffset = 0;
+	let lastRenderedWidth = Math.max(1, Math.floor(options.host.size().columns || DEFAULT_CARD_WIDTH));
 
 	const bannerInfo = (): { readonly text: string; readonly color: string } | undefined => {
 		if (notice !== undefined) return notice;
@@ -2399,14 +2400,23 @@ export function createWorktreesOverlay(options: WorktreesOverlayOptions): Intera
 				if (entry.safeToRemove) cleanCount++;
 				else protectedCount++;
 			}
+			lastRenderedWidth = w;
 			const noun = worktrees.length === 1 ? "worktree" : "worktrees";
-			const statusParts = [`${worktrees.length} ${noun} · ${cleanCount} clean · ${protectedCount} protected`];
-			if (errorMessage !== undefined) statusParts.push("[refresh failed]");
-			if (refreshing) statusParts.push("refreshing…");
-
-			const headerLine = paint(theme, "accent", formatOverlayHeader(title, statusParts.join(" "), w));
-			if (hostRows <= 1) return [headerLine];
+			const countText = `${worktrees.length} ${noun} · ${cleanCount} clean · ${protectedCount} protected`;
 			const banner = bannerInfo();
+			const bannerVisible = hostRows >= 3 || (hostRows === 2 && worktrees.length === 0);
+			let headerLine: string;
+			if (errorMessage !== undefined && !bannerVisible) {
+				// Prioritize refresh failure indicator at the front of the compact header so narrow clipping never hides it.
+				const compact = `[refresh failed] · ${title} (${worktrees.length})`;
+				headerLine = paint(theme, "error", clipCells(compact, w));
+			} else {
+				const statusParts = [countText];
+				if (errorMessage !== undefined) statusParts.push("[refresh failed]");
+				if (refreshing) statusParts.push("refreshing…");
+				headerLine = paint(theme, "accent", formatOverlayHeader(title, statusParts.join(" "), w));
+			}
+			if (hostRows <= 1) return [headerLine];
 			const footerLine = paint(theme, "dim", clipCells(footerText, w));
 			const renderSelectedRow = (): string =>
 				renderColoredSegments(worktreeRowSegments(worktrees[selectedIndex]!, true), w, theme);
@@ -2455,7 +2465,14 @@ export function createWorktreesOverlay(options: WorktreesOverlayOptions): Intera
 			if (!key) return;
 			const chromeRows = currentChromeRows();
 			const hostRows = resolveHostRows(options.host, chromeRows);
-			const selectionVisible = hostRows >= 2 && worktrees.length > 0;
+			const hostCols = options.host.size().columns;
+			const effectiveWidth =
+				typeof hostCols === "number" && Number.isFinite(hostCols)
+					? Math.min(lastRenderedWidth, Math.floor(hostCols))
+					: lastRenderedWidth;
+			// Require both a visible selected row (hostRows >= 2) and enough width to display an identifiable
+			// part of the selected worktree slug beyond the `▸ ○ ` prefix (minimum 12 terminal cells).
+			const selectionVisible = hostRows >= 2 && effectiveWidth >= 12 && worktrees.length > 0;
 			const viewport = computePeekViewportRows(options.host, chromeRows);
 			const pageStep = Math.max(1, Math.floor(viewport / 2));
 

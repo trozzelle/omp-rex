@@ -1911,5 +1911,36 @@ describe("PaneRegistry parked state", () => {
 			},
 		]);
 		expect(restored.get("block:01a2-wt001")?.worktree).toEqual(wt);
+
+		// Invalid persisted worktree payloads (non-worker pane, relative paths, non-omp-rex branch) are discarded safely
+		const badPersisted = {
+			...persisted,
+			panes: [
+				{
+					...persisted.panes[0]!,
+					blockId: "block:01a2-wt002",
+					workerMode: undefined,
+					worktree: wt,
+				},
+				{
+					...persisted.panes[0]!,
+					blockId: "block:01a2-wt003",
+					worktree: { path: "relative/wt", branch: "omp-rex/ok", repoRoot: "/repo" },
+				},
+				{
+					...persisted.panes[0]!,
+					blockId: "block:01a2-wt004",
+					worktree: { path: "/abs/wt", branch: "main", repoRoot: "/repo" },
+				},
+			],
+		};
+		const badExtracted = extractLatestPersistedPanes(
+			[{ customType: PANES_ENTRY_TYPE, data: badPersisted }],
+			"session:s1",
+		);
+		expect(badExtracted?.panes).toHaveLength(3);
+		for (const p of badExtracted?.panes ?? []) {
+			expect(p.worktree).toBeUndefined();
+		}
 	});
 });

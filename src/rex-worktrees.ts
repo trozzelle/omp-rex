@@ -15,6 +15,35 @@ const MAX_GIT_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_ERROR_CHARS = 240;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/;
 const VALID_WORKTREE_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
+const CREATE_LOCK_FILENAME = ".create.lock";
+const LEASES_DIR_NAME = ".leases";
+
+/** Repository-local Git environment overrides stripped so subprocesses always respect explicit `cwd`. */
+const STRIPPED_GIT_ENV_KEYS = [
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_COMMON_DIR",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_PREFIX",
+	"GIT_SUPER_PREFIX",
+	"GIT_CONFIG_PARAMETERS",
+	"GIT_CONFIG_COUNT",
+	"GIT_CONFIG_NOSYSTEM",
+	"GIT_CONFIG",
+	"GIT_CONFIG_GLOBAL",
+	"GIT_SHALLOW_FILE",
+	"GIT_NAMESPACE",
+] as const;
+
+/** Safe `-c` flags disabling checkout-controlled hooks and fsmonitor daemons during internal Git ops. */
+const SAFE_GIT_CONFIG_ARGS = [
+	"-c",
+	`core.hooksPath=${os.devNull}`,
+	"-c",
+	"core.fsmonitor=false",
+] as const;
 
 export type GitExecResult =
 	| { readonly ok: true; readonly stdout: string; readonly stderr: string }
@@ -30,8 +59,20 @@ export interface GitProcessPort {
 	): Promise<GitExecResult>;
 }
 
-/** Default `GitProcessPort` invoking `git` directly via `child_process.execFile`. */
-export function createDefaultGitProcessPort(): GitProcessPort {
+/** Builds a clean environment for internal Git subprocesses without repo-local `GIT_*` overrides. */
+export function buildSafeGitEnv(baseEnv: Readonly<NodeJS.ProcessEnv> = process.env): NodeJS.ProcessEnv {
+	const cleaned: NodeJS.ProcessEnv = { ...baseEnv };
+	for (const key of STRIPPED_GIT_ENV_KEYS) {
+		delete cleaned[key];
+	}
+	return cleaned;
+}
+
+/** Default `GitProcessPort` invoking `git` directly via `child_process.execFile` with hooks disabled. */
+export function createDefaultGitProcessPort(
+	baseEnv: Readonly<NodeJS.ProcessEnv> = process.env,
+): GitProcessPort {
+	const env = buildSafeGitEnv(baseEnv);
 	return {
 		exec(
 			args: readonly string[],
@@ -45,9 +86,10 @@ export function createDefaultGitProcessPort(): GitProcessPort {
 			return new Promise((resolve) => {
 				execFile(
 					"git",
-					[...args],
+					[...SAFE_GIT_CONFIG_ARGS, ...args],
 					{
 						cwd,
+						env,
 						timeout: timeoutMs,
 						maxBuffer: MAX_GIT_OUTPUT_BYTES,
 						signal,
@@ -63,7 +105,7 @@ export function createDefaultGitProcessPort(): GitProcessPort {
 							resolve({ ok: false, error: "aborted" });
 							return;
 						}
-						const errObj = err as NodeJS.ErrnoException & { code?: string | number; killed?: boolean };
+						const errObj = err as NodeJS.ErrnoException & { code?: string | number };
 						const code = typeof errObj.code === "number" ? errObj.code : undefined;
 						const detail =
 							sanitizeSingleLine((stderr ?? "").trim() || err.message, MAX_ERROR_CHARS) ||
@@ -98,15 +140,23 @@ export type CreateWorkerWorktreeResult =
 	| { readonly ok: true; readonly worktree: CreatedWorkerWorktree }
 	| { readonly ok: false; readonly error: string };
 
+export type RollbackWorkerWorktreeResult =
+	| { readonly ok: true; readonly removed: boolean; readonly branchDeleted: boolean }
+	| { readonly ok: false; readonly error: string };
+
 export interface ManagedWorktreeStatus {
 	readonly slug: string;
 	readonly path: string;
 	readonly branch: string | null;
 	readonly headCommit: string | null;
 	readonly repoRoot: string;
+	readonly locked: boolean;
+	readonly lockReason?: string;
 	readonly modifiedCount: number;
 	readonly untrackedCount: number;
-	/** Commits ahead of repo HEAD, or null if merge status could not be determined (treated as protected). */
+	readonly ignoredCount: number;
+	readonly hasSubmodules: boolean;
+	/** Commits ahead of baseline HEAD, or null if merge status could not be determined (treated as protected). */
 	readonly unmergedCommits: number | null;
 	readonly activePanes: readonly { readonly blockId: string; readonly label: string }[];
 	readonly statusError?: string;
@@ -152,16 +202,24 @@ export function resolveWorktreesBaseDir(opts?: ManagedWorktreePaths): string {
 	return path.join(agentDir, "omp-rex", "worktrees");
 }
 
-function canonicalPath(p: string): string {
+function stripTrailingLineBreak(s: string): string {
+	return s.replace(/\r?\n$/, "");
+}
+
+function tryRealpath(p: string): string | null {
 	try {
 		return fs.realpathSync(p);
 	} catch {
-		return path.resolve(p);
+		return null;
 	}
 }
 
+function resolveCanonicalOrThrow(p: string): string {
+	return fs.realpathSync(p);
+}
+
 export function resolveManagedWorktreesRoot(repoRoot: string, opts?: ManagedWorktreePaths): string {
-	const canonicalRoot = canonicalPath(repoRoot);
+	const canonicalRoot = tryRealpath(repoRoot) ?? path.resolve(repoRoot);
 	const rawBase = path.basename(canonicalRoot);
 	const cleanBase =
 		rawBase
@@ -173,10 +231,21 @@ export function resolveManagedWorktreesRoot(repoRoot: string, opts?: ManagedWork
 	return path.join(resolveWorktreesBaseDir(opts), `${cleanBase}-${hash}`);
 }
 
-/** Validates a user- or model-supplied worktree name/suffix and normalizes its branch and directory slug. */
+/**
+ * Injective directory-name encoding for a validated worktree slug:
+ * escapes `_` -> `__` and `/` -> `_s_` so distinct slugs like `a/b`, `a--b`, and `a_s_b`
+ * never alias onto the same directory name.
+ */
+export function encodeWorktreeDirName(slug: string): string {
+	return slug.replace(/_/g, "__").replace(/\//g, "_s_");
+}
+
+/** Validates a user- or model-supplied worktree name/suffix and normalizes its branch and injective dirName. */
 export function validateWorktreeName(
 	raw: string,
-): { readonly ok: true; readonly branch: string; readonly dirName: string; readonly slug: string } | { readonly ok: false; readonly error: string } {
+):
+	| { readonly ok: true; readonly branch: string; readonly dirName: string; readonly slug: string }
+	| { readonly ok: false; readonly error: string } {
 	const trimmed = raw.trim();
 	if (trimmed.length === 0) {
 		return { ok: false, error: "worktree name must be a non-empty string." };
@@ -208,8 +277,7 @@ export function validateWorktreeName(
 		};
 	}
 	const branch = `${WORKTREE_BRANCH_PREFIX}${slug}`;
-	// Flat directory name inside `<managedRoot>` so direct-child containment is unambiguous.
-	const dirName = slug.replace(/\//g, "--");
+	const dirName = encodeWorktreeDirName(slug);
 	return { ok: true, branch, dirName, slug };
 }
 
@@ -239,46 +307,291 @@ function validateGitRefArg(ref: string): string | null {
 	return null;
 }
 
+interface DirIdentity {
+	readonly dev: number;
+	readonly ino: number;
+	readonly realPath: string;
+}
+
+function sameDirIdentity(a: { readonly dev: number; readonly ino: number }, b: DirIdentity): boolean {
+	return a.dev === b.dev && a.ino === b.ino;
+}
+
+/**
+ * Non-creating fail-closed validation of `<agentDir>/omp-rex/worktrees/<repoKey>`.
+ * Rejects any symlink or non-directory component; returns `{ ok: true, exists: false }` when
+ * the directory does not yet exist.
+ */
+function validateManagedRootReadOnly(
+	managedRoot: string,
+	opts?: ManagedWorktreePaths,
+):
+	| { readonly ok: true; readonly exists: true; readonly identity: DirIdentity }
+	| { readonly ok: true; readonly exists: false }
+	| { readonly ok: false; readonly error: string } {
+	const baseDir = resolveWorktreesBaseDir(opts);
+	const ompRexDir = path.dirname(baseDir);
+	const segments = [ompRexDir, baseDir, managedRoot];
+
+	let rootStat: fs.Stats | null = null;
+	for (let i = 0; i < segments.length; i++) {
+		const seg = segments[i]!;
+		try {
+			const stat = fs.lstatSync(seg);
+			if (stat.isSymbolicLink() || !stat.isDirectory()) {
+				return {
+					ok: false,
+					error: `Refusing to use symlinked or non-directory worktrees path: ${sanitizeSingleLine(seg, 120)}`,
+				};
+			}
+			if (i === segments.length - 1) rootStat = stat;
+		} catch (err) {
+			const code = err instanceof Error && "code" in err ? err.code : undefined;
+			if (code === "ENOENT") return { ok: true, exists: false };
+			return {
+				ok: false,
+				error: `Failed to inspect worktrees directory: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+			};
+		}
+	}
+
+	if (!rootStat) return { ok: true, exists: false };
+	const realPath = tryRealpath(managedRoot);
+	if (!realPath) {
+		return { ok: false, error: "Could not canonicalize managed worktrees directory." };
+	}
+	const expectedBase = tryRealpath(baseDir);
+	if (!expectedBase || path.dirname(realPath) !== expectedBase || path.basename(realPath) !== path.basename(managedRoot)) {
+		return {
+			ok: false,
+			error: `Refusing to use redirected worktrees path: ${sanitizeSingleLine(managedRoot, 120)}`,
+		};
+	}
+	return {
+		ok: true,
+		exists: true,
+		identity: { dev: rootStat.dev, ino: rootStat.ino, realPath },
+	};
+}
+
+function verifyManagedRootIdentity(managedRoot: string, expected: DirIdentity, opts?: ManagedWorktreePaths): string | undefined {
+	const check = validateManagedRootReadOnly(managedRoot, opts);
+	if (!check.ok) return check.error;
+	if (!check.exists) return "Managed worktrees directory disappeared during operation.";
+	if (!sameDirIdentity(check.identity, expected) || check.identity.realPath !== expected.realPath) {
+		return "Managed worktrees directory changed during operation; refusing to proceed.";
+	}
+	return undefined;
+}
+
 /** Ensures `<managedRoot>` exists and none of the managed directory segments below `<agentDir>` are symlinks. */
-function ensureSafeManagedRoot(managedRoot: string, opts?: ManagedWorktreePaths): string | undefined {
+function ensureSafeManagedRoot(
+	managedRoot: string,
+	opts?: ManagedWorktreePaths,
+): { readonly ok: true; readonly identity: DirIdentity } | { readonly ok: false; readonly error: string } {
 	const baseDir = resolveWorktreesBaseDir(opts);
 	const ompRexDir = path.dirname(baseDir);
 	const agentDir = path.dirname(ompRexDir);
 	try {
 		fs.mkdirSync(agentDir, { recursive: true, mode: 0o755 });
 	} catch (err) {
-		return `Failed to prepare OMP agent directory: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`;
+		return {
+			ok: false,
+			error: `Failed to prepare OMP agent directory: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+		};
 	}
 	for (const segment of [ompRexDir, baseDir, managedRoot]) {
 		try {
 			const stat = fs.lstatSync(segment);
 			if (stat.isSymbolicLink() || !stat.isDirectory()) {
-				return `Refusing to use symlinked or non-directory worktrees path: ${sanitizeSingleLine(segment, 120)}`;
+				return {
+					ok: false,
+					error: `Refusing to use symlinked or non-directory worktrees path: ${sanitizeSingleLine(segment, 120)}`,
+				};
 			}
 		} catch (err) {
 			const code = err instanceof Error && "code" in err ? err.code : undefined;
 			if (code !== "ENOENT") {
-				return `Failed to inspect worktrees directory: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`;
+				return {
+					ok: false,
+					error: `Failed to inspect worktrees directory: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+				};
 			}
 			try {
 				fs.mkdirSync(segment, { mode: 0o755 });
 			} catch (mkErr) {
 				const mkCode = mkErr instanceof Error && "code" in mkErr ? mkErr.code : undefined;
 				if (mkCode !== "EEXIST") {
-					return `Failed to create worktrees directory: ${sanitizeSingleLine(mkErr instanceof Error ? mkErr.message : String(mkErr), MAX_ERROR_CHARS)}`;
+					return {
+						ok: false,
+						error: `Failed to create worktrees directory: ${sanitizeSingleLine(mkErr instanceof Error ? mkErr.message : String(mkErr), MAX_ERROR_CHARS)}`,
+					};
 				}
-			}
-			try {
-				const after = fs.lstatSync(segment);
-				if (after.isSymbolicLink() || !after.isDirectory()) {
-					return `Refusing to use symlinked or non-directory worktrees path: ${sanitizeSingleLine(segment, 120)}`;
-				}
-			} catch (afterErr) {
-				return `Failed to verify worktrees directory: ${sanitizeSingleLine(afterErr instanceof Error ? afterErr.message : String(afterErr), MAX_ERROR_CHARS)}`;
 			}
 		}
 	}
-	return undefined;
+	const verified = validateManagedRootReadOnly(managedRoot, opts);
+	if (!verified.ok) return verified;
+	if (!verified.exists) {
+		return { ok: false, error: "Managed worktrees directory could not be verified." };
+	}
+	return { ok: true, identity: verified.identity };
+}
+
+function acquireCreateLock(
+	managedRoot: string,
+	expectedRoot: DirIdentity,
+	opts?: ManagedWorktreePaths,
+): { readonly ok: true; readonly release: () => void } | { readonly ok: false; readonly error: string } {
+	const rootErr = verifyManagedRootIdentity(managedRoot, expectedRoot, opts);
+	if (rootErr) return { ok: false, error: rootErr };
+
+	const lockPath = path.join(expectedRoot.realPath, CREATE_LOCK_FILENAME);
+	const flags =
+		fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+	let fd: number;
+	try {
+		fd = fs.openSync(lockPath, flags, 0o600);
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code === "EEXIST") {
+			return {
+				ok: false,
+				error: "Another worker worktree creation is already in progress for this repository; retry shortly.",
+			};
+		}
+		return {
+			ok: false,
+			error: `Failed to acquire worktree creation lock: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+		};
+	}
+
+	let lockIdentity: { readonly dev: number; readonly ino: number } | null = null;
+	const release = (allowUnidentified = false): void => {
+		if (!lockIdentity && !allowUnidentified) return;
+		if (verifyManagedRootIdentity(managedRoot, expectedRoot, opts) !== undefined) return;
+		try {
+			const st = fs.lstatSync(lockPath);
+			if (st.isSymbolicLink() || !st.isFile()) return;
+			if (lockIdentity && (st.dev !== lockIdentity.dev || st.ino !== lockIdentity.ino)) return;
+			fs.unlinkSync(lockPath);
+		} catch {
+			// Best-effort cleanup of our own lock file.
+		}
+	};
+
+	let initErr: unknown;
+	let closed = false;
+	try {
+		const st = fs.fstatSync(fd);
+		lockIdentity = { dev: st.dev, ino: st.ino };
+		fs.writeSync(fd, `${process.pid}\n`);
+		fs.closeSync(fd);
+		closed = true;
+	} catch (err) {
+		initErr = err;
+	} finally {
+		if (!closed) {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Preserve primary error.
+			}
+		}
+	}
+
+	if (initErr !== undefined) {
+		release(true);
+		return {
+			ok: false,
+			error: `Failed to initialize worktree creation lock: ${sanitizeSingleLine(initErr instanceof Error ? initErr.message : String(initErr), MAX_ERROR_CHARS)}`,
+		};
+	}
+
+	return { ok: true, release: () => release(false) };
+}
+
+function isProcessAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		return code === "EPERM";
+	}
+}
+
+function writeWorktreeLease(
+	managedRoot: string,
+	expectedRoot: DirIdentity,
+	dirName: string,
+	opts?: ManagedWorktreePaths,
+): void {
+	if (verifyManagedRootIdentity(managedRoot, expectedRoot, opts) !== undefined) return;
+	const leasesDir = path.join(expectedRoot.realPath, LEASES_DIR_NAME);
+	try {
+		try {
+			const st = fs.lstatSync(leasesDir);
+			if (st.isSymbolicLink() || !st.isDirectory()) return;
+		} catch (err) {
+			const code = err instanceof Error && "code" in err ? err.code : undefined;
+			if (code !== "ENOENT") return;
+			fs.mkdirSync(leasesDir, { mode: 0o700 });
+		}
+		const leasePath = path.join(leasesDir, `${dirName}.json`);
+		const flags =
+			fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0);
+		const fd = fs.openSync(leasePath, flags, 0o600);
+		try {
+			fs.writeSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+		} finally {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Ignore close error.
+			}
+		}
+	} catch {
+		// Lease is defense-in-depth for cross-session protection.
+	}
+}
+
+function readForeignActiveLeasePid(
+	managedRootReal: string,
+	dirName: string,
+): number | null {
+	const leasesDir = path.join(managedRootReal, LEASES_DIR_NAME);
+	const leasePath = path.join(leasesDir, `${dirName}.json`);
+	try {
+		const dirStat = fs.lstatSync(leasesDir);
+		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+		const st = fs.lstatSync(leasePath);
+		if (st.isSymbolicLink() || !st.isFile() || st.size > 4096) return null;
+		const raw = JSON.parse(fs.readFileSync(leasePath, "utf8")) as unknown;
+		if (typeof raw !== "object" || raw === null) return null;
+		const pid = (raw as { pid?: unknown }).pid;
+		if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
+		if (pid === process.pid) return null;
+		return isProcessAlive(pid) ? pid : null;
+	} catch {
+		return null;
+	}
+}
+
+function removeWorktreeLease(managedRootReal: string, dirName: string): void {
+	const leasesDir = path.join(managedRootReal, LEASES_DIR_NAME);
+	const leasePath = path.join(leasesDir, `${dirName}.json`);
+	try {
+		const dirStat = fs.lstatSync(leasesDir);
+		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+		const st = fs.lstatSync(leasePath);
+		if (!st.isSymbolicLink() && st.isFile()) {
+			fs.unlinkSync(leasePath);
+		}
+	} catch {
+		// Best-effort lease cleanup.
+	}
 }
 
 async function resolveGitRepoRoot(
@@ -293,8 +606,8 @@ async function resolveGitRepoRoot(
 			error: top.error === "aborted" ? "aborted" : `Not inside a Git repository (${top.error}).`,
 		};
 	}
-	const rawRoot = top.stdout.trim();
-	if (!rawRoot) {
+	const rawRoot = stripTrailingLineBreak(top.stdout);
+	if (!rawRoot || CONTROL_CHARS_RE.test(rawRoot)) {
 		return { ok: false, error: "Could not resolve Git repository root." };
 	}
 	const common = await git.exec(["rev-parse", "--git-common-dir"], rawRoot, DEFAULT_GIT_TIMEOUT_MS, signal);
@@ -304,12 +617,16 @@ async function resolveGitRepoRoot(
 			error: common.error === "aborted" ? "aborted" : `Failed to inspect Git common dir (${common.error}).`,
 		};
 	}
-	const rawCommon = common.stdout.trim();
-	// If invoked from inside a linked worktree, resolve the primary repo root via the parent of `.git`.
+	const rawCommon = stripTrailingLineBreak(common.stdout);
+	if (!rawCommon || CONTROL_CHARS_RE.test(rawCommon)) {
+		return { ok: false, error: "Could not resolve Git common directory." };
+	}
 	const resolvedCommon = path.isAbsolute(rawCommon) ? rawCommon : path.resolve(rawRoot, rawCommon);
-	const canonicalCommon = canonicalPath(resolvedCommon);
+	const canonicalCommon = tryRealpath(resolvedCommon) ?? resolvedCommon;
 	const repoRoot =
-		path.basename(canonicalCommon) === ".git" ? path.dirname(canonicalCommon) : canonicalPath(rawRoot);
+		path.basename(canonicalCommon) === ".git"
+			? path.dirname(canonicalCommon)
+			: (tryRealpath(rawRoot) ?? rawRoot);
 	return { ok: true, repoRoot };
 }
 
@@ -323,7 +640,8 @@ export interface CreateWorkerWorktreeOptions extends ManagedWorktreePaths {
 
 /**
  * Creates a new isolated Git worktree and `omp-rex/<slug>` branch under the managed worktree root
- * for the repository containing `sourceCwd`.
+ * for the repository containing `sourceCwd`. Resolves `baseRef` (default `HEAD`) in `sourceCwd`
+ * so linked feature checkouts branch from their own HEAD.
  */
 export async function createWorkerWorktree(
 	git: GitProcessPort,
@@ -359,9 +677,10 @@ export async function createWorkerWorktree(
 		};
 	}
 
+	// Resolve baseRef against `sourceCwd` (not primary `repoRoot`) so linked worktrees branch from their own HEAD.
 	const resolvedBase = await git.exec(
 		["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`],
-		repo.repoRoot,
+		options.sourceCwd,
 		DEFAULT_GIT_TIMEOUT_MS,
 		options.signal,
 	);
@@ -374,64 +693,188 @@ export async function createWorkerWorktree(
 					: `Invalid worktreeBase "${sanitizeSingleLine(baseRef, 80)}": ${resolvedBase.error}`,
 		};
 	}
-	const baseCommit = resolvedBase.stdout.trim();
+	const baseCommit = stripTrailingLineBreak(resolvedBase.stdout).trim();
 	if (!/^[0-9a-f]{40,64}$/i.test(baseCommit)) {
 		return { ok: false, error: "Could not resolve base commit SHA for worktree." };
 	}
 
 	const managedRoot = resolveManagedWorktreesRoot(repo.repoRoot, options);
-	const rootErr = ensureSafeManagedRoot(managedRoot, options);
-	if (rootErr) return { ok: false, error: rootErr };
+	const ensured = ensureSafeManagedRoot(managedRoot, options);
+	if (!ensured.ok) return ensured;
+	const rootIdentity = ensured.identity;
 
-	const worktreePath = path.join(canonicalPath(managedRoot), validated.dirName);
-	if (fs.existsSync(worktreePath)) {
+	const lock = acquireCreateLock(managedRoot, rootIdentity, options);
+	if (!lock.ok) return lock;
+
+	try {
+		const branchExists = await git.exec(
+			["show-ref", "--verify", "--quiet", `refs/heads/${validated.branch}`],
+			repo.repoRoot,
+			DEFAULT_GIT_TIMEOUT_MS,
+			options.signal,
+		);
+		if (options.signal?.aborted) return { ok: false, error: "aborted" };
+		if (branchExists.ok) {
+			return {
+				ok: false,
+				error: `Branch "${validated.branch}" already exists. Choose another worktree name or remove the existing worktree with /rex worktrees rm ${validated.slug}.`,
+			};
+		}
+
+		const worktreePath = path.join(rootIdentity.realPath, validated.dirName);
+		try {
+			fs.lstatSync(worktreePath);
+			return {
+				ok: false,
+				error: `Managed worktree "${validated.slug}" already exists at ${worktreePath}. Choose another name or remove it with /rex worktrees rm ${validated.slug}.`,
+			};
+		} catch (err) {
+			const code = err instanceof Error && "code" in err ? err.code : undefined;
+			if (code !== "ENOENT") {
+				return {
+					ok: false,
+					error: `Could not inspect worktree destination: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+				};
+			}
+		}
+
+		const added = await git.exec(
+			["worktree", "add", "-b", validated.branch, "--", worktreePath, baseCommit],
+			repo.repoRoot,
+			CREATE_GIT_TIMEOUT_MS,
+			options.signal,
+		);
+		if (!added.ok) {
+			// Best-effort safe reconciliation of any branch/checkout created during this failed attempt.
+			const candidateWt: CreatedWorkerWorktree = {
+				path: worktreePath,
+				branch: validated.branch,
+				slug: validated.slug,
+				repoRoot: repo.repoRoot,
+				baseCommit,
+			};
+			await rollbackWorkerWorktree(git, candidateWt, options);
+			return {
+				ok: false,
+				error:
+					added.error === "aborted"
+						? "aborted"
+						: `Failed to create Git worktree "${validated.slug}": ${added.error}`,
+			};
+		}
+
+		const finalRealPath = tryRealpath(worktreePath);
+		if (!finalRealPath || !isDirectManagedChild(rootIdentity.realPath, finalRealPath)) {
+			return { ok: false, error: "Created worktree path failed managed-root verification." };
+		}
+
+		writeWorktreeLease(managedRoot, rootIdentity, validated.dirName, options);
+
 		return {
-			ok: false,
-			error: `Managed worktree "${validated.slug}" already exists at ${worktreePath}. Choose another name or remove it with /rex worktrees rm ${validated.slug}.`,
+			ok: true,
+			worktree: {
+				path: finalRealPath,
+				branch: validated.branch,
+				slug: validated.slug,
+				repoRoot: repo.repoRoot,
+				baseCommit,
+			},
 		};
+	} finally {
+		lock.release();
 	}
-
-	const added = await git.exec(
-		["worktree", "add", "-b", validated.branch, "--", worktreePath, baseCommit],
-		repo.repoRoot,
-		CREATE_GIT_TIMEOUT_MS,
-		options.signal,
-	);
-	if (!added.ok) {
-		return {
-			ok: false,
-			error:
-				added.error === "aborted"
-					? "aborted"
-					: `Failed to create Git worktree "${validated.slug}": ${added.error}`,
-		};
-	}
-
-	return {
-		ok: true,
-		worktree: {
-			path: canonicalPath(worktreePath),
-			branch: validated.branch,
-			slug: validated.slug,
-			repoRoot: repo.repoRoot,
-			baseCommit,
-		},
-	};
 }
 
-/** Best-effort rollback of a freshly created worker worktree + branch when spawning the pane fails. */
+/**
+ * Safely rolls back a freshly created worker worktree + branch ONLY if the checkout is still clean,
+ * unchanged (HEAD === baseCommit), non-symlinked, and directly inside the verified managed root.
+ * Never force-deletes modified or newly-committed checkouts; never deletes the branch unless worktree
+ * removal succeeds (or the checkout directory was never created) and the branch still points to baseCommit.
+ */
 export async function rollbackWorkerWorktree(
 	git: GitProcessPort,
-	worktree: Pick<CreatedWorkerWorktree, "path" | "branch" | "repoRoot">,
+	worktree: Pick<CreatedWorkerWorktree, "path" | "branch" | "repoRoot" | "baseCommit">,
 	opts?: ManagedWorktreePaths,
-): Promise<void> {
-	const managedRoot = canonicalPath(resolveManagedWorktreesRoot(worktree.repoRoot, opts));
-	const wtPath = canonicalPath(worktree.path);
-	if (!isDirectManagedChild(managedRoot, wtPath)) return;
-	await git.exec(["worktree", "remove", "--force", "--", wtPath], worktree.repoRoot, DEFAULT_GIT_TIMEOUT_MS);
-	if (worktree.branch.startsWith(WORKTREE_BRANCH_PREFIX)) {
-		await git.exec(["branch", "-D", "--", worktree.branch], worktree.repoRoot, DEFAULT_GIT_TIMEOUT_MS);
+): Promise<RollbackWorkerWorktreeResult> {
+	const managedRoot = resolveManagedWorktreesRoot(worktree.repoRoot, opts);
+	const rootCheck = validateManagedRootReadOnly(managedRoot, opts);
+	if (!rootCheck.ok) return rootCheck;
+	if (!rootCheck.exists) return { ok: true, removed: false, branchDeleted: false };
+
+	const dirName = path.basename(worktree.path);
+	let wtRemoved = false;
+	let wtExisted = false;
+
+	try {
+		const st = fs.lstatSync(worktree.path);
+		wtExisted = true;
+		if (st.isSymbolicLink() || !st.isDirectory()) {
+			return { ok: false, error: "Refusing to roll back symlinked or non-directory worktree." };
+		}
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code !== "ENOENT") {
+			return {
+				ok: false,
+				error: `Failed to inspect worktree for rollback: ${sanitizeSingleLine(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+			};
+		}
 	}
+
+	if (wtExisted) {
+		const wtReal = tryRealpath(worktree.path);
+		if (!wtReal || !isDirectManagedChild(rootCheck.identity.realPath, wtReal)) {
+			return { ok: false, error: "Refusing to roll back worktree outside managed root." };
+		}
+
+		// Verify worktree is completely clean and still on `baseCommit`.
+		const headRes = await git.exec(["rev-parse", "--verify", "HEAD"], wtReal, DEFAULT_GIT_TIMEOUT_MS);
+		if (!headRes.ok || stripTrailingLineBreak(headRes.stdout).trim() !== worktree.baseCommit) {
+			return { ok: false, error: "Worktree HEAD changed; retaining worktree instead of rolling back." };
+		}
+		const statusRes = await git.exec(
+			["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none", "--ignored=matching"],
+			wtReal,
+			DEFAULT_GIT_TIMEOUT_MS,
+		);
+		if (!statusRes.ok) {
+			return { ok: false, error: "Could not verify worktree cleanliness; retaining worktree." };
+		}
+		const counts = parsePorcelainStatusZ(statusRes.stdout);
+		if (counts.modifiedCount > 0 || counts.untrackedCount > 0 || counts.ignoredCount > 0) {
+			return { ok: false, error: "Worktree contains uncommitted or ignored files; retaining worktree." };
+		}
+
+		const rmRes = await git.exec(
+			["worktree", "remove", "--", wtReal],
+			worktree.repoRoot,
+			DEFAULT_GIT_TIMEOUT_MS,
+		);
+		if (!rmRes.ok) {
+			return { ok: false, error: `Failed to roll back worktree: ${rmRes.error}` };
+		}
+		wtRemoved = true;
+		removeWorktreeLease(rootCheck.identity.realPath, dirName);
+	}
+
+	let branchDeleted = false;
+	if (worktree.branch.startsWith(WORKTREE_BRANCH_PREFIX)) {
+		const branchRef = await git.exec(
+			["rev-parse", "--verify", "--end-of-options", `refs/heads/${worktree.branch}`],
+			worktree.repoRoot,
+			DEFAULT_GIT_TIMEOUT_MS,
+		);
+		if (branchRef.ok && stripTrailingLineBreak(branchRef.stdout).trim() === worktree.baseCommit) {
+			const delRes = await git.exec(
+				["branch", "-d", "--", worktree.branch],
+				worktree.repoRoot,
+				DEFAULT_GIT_TIMEOUT_MS,
+			);
+			branchDeleted = delRes.ok;
+		}
+	}
+
+	return { ok: true, removed: wtRemoved, branchDeleted };
 }
 
 interface PorcelainWorktreeEntry {
@@ -439,41 +882,61 @@ interface PorcelainWorktreeEntry {
 	readonly head: string | null;
 	readonly branch: string | null;
 	readonly bare: boolean;
+	readonly locked: boolean;
+	readonly lockReason?: string;
 }
 
-export function parseWorktreeListPorcelain(stdout: string): PorcelainWorktreeEntry[] {
+/** Parses `git worktree list --porcelain -z` (NUL-delimited) safely, handling spaces and newlines in paths. */
+export function parseWorktreeListPorcelainZ(stdout: string): PorcelainWorktreeEntry[] {
 	const entries: PorcelainWorktreeEntry[] = [];
 	let currentPath: string | null = null;
 	let head: string | null = null;
 	let branch: string | null = null;
 	let bare = false;
+	let locked = false;
+	let lockReason: string | undefined;
 
 	const flush = (): void => {
 		if (currentPath !== null) {
-			entries.push({ path: currentPath, head, branch, bare });
+			entries.push({
+				path: currentPath,
+				head,
+				branch,
+				bare,
+				locked,
+				...(lockReason !== undefined ? { lockReason } : {}),
+			});
 		}
 		currentPath = null;
 		head = null;
 		branch = null;
 		bare = false;
+		locked = false;
+		lockReason = undefined;
 	};
 
-	const lines = stdout.replace(/\r\n/g, "\n").split("\n");
-	for (const line of lines) {
-		if (line.length === 0) {
+	const tokens = stdout.split("\0");
+	for (const token of tokens) {
+		if (token.length === 0) {
 			flush();
 			continue;
 		}
-		if (line.startsWith("worktree ")) {
+		if (token.startsWith("worktree ")) {
 			flush();
-			currentPath = line.slice("worktree ".length);
-		} else if (line.startsWith("HEAD ")) {
-			head = line.slice("HEAD ".length).trim() || null;
-		} else if (line.startsWith("branch ")) {
-			const ref = line.slice("branch ".length).trim();
+			currentPath = token.slice("worktree ".length);
+		} else if (token.startsWith("HEAD ")) {
+			head = token.slice("HEAD ".length).trim() || null;
+		} else if (token.startsWith("branch ")) {
+			const ref = token.slice("branch ".length).trim();
 			branch = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref || null;
-		} else if (line === "bare") {
+		} else if (token === "bare") {
 			bare = true;
+		} else if (token === "locked") {
+			locked = true;
+		} else if (token.startsWith("locked ")) {
+			locked = true;
+			const reason = sanitizeSingleLine(token.slice("locked ".length), 80);
+			if (reason) lockReason = reason;
 		}
 	}
 	flush();
@@ -495,15 +958,33 @@ function isPathInsideOrEqual(parentDir: string, candidatePath: string): boolean 
 	);
 }
 
-function parsePorcelainStatusCounts(stdout: string): { readonly modifiedCount: number; readonly untrackedCount: number } {
+/** Parses `git status --porcelain=v1 -z -uall --ignore-submodules=none --ignored=matching` output. */
+export function parsePorcelainStatusZ(stdout: string): {
+	readonly modifiedCount: number;
+	readonly untrackedCount: number;
+	readonly ignoredCount: number;
+} {
 	let modifiedCount = 0;
 	let untrackedCount = 0;
-	for (const line of stdout.replace(/\r\n/g, "\n").split("\n")) {
-		if (line.length < 2) continue;
-		if (line.startsWith("??")) untrackedCount++;
-		else modifiedCount++;
+	let ignoredCount = 0;
+	const tokens = stdout.split("\0");
+	for (let i = 0; i < tokens.length; i++) {
+		const rec = tokens[i]!;
+		if (rec.length < 3) continue;
+		const xy = rec.slice(0, 2);
+		if (xy === "??") {
+			untrackedCount++;
+		} else if (xy === "!!") {
+			ignoredCount++;
+		} else {
+			modifiedCount++;
+			// Rename/copy records in -z porcelain format are followed by an extra NUL-delimited source path.
+			if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") {
+				i++;
+			}
+		}
 	}
-	return { modifiedCount, untrackedCount };
+	return { modifiedCount, untrackedCount, ignoredCount };
 }
 
 function findActivePanesForWorktree(
@@ -513,11 +994,11 @@ function findActivePanesForWorktree(
 	const active: Array<{ readonly blockId: string; readonly label: string }> = [];
 	for (const pane of trackedPanes) {
 		if (pane.host !== undefined || pane.state !== "running") continue;
-		const paneWtPath = pane.worktree?.path ? canonicalPath(pane.worktree.path) : undefined;
-		const paneCwd = pane.cwd ? canonicalPath(pane.cwd) : undefined;
+		const paneWtPath = pane.worktree?.path ? tryRealpath(pane.worktree.path) : null;
+		const paneCwd = pane.cwd ? tryRealpath(pane.cwd) : null;
 		const matches =
-			(paneWtPath !== undefined && paneWtPath === wtCanonicalPath) ||
-			(paneCwd !== undefined && isPathInsideOrEqual(wtCanonicalPath, paneCwd));
+			(paneWtPath !== null && paneWtPath === wtCanonicalPath) ||
+			(paneCwd !== null && isPathInsideOrEqual(wtCanonicalPath, paneCwd));
 		if (matches) {
 			active.push({ blockId: pane.blockId, label: pane.label });
 		}
@@ -525,9 +1006,190 @@ function findActivePanesForWorktree(
 	return active;
 }
 
+async function detectPopulatedSubmodules(
+	git: GitProcessPort,
+	wtPath: string,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	// `git ls-files --stage` lists gitlink entries with mode 160000; check if any submodule dir is populated.
+	const staged = await git.exec(["ls-files", "--stage", "-z"], wtPath, DEFAULT_GIT_TIMEOUT_MS, signal);
+	if (!staged.ok) return false;
+	for (const rec of staged.stdout.split("\0")) {
+		if (!rec.startsWith("160000 ")) continue;
+		const tabIdx = rec.indexOf("\t");
+		if (tabIdx < 0) continue;
+		const subRel = rec.slice(tabIdx + 1);
+		if (!subRel) continue;
+		const subPath = path.join(wtPath, subRel);
+		try {
+			const entries = fs.readdirSync(subPath);
+			if (entries.length > 0) return true;
+		} catch {
+			// Submodule directory missing or unreadable.
+		}
+	}
+	return false;
+}
+
+async function resolveBaselineHeadCommit(
+	git: GitProcessPort,
+	cwd: string,
+	repoRoot: string,
+	signal?: AbortSignal,
+): Promise<string | null> {
+	const fromCwd = await git.exec(["rev-parse", "--verify", "HEAD^{commit}"], cwd, DEFAULT_GIT_TIMEOUT_MS, signal);
+	if (fromCwd.ok) {
+		const sha = stripTrailingLineBreak(fromCwd.stdout).trim();
+		if (/^[0-9a-f]{40,64}$/i.test(sha)) return sha;
+	}
+	if (cwd !== repoRoot) {
+		const fromRoot = await git.exec(
+			["rev-parse", "--verify", "HEAD^{commit}"],
+			repoRoot,
+			DEFAULT_GIT_TIMEOUT_MS,
+			signal,
+		);
+		if (fromRoot.ok) {
+			const sha = stripTrailingLineBreak(fromRoot.stdout).trim();
+			if (/^[0-9a-f]{40,64}$/i.test(sha)) return sha;
+		}
+	}
+	return null;
+}
+
+async function probeSingleManagedWorktree(
+	git: GitProcessPort,
+	entry: PorcelainWorktreeEntry,
+	repoRoot: string,
+	managedRootReal: string,
+	baselineHead: string | null,
+	callerCwdReal: string | null,
+	trackedPanes: readonly PaneEntry[],
+	signal?: AbortSignal,
+): Promise<ManagedWorktreeStatus | null> {
+	// Reject symlinked worktree paths and require strict direct-child canonical containment.
+	try {
+		const st = fs.lstatSync(entry.path);
+		if (st.isSymbolicLink() || !st.isDirectory()) return null;
+	} catch {
+		return null;
+	}
+	const wtPath = tryRealpath(entry.path);
+	if (!wtPath || !isDirectManagedChild(managedRootReal, wtPath)) return null;
+
+	const dirName = path.basename(wtPath);
+	const slug =
+		entry.branch && entry.branch.startsWith(WORKTREE_BRANCH_PREFIX)
+			? entry.branch.slice(WORKTREE_BRANCH_PREFIX.length)
+			: dirName;
+	const activePanes = findActivePanesForWorktree(wtPath, trackedPanes);
+	const protectedReasons: string[] = [];
+
+	if (callerCwdReal !== null && isPathInsideOrEqual(wtPath, callerCwdReal)) {
+		protectedReasons.push("current working directory");
+	}
+	if (activePanes.length > 0) {
+		const labels = activePanes
+			.map((p) => sanitizeSingleLine(p.label, 32) || "pane")
+			.join(", ");
+		protectedReasons.push(`active ${activePanes.length === 1 ? "pane" : "panes"} (${labels})`);
+	}
+	const foreignPid = readForeignActiveLeasePid(managedRootReal, dirName);
+	if (foreignPid !== null) {
+		protectedReasons.push(`active in another OMP session (pid ${foreignPid})`);
+	}
+	if (entry.locked) {
+		protectedReasons.push(entry.lockReason ? `locked (${entry.lockReason})` : "locked");
+	}
+	if (!entry.branch || !entry.branch.startsWith(WORKTREE_BRANCH_PREFIX)) {
+		protectedReasons.push(entry.branch ? `non-managed branch (${sanitizeSingleLine(entry.branch, 48)})` : "detached HEAD");
+	}
+
+	let modifiedCount = 0;
+	let untrackedCount = 0;
+	let ignoredCount = 0;
+	let statusError: string | undefined;
+
+	const statusRes = await git.exec(
+		["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none", "--ignored=matching"],
+		wtPath,
+		DEFAULT_GIT_TIMEOUT_MS,
+		signal,
+	);
+	if (!statusRes.ok) {
+		statusError = statusRes.error;
+		protectedReasons.push("status check failed");
+	} else {
+		const counts = parsePorcelainStatusZ(statusRes.stdout);
+		modifiedCount = counts.modifiedCount;
+		untrackedCount = counts.untrackedCount;
+		ignoredCount = counts.ignoredCount;
+		const dirtyParts: string[] = [];
+		if (modifiedCount > 0) dirtyParts.push(`${modifiedCount} modified`);
+		if (untrackedCount > 0) dirtyParts.push(`${untrackedCount} untracked`);
+		if (dirtyParts.length > 0) {
+			protectedReasons.push(`uncommitted changes (${dirtyParts.join(", ")})`);
+		}
+		if (ignoredCount > 0) {
+			protectedReasons.push(`${ignoredCount} ignored ${ignoredCount === 1 ? "file" : "files"}`);
+		}
+	}
+
+	const hasSubmodules = await detectPopulatedSubmodules(git, wtPath, signal);
+	if (hasSubmodules) {
+		protectedReasons.push("contains populated submodule(s)");
+	}
+
+	let unmergedCommits: number | null = null;
+	if (baselineHead && entry.head && /^[0-9a-f]{40,64}$/i.test(entry.head)) {
+		const aheadRes = await git.exec(
+			["rev-list", "--count", `${baselineHead}..${entry.head}`],
+			repoRoot,
+			DEFAULT_GIT_TIMEOUT_MS,
+			signal,
+		);
+		if (aheadRes.ok) {
+			const parsed = Number.parseInt(aheadRes.stdout.trim(), 10);
+			if (Number.isSafeInteger(parsed) && parsed >= 0) {
+				unmergedCommits = parsed;
+				if (parsed > 0) {
+					protectedReasons.push(`${parsed} unmerged ${parsed === 1 ? "commit" : "commits"}`);
+				}
+			} else {
+				protectedReasons.push("unverified merge status");
+			}
+		} else {
+			protectedReasons.push("unverified merge status");
+		}
+	} else {
+		protectedReasons.push("unverified merge status");
+	}
+
+	return {
+		slug,
+		path: wtPath,
+		branch: entry.branch,
+		headCommit: entry.head,
+		repoRoot,
+		locked: entry.locked,
+		...(entry.lockReason !== undefined ? { lockReason: entry.lockReason } : {}),
+		modifiedCount,
+		untrackedCount,
+		ignoredCount,
+		hasSubmodules,
+		unmergedCommits,
+		activePanes,
+		...(statusError ? { statusError } : {}),
+		protectedReasons,
+		safeToRemove: protectedReasons.length === 0,
+	};
+}
+
 export interface ListManagedWorktreesOptions extends ManagedWorktreePaths {
 	readonly cwd: string;
 	readonly trackedPanes?: readonly PaneEntry[];
+	/** Live callback preferred over a static `trackedPanes` snapshot so pre-removal rechecks stay fresh. */
+	readonly getTrackedPanes?: () => readonly PaneEntry[];
 	readonly signal?: AbortSignal;
 }
 
@@ -540,9 +1202,16 @@ export async function listManagedWorktrees(
 	const repo = await resolveGitRepoRoot(git, options.cwd, options.signal);
 	if (!repo.ok) return repo;
 
-	const managedRoot = canonicalPath(resolveManagedWorktreesRoot(repo.repoRoot, options));
+	const managedRoot = resolveManagedWorktreesRoot(repo.repoRoot, options);
+	const rootCheck = validateManagedRootReadOnly(managedRoot, options);
+	if (!rootCheck.ok) return rootCheck;
+	if (!rootCheck.exists) {
+		return { ok: true, repoRoot: repo.repoRoot, managedRoot, worktrees: [], warnings: [] };
+	}
+	const rootIdentity = rootCheck.identity;
+
 	const listed = await git.exec(
-		["worktree", "list", "--porcelain"],
+		["worktree", "list", "--porcelain", "-z"],
 		repo.repoRoot,
 		DEFAULT_GIT_TIMEOUT_MS,
 		options.signal,
@@ -555,112 +1224,37 @@ export async function listManagedWorktrees(
 		};
 	}
 
-	const rawEntries = parseWorktreeListPorcelain(listed.stdout);
-	const managedEntries = rawEntries.filter((entry) => {
-		if (entry.bare) return false;
-		const wtCanon = canonicalPath(entry.path);
-		return isDirectManagedChild(managedRoot, wtCanon);
-	});
+	const baselineHead = await resolveBaselineHeadCommit(git, options.cwd, repo.repoRoot, options.signal);
+	if (options.signal?.aborted) return { ok: false, error: "aborted" };
 
-	const trackedPanes = options.trackedPanes ?? [];
-	const warnings: string[] = [];
+	const callerCwdReal = tryRealpath(options.cwd);
+	const rawEntries = parseWorktreeListPorcelainZ(listed.stdout).filter((e) => !e.bare);
+	const trackedPanes = options.getTrackedPanes?.() ?? options.trackedPanes ?? [];
 
 	const probed = await mapBounded(
-		managedEntries,
+		rawEntries,
 		REX_PROBE_CONCURRENCY,
-		async (entry): Promise<ManagedWorktreeStatus> => {
-			const wtPath = canonicalPath(entry.path);
-			const dirName = path.basename(wtPath);
-			const slug =
-				entry.branch && entry.branch.startsWith(WORKTREE_BRANCH_PREFIX)
-					? entry.branch.slice(WORKTREE_BRANCH_PREFIX.length)
-					: dirName;
-			const activePanes = findActivePanesForWorktree(wtPath, trackedPanes);
-			const protectedReasons: string[] = [];
-
-			if (activePanes.length > 0) {
-				const labels = activePanes
-					.map((p) => sanitizeSingleLine(p.label, 32) || "pane")
-					.join(", ");
-				protectedReasons.push(
-					`active ${activePanes.length === 1 ? "pane" : "panes"} (${labels})`,
-				);
-			}
-
-			let modifiedCount = 0;
-			let untrackedCount = 0;
-			let statusError: string | undefined;
-
-			const statusRes = await git.exec(
-				["status", "--porcelain"],
-				wtPath,
-				DEFAULT_GIT_TIMEOUT_MS,
+		async (entry) =>
+			probeSingleManagedWorktree(
+				git,
+				entry,
+				repo.repoRoot,
+				rootIdentity.realPath,
+				baselineHead,
+				callerCwdReal,
+				trackedPanes,
 				options.signal,
-			);
-			if (!statusRes.ok) {
-				statusError = statusRes.error;
-				protectedReasons.push("status check failed");
-			} else {
-				const counts = parsePorcelainStatusCounts(statusRes.stdout);
-				modifiedCount = counts.modifiedCount;
-				untrackedCount = counts.untrackedCount;
-				const dirtyTotal = modifiedCount + untrackedCount;
-				if (dirtyTotal > 0) {
-					const parts: string[] = [];
-					if (modifiedCount > 0) parts.push(`${modifiedCount} modified`);
-					if (untrackedCount > 0) parts.push(`${untrackedCount} untracked`);
-					protectedReasons.push(`uncommitted changes (${parts.join(", ")})`);
-				}
-			}
-
-			let unmergedCommits: number | null = null;
-			if (entry.head && /^[0-9a-f]{40,64}$/i.test(entry.head)) {
-				const aheadRes = await git.exec(
-					["rev-list", "--count", `HEAD..${entry.head}`],
-					repo.repoRoot,
-					DEFAULT_GIT_TIMEOUT_MS,
-					options.signal,
-				);
-				if (aheadRes.ok) {
-					const parsed = Number.parseInt(aheadRes.stdout.trim(), 10);
-					if (Number.isSafeInteger(parsed) && parsed >= 0) {
-						unmergedCommits = parsed;
-						if (parsed > 0) {
-							protectedReasons.push(
-								`${parsed} unmerged ${parsed === 1 ? "commit" : "commits"}`,
-							);
-						}
-					} else {
-						protectedReasons.push("unverified merge status");
-					}
-				} else {
-					protectedReasons.push("unverified merge status");
-				}
-			} else {
-				protectedReasons.push("unverified merge status");
-			}
-
-			return {
-				slug,
-				path: wtPath,
-				branch: entry.branch,
-				headCommit: entry.head,
-				repoRoot: repo.repoRoot,
-				modifiedCount,
-				untrackedCount,
-				unmergedCommits,
-				activePanes,
-				...(statusError ? { statusError } : {}),
-				protectedReasons,
-				safeToRemove: protectedReasons.length === 0,
-			};
-		},
+			),
 		() => Boolean(options.signal?.aborted),
 	);
 
 	if (options.signal?.aborted) return { ok: false, error: "aborted" };
 
-	const worktrees = probed.filter((w): w is ManagedWorktreeStatus => w !== undefined);
+	const rootAfterErr = verifyManagedRootIdentity(managedRoot, rootIdentity, options);
+	if (rootAfterErr) return { ok: false, error: rootAfterErr };
+
+	const worktrees = probed.filter((w): w is ManagedWorktreeStatus => w !== null && w !== undefined);
+	const warnings: string[] = [];
 	for (const wt of worktrees) {
 		if (wt.statusError) {
 			warnings.push(`Could not inspect status of ${wt.slug}: ${wt.statusError}`);
@@ -670,13 +1264,14 @@ export async function listManagedWorktrees(
 	return {
 		ok: true,
 		repoRoot: repo.repoRoot,
-		managedRoot,
+		managedRoot: rootIdentity.realPath,
 		worktrees,
 		warnings,
 	};
 }
 
-function resolveManagedWorktreeTarget(
+/** Exact canonical match only (slug or full `omp-rex/<slug>` branch); never fuzzy prefix or basename fallback. */
+function resolveExactManagedWorktreeTarget(
 	worktrees: readonly ManagedWorktreeStatus[],
 	rawTarget: string,
 ):
@@ -684,47 +1279,83 @@ function resolveManagedWorktreeTarget(
 	| { readonly ok: false; readonly error: string } {
 	const trimmed = rawTarget.trim();
 	if (!trimmed) return { ok: false, error: "Specify a worktree name or branch." };
-	const lower = trimmed.toLowerCase();
-	const exact = worktrees.filter(
-		(wt) =>
-			wt.slug.toLowerCase() === lower ||
-			(wt.branch !== null && wt.branch.toLowerCase() === lower) ||
-			path.basename(wt.path).toLowerCase() === lower,
+	const matches = worktrees.filter(
+		(wt) => wt.slug === trimmed || (wt.branch !== null && wt.branch === trimmed),
 	);
-	if (exact.length === 1) return { ok: true, worktree: exact[0]! };
-	if (exact.length > 1) {
+	if (matches.length === 1) return { ok: true, worktree: matches[0]! };
+	if (matches.length > 1) {
 		return {
 			ok: false,
-			error: `Worktree target "${sanitizeSingleLine(trimmed, 48)}" is ambiguous.`,
-		};
-	}
-	const prefix = worktrees.filter(
-		(wt) =>
-			wt.slug.toLowerCase().startsWith(lower) ||
-			(wt.branch !== null && wt.branch.toLowerCase().startsWith(lower)),
-	);
-	if (prefix.length === 1) return { ok: true, worktree: prefix[0]! };
-	if (prefix.length > 1) {
-		const names = prefix.map((w) => w.slug).join(", ");
-		return {
-			ok: false,
-			error: `Worktree target "${sanitizeSingleLine(trimmed, 48)}" is ambiguous (${names}).`,
+			error: `Worktree target "${sanitizeSingleLine(trimmed, 48)}" matched multiple managed worktrees.`,
 		};
 	}
 	return {
 		ok: false,
-		error: `No managed worktree matching "${sanitizeSingleLine(trimmed, 48)}". Run /rex worktrees to list managed worktrees.`,
+		error: `No managed worktree with exact name "${sanitizeSingleLine(trimmed, 48)}". Run /rex worktrees to list exact names.`,
 	};
+}
+
+async function revalidateManagedWorktreeNow(
+	git: GitProcessPort,
+	repoRoot: string,
+	managedRoot: string,
+	rootIdentity: DirIdentity,
+	wtPath: string,
+	options: ListManagedWorktreesOptions,
+): Promise<{ readonly ok: true; readonly worktree: ManagedWorktreeStatus } | { readonly ok: false; readonly error: string }> {
+	const rootErr = verifyManagedRootIdentity(managedRoot, rootIdentity, options);
+	if (rootErr) return { ok: false, error: rootErr };
+
+	const listed = await git.exec(
+		["worktree", "list", "--porcelain", "-z"],
+		repoRoot,
+		DEFAULT_GIT_TIMEOUT_MS,
+		options.signal,
+	);
+	if (!listed.ok) {
+		return { ok: false, error: listed.error === "aborted" ? "aborted" : `Failed to revalidate worktree: ${listed.error}` };
+	}
+	const rawEntry = parseWorktreeListPorcelainZ(listed.stdout).find((e) => {
+		if (e.bare) return false;
+		const rp = tryRealpath(e.path);
+		return rp !== null && rp === wtPath;
+	});
+	if (!rawEntry) {
+		return { ok: false, error: "Worktree no longer exists or changed path before removal." };
+	}
+	const baselineHead = await resolveBaselineHeadCommit(git, options.cwd, repoRoot, options.signal);
+	if (options.signal?.aborted) return { ok: false, error: "aborted" };
+	const callerCwdReal = tryRealpath(options.cwd);
+	const livePanes = options.getTrackedPanes?.() ?? options.trackedPanes ?? [];
+	const fresh = await probeSingleManagedWorktree(
+		git,
+		rawEntry,
+		repoRoot,
+		rootIdentity.realPath,
+		baselineHead,
+		callerCwdReal,
+		livePanes,
+		options.signal,
+	);
+	if (!fresh) {
+		return { ok: false, error: "Worktree failed managed-root ownership revalidation." };
+	}
+	return { ok: true, worktree: fresh };
 }
 
 export interface RemoveManagedWorktreeOptions extends ListManagedWorktreesOptions {
 	readonly target: string;
 	readonly force?: boolean;
+	/** Optional expected identity (e.g. from interactive overlay) to prevent acting on a changed/recreated target. */
+	readonly expectedPath?: string;
+	readonly expectedBranch?: string | null;
+	readonly expectedHead?: string | null;
 }
 
 /**
  * Safely removes a single `omp-rex`-managed worktree and deletes its `omp-rex/*` branch.
- * Refuses protected worktrees (active pane, uncommitted changes, unmerged commits) unless `force: true`.
+ * Requires exact canonical target name, revalidates ownership/HEAD/branch/status right before removal,
+ * and refuses protected worktrees unless `force: true`.
  */
 export async function removeManagedWorktree(
 	git: GitProcessPort,
@@ -732,9 +1363,45 @@ export async function removeManagedWorktree(
 ): Promise<RemoveManagedWorktreeResult> {
 	const listed = await listManagedWorktrees(git, options);
 	if (!listed.ok) return listed;
-	const matched = resolveManagedWorktreeTarget(listed.worktrees, options.target);
+	const matched = resolveExactManagedWorktreeTarget(listed.worktrees, options.target);
 	if (!matched.ok) return matched;
-	const wt = matched.worktree;
+	const initial = matched.worktree;
+
+	if (options.expectedPath !== undefined && initial.path !== options.expectedPath) {
+		return { ok: false, error: `Worktree "${initial.slug}" path changed since selection; refresh and retry.` };
+	}
+	if (options.expectedBranch !== undefined && initial.branch !== options.expectedBranch) {
+		return { ok: false, error: `Worktree "${initial.slug}" branch changed since selection; refresh and retry.` };
+	}
+	if (options.expectedHead !== undefined && initial.headCommit !== options.expectedHead) {
+		return { ok: false, error: `Worktree "${initial.slug}" HEAD changed since selection; refresh and retry.` };
+	}
+
+	const managedRoot = resolveManagedWorktreesRoot(listed.repoRoot, options);
+	const rootCheck = validateManagedRootReadOnly(managedRoot, options);
+	if (!rootCheck.ok) return rootCheck;
+	if (!rootCheck.exists) {
+		return { ok: false, error: "Managed worktrees directory no longer exists." };
+	}
+
+	// Revalidate exact path, branch, HEAD, lock, status, activity, and merge status immediately before mutation.
+	const freshRes = await revalidateManagedWorktreeNow(
+		git,
+		listed.repoRoot,
+		managedRoot,
+		rootCheck.identity,
+		initial.path,
+		options,
+	);
+	if (!freshRes.ok) return freshRes;
+	const wt = freshRes.worktree;
+
+	if (wt.branch !== initial.branch || wt.headCommit !== initial.headCommit) {
+		return {
+			ok: false,
+			error: `Worktree "${wt.slug}" changed branch or HEAD during inspection; aborting removal.`,
+		};
+	}
 
 	if (!wt.safeToRemove && options.force !== true) {
 		return {
@@ -743,20 +1410,27 @@ export async function removeManagedWorktree(
 			error: `Refusing to remove protected worktree "${wt.slug}" (${wt.protectedReasons.join("; ")}). Re-run with --force to discard uncommitted/unmerged changes.`,
 		};
 	}
-
-	// Re-verify strict direct-child ownership under managedRoot right before deletion.
-	const managedRoot = canonicalPath(listed.managedRoot);
-	const wtPath = canonicalPath(wt.path);
-	if (!isDirectManagedChild(managedRoot, wtPath)) {
+	// Even with --force, refuse removing the caller's own current working directory or a locked worktree
+	// (Git itself refuses single --force on locked worktrees without double --force).
+	const callerCwdReal = tryRealpath(options.cwd);
+	if (callerCwdReal !== null && isPathInsideOrEqual(wt.path, callerCwdReal)) {
 		return {
 			ok: false,
-			error: `Refusing to remove worktree outside omp-rex managed root: ${sanitizeSingleLine(wt.path, 120)}`,
+			protected: true,
+			error: `Refusing to remove worktree "${wt.slug}" because it contains the current working directory.`,
+		};
+	}
+	if (wt.locked) {
+		return {
+			ok: false,
+			protected: true,
+			error: `Worktree "${wt.slug}" is locked${wt.lockReason ? ` (${wt.lockReason})` : ""}; unlock it with \`git worktree unlock\` before removing.`,
 		};
 	}
 
 	const removeArgs = options.force
-		? ["worktree", "remove", "--force", "--", wtPath]
-		: ["worktree", "remove", "--", wtPath];
+		? ["worktree", "remove", "--force", "--", wt.path]
+		: ["worktree", "remove", "--", wt.path];
 	const removed = await git.exec(removeArgs, listed.repoRoot, DEFAULT_GIT_TIMEOUT_MS, options.signal);
 	if (!removed.ok) {
 		return {
@@ -768,20 +1442,33 @@ export async function removeManagedWorktree(
 		};
 	}
 
+	removeWorktreeLease(rootCheck.identity.realPath, path.basename(wt.path));
+
 	let branchDeleted = false;
 	let warning: string | undefined;
-	if (wt.branch && wt.branch.startsWith(WORKTREE_BRANCH_PREFIX)) {
-		const branchFlag = options.force ? "-D" : "-d";
-		const deleted = await git.exec(
-			["branch", branchFlag, "--", wt.branch],
+	if (wt.branch && wt.branch.startsWith(WORKTREE_BRANCH_PREFIX) && wt.headCommit) {
+		// Verify the branch ref still points to the exact commit we just removed before deleting it.
+		const refNow = await git.exec(
+			["rev-parse", "--verify", "--end-of-options", `refs/heads/${wt.branch}`],
 			listed.repoRoot,
 			DEFAULT_GIT_TIMEOUT_MS,
 			options.signal,
 		);
-		if (deleted.ok) {
-			branchDeleted = true;
+		if (refNow.ok && stripTrailingLineBreak(refNow.stdout).trim() === wt.headCommit) {
+			const branchFlag = options.force ? "-D" : "-d";
+			const deleted = await git.exec(
+				["branch", branchFlag, "--", wt.branch],
+				listed.repoRoot,
+				DEFAULT_GIT_TIMEOUT_MS,
+				options.signal,
+			);
+			if (deleted.ok) {
+				branchDeleted = true;
+			} else {
+				warning = `Worktree removed, but branch "${wt.branch}" was kept: ${deleted.error}`;
+			}
 		} else {
-			warning = `Worktree removed, but branch "${wt.branch}" was kept: ${deleted.error}`;
+			warning = `Worktree removed, but branch "${wt.branch}" moved concurrently and was kept.`;
 		}
 	}
 
@@ -794,8 +1481,9 @@ export async function removeManagedWorktree(
 }
 
 /**
- * Removes ONLY clean, merged, inactive `omp-rex`-managed worktrees and runs `git worktree prune`.
- * Never deletes dirty, unmerged, or active-pane worktrees.
+ * Removes ONLY individually revalidated clean, merged, unlocked, inactive `omp-rex`-managed worktrees.
+ * Never runs repository-wide `git worktree prune` and never deletes dirty, ignored-file, submodule,
+ * unmerged, locked, or active-pane worktrees.
  */
 export async function pruneManagedWorktrees(
 	git: GitProcessPort,
@@ -804,24 +1492,51 @@ export async function pruneManagedWorktrees(
 	const listed = await listManagedWorktrees(git, options);
 	if (!listed.ok) return listed;
 
+	const managedRoot = resolveManagedWorktreesRoot(listed.repoRoot, options);
+	const rootCheck = validateManagedRootReadOnly(managedRoot, options);
+	if (!rootCheck.ok) return rootCheck;
+	if (!rootCheck.exists) {
+		return {
+			ok: true,
+			repoRoot: listed.repoRoot,
+			removed: [],
+			skippedProtected: [],
+			warnings: [...listed.warnings],
+		};
+	}
+
 	const removed: ManagedWorktreeStatus[] = [];
 	const skippedProtected: ManagedWorktreeStatus[] = [];
 	const warnings: string[] = [...listed.warnings];
-	const managedRoot = canonicalPath(listed.managedRoot);
 
-	for (const wt of listed.worktrees) {
+	for (const candidate of listed.worktrees) {
 		if (options.signal?.aborted) return { ok: false, error: "aborted" };
-		if (!wt.safeToRemove) {
+		if (!candidate.safeToRemove) {
+			skippedProtected.push(candidate);
+			continue;
+		}
+		// Revalidate every candidate right before mutation so concurrent edits/commits/panes are never lost.
+		const freshRes = await revalidateManagedWorktreeNow(
+			git,
+			listed.repoRoot,
+			managedRoot,
+			rootCheck.identity,
+			candidate.path,
+			options,
+		);
+		if (!freshRes.ok) {
+			if (freshRes.error === "aborted") return { ok: false, error: "aborted" };
+			warnings.push(`Skipped ${candidate.slug}: ${freshRes.error}`);
+			continue;
+		}
+		const wt = freshRes.worktree;
+		if (!wt.safeToRemove || wt.branch !== candidate.branch || wt.headCommit !== candidate.headCommit) {
 			skippedProtected.push(wt);
 			continue;
 		}
-		const wtPath = canonicalPath(wt.path);
-		if (!isDirectManagedChild(managedRoot, wtPath)) {
-			warnings.push(`Skipped worktree outside managed root: ${wt.slug}`);
-			continue;
-		}
+
 		const rmRes = await git.exec(
-			["worktree", "remove", "--", wtPath],
+			["worktree", "remove", "--", wt.path],
 			listed.repoRoot,
 			DEFAULT_GIT_TIMEOUT_MS,
 			options.signal,
@@ -831,23 +1546,28 @@ export async function pruneManagedWorktrees(
 			warnings.push(`Failed to remove ${wt.slug}: ${rmRes.error}`);
 			continue;
 		}
+		removeWorktreeLease(rootCheck.identity.realPath, path.basename(wt.path));
 		removed.push(wt);
-		if (wt.branch && wt.branch.startsWith(WORKTREE_BRANCH_PREFIX)) {
-			const brRes = await git.exec(
-				["branch", "-d", "--", wt.branch],
+
+		if (wt.branch && wt.branch.startsWith(WORKTREE_BRANCH_PREFIX) && wt.headCommit) {
+			const refNow = await git.exec(
+				["rev-parse", "--verify", "--end-of-options", `refs/heads/${wt.branch}`],
 				listed.repoRoot,
 				DEFAULT_GIT_TIMEOUT_MS,
 				options.signal,
 			);
-			if (!brRes.ok && brRes.error !== "aborted") {
-				warnings.push(`Removed worktree ${wt.slug}, but kept branch "${wt.branch}": ${brRes.error}`);
+			if (refNow.ok && stripTrailingLineBreak(refNow.stdout).trim() === wt.headCommit) {
+				const brRes = await git.exec(
+					["branch", "-d", "--", wt.branch],
+					listed.repoRoot,
+					DEFAULT_GIT_TIMEOUT_MS,
+					options.signal,
+				);
+				if (!brRes.ok && brRes.error !== "aborted") {
+					warnings.push(`Removed worktree ${wt.slug}, but kept branch "${wt.branch}": ${brRes.error}`);
+				}
 			}
 		}
-	}
-
-	const pruned = await git.exec(["worktree", "prune"], listed.repoRoot, DEFAULT_GIT_TIMEOUT_MS, options.signal);
-	if (!pruned.ok && pruned.error !== "aborted") {
-		warnings.push(`git worktree prune warning: ${pruned.error}`);
 	}
 
 	return {

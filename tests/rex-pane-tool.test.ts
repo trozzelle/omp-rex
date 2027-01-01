@@ -5821,6 +5821,50 @@ describe("rex_pane Phase 7 terminal safety and introspection (send guard, inspec
 				encoding: "utf8",
 			});
 			expect(wtList).not.toContain("rollback-me");
+
+			// Ambiguous spawn outcome (e.g. invalid_rex_json after pane may have started) retains worktree instead of rolling back
+			const ambiguousProc = createMemoryRexProcessAdapter({
+				exec: (_bin, args) => {
+					if (args[0] === "split") {
+						return { ok: true, stdout: "not-json" };
+					}
+					return { ok: true, stdout: "" };
+				},
+			});
+			const ambiguousTool = createRexPaneTool({
+				rex: createRexClient({ processPort: ambiguousProc }),
+				registry,
+				config: DEFAULT_CONFIG,
+				rexBlock: "block:self",
+				subscribeBlockEvents: noEventTap,
+				recordProbedStatus: noProbeSink,
+				env: {},
+				git: createDefaultGitProcessPort(),
+				homeDir,
+				resolveSessionId: async () => "session:s1",
+				onRegistryChanged: () => {},
+			});
+			const ambiguousRes = await ambiguousTool.execute(
+				"wt-amb",
+				{ action: "worker", prompt: "Ambiguous spawn", worktree: "keep-on-ambiguous" },
+				undefined,
+				undefined,
+				{ cwd: repoRoot },
+			);
+			expect(ambiguousRes.isError).toBe(true);
+			expect(ambiguousRes.content[0]!.text).toContain("Retained worktree");
+			expect(ambiguousRes.content[0]!.text).toContain("omp-rex/keep-on-ambiguous");
+			expect(ambiguousRes.content[0]!.text).toContain("ambiguous");
+			const keptBranches = execFileSync("git", ["branch", "--list", "omp-rex/keep-on-ambiguous"], {
+				cwd: repoRoot,
+				encoding: "utf8",
+			}).trim();
+			expect(keptBranches).toContain("omp-rex/keep-on-ambiguous");
+			const keptWtList = execFileSync("git", ["worktree", "list", "--porcelain"], {
+				cwd: repoRoot,
+				encoding: "utf8",
+			});
+			expect(keptWtList).toContain("keep-on-ambiguous");
 		});
 
 		test("returns error without spawning when worktree creation fails or signal aborts before spawn", async () => {

@@ -1,3 +1,4 @@
+import path from "node:path";
 import { isValidPaneSpawnPlacement, type PaneSpawnPlacement } from "./config.ts";
 import {
 	REX_TERMINAL_CREATOR,
@@ -1020,25 +1021,30 @@ function parsePersistedWorktree(raw: unknown): PaneWorktreeInfo | undefined {
 	if (!rec) return undefined;
 	if (
 		typeof rec.path !== "string" ||
-		rec.path.length === 0 ||
+		rec.path.trim().length === 0 ||
 		rec.path.length > MAX_TERMINAL_PWD_CHARS ||
-		PWD_CONTROL_CHARS_RE.test(rec.path)
+		PWD_CONTROL_CHARS_RE.test(rec.path) ||
+		!path.isAbsolute(rec.path)
 	) {
 		return undefined;
 	}
 	if (
 		typeof rec.branch !== "string" ||
-		rec.branch.length === 0 ||
+		!rec.branch.startsWith("omp-rex/") ||
+		rec.branch.length <= "omp-rex/".length ||
 		rec.branch.length > 128 ||
+		/\s/.test(rec.branch) ||
+		rec.branch.includes("..") ||
 		PWD_CONTROL_CHARS_RE.test(rec.branch)
 	) {
 		return undefined;
 	}
 	if (
 		typeof rec.repoRoot !== "string" ||
-		rec.repoRoot.length === 0 ||
+		rec.repoRoot.trim().length === 0 ||
 		rec.repoRoot.length > MAX_TERMINAL_PWD_CHARS ||
-		PWD_CONTROL_CHARS_RE.test(rec.repoRoot)
+		PWD_CONTROL_CHARS_RE.test(rec.repoRoot) ||
+		!path.isAbsolute(rec.repoRoot)
 	) {
 		return undefined;
 	}
@@ -1057,7 +1063,7 @@ function parsePersistedPaneItem(raw: unknown): PersistedPaneItemV1 | null {
 			? rec.placement
 			: "existing";
 	const worktree =
-		location.host === undefined && rec.role === "owned"
+		location.host === undefined && rec.role === "owned" && isValidWorkerMode(rec.workerMode)
 			? parsePersistedWorktree(rec.worktree)
 			: undefined;
 	return {

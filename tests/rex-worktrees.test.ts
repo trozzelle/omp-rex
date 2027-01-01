@@ -5,11 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { createPaneRegistry } from "../src/pane-registry.ts";
 import {
+	buildSafeGitEnv,
 	createDefaultGitProcessPort,
 	createWorkerWorktree,
+	encodeWorktreeDirName,
 	formatManagedWorktreesList,
 	listManagedWorktrees,
-	parseWorktreeListPorcelain,
+	parseWorktreeListPorcelainZ,
 	pruneManagedWorktrees,
 	removeManagedWorktree,
 	resolveManagedWorktreesRoot,
@@ -53,9 +55,17 @@ describe("rex-worktrees validation and parsing", () => {
 		expect(validateWorktreeName("omp-rex/feat/sub")).toEqual({
 			ok: true,
 			branch: "omp-rex/feat/sub",
-			dirName: "feat--sub",
+			dirName: "feat_s_sub",
 			slug: "feat/sub",
 		});
+		// Injective directory encoding: a/b, a--b, and a_s_b never alias
+		const encoded = new Set([
+			encodeWorktreeDirName("a/b"),
+			encodeWorktreeDirName("a--b"),
+			encodeWorktreeDirName("a_s_b"),
+			encodeWorktreeDirName("a__b"),
+		]);
+		expect(encoded.size).toBe(4);
 		for (const bad of [
 			"",
 			"   ",
@@ -74,44 +84,67 @@ describe("rex-worktrees validation and parsing", () => {
 		}
 	});
 
-	test("parses git worktree list --porcelain accurately", () => {
+	test("parses git worktree list --porcelain -z including spaces, newlines, and locked records", () => {
 		const raw = [
 			"worktree /repo/main",
 			"HEAD 1111111111111111111111111111111111111111",
 			"branch refs/heads/main",
 			"",
-			"worktree /managed/my worktree",
+			"worktree /managed/my\nworktree",
 			"HEAD 2222222222222222222222222222222222222222",
 			"branch refs/heads/omp-rex/task-1",
+			"locked pinned for debugging",
 			"",
 			"worktree /managed/detached",
 			"HEAD 3333333333333333333333333333333333333333",
 			"detached",
+			"locked",
 			"",
-		].join("\n");
-		expect(parseWorktreeListPorcelain(raw)).toEqual([
+		].join("\0");
+		expect(parseWorktreeListPorcelainZ(raw)).toEqual([
 			{
 				path: "/repo/main",
 				head: "1111111111111111111111111111111111111111",
 				branch: "main",
 				bare: false,
+				locked: false,
 			},
 			{
-				path: "/managed/my worktree",
+				path: "/managed/my\nworktree",
 				head: "2222222222222222222222222222222222222222",
 				branch: "omp-rex/task-1",
 				bare: false,
+				locked: true,
+				lockReason: "pinned for debugging",
 			},
 			{
 				path: "/managed/detached",
 				head: "3333333333333333333333333333333333333333",
 				branch: null,
 				bare: false,
+				locked: true,
 			},
 		]);
 	});
 
-	test("rejects symlinked managed worktree directories", async () => {
+	test("buildSafeGitEnv strips repo-local GIT_* overrides while preserving PATH/HOME", () => {
+		const safe = buildSafeGitEnv({
+			PATH: "/usr/bin",
+			HOME: "/home/u",
+			GIT_DIR: "/evil/.git",
+			GIT_WORK_TREE: "/evil",
+			GIT_INDEX_FILE: "/evil/index",
+			GIT_CONFIG_PARAMETERS: "'core.hooksPath=/evil'",
+		});
+		expect(safe.PATH).toBe("/usr/bin");
+		expect(safe.HOME).toBe("/home/u");
+		expect(safe.GIT_DIR).toBeUndefined();
+		expect(safe.GIT_WORK_TREE).toBeUndefined();
+		expect(safe.GIT_INDEX_FILE).toBeUndefined();
+		expect(safe.GIT_CONFIG_PARAMETERS).toBeUndefined();
+	});
+
+	test("rejects symlinked managed worktree directories on create, list, remove, prune, and rollback", async () => {
 		const repo = initGitRepo();
 		const homeDir = mkTmpDir("omp-rex-home-");
 		const target = mkTmpDir("omp-rex-outside-");
@@ -120,14 +153,39 @@ describe("rex-worktrees validation and parsing", () => {
 		fs.symlinkSync(target, path.join(agentDir, "worktrees"));
 
 		const git = createDefaultGitProcessPort();
-		const res = await createWorkerWorktree(git, {
+		const createRes = await createWorkerWorktree(git, {
 			sourceCwd: repo,
 			worktree: "evil",
 			homeDir,
 			env: {},
 		});
-		expect(res.ok).toBe(false);
-		if (!res.ok) expect(res.error).toContain("symlinked");
+		expect(createRes.ok).toBe(false);
+		if (!createRes.ok) expect(createRes.error).toContain("symlinked");
+
+		const listRes = await listManagedWorktrees(git, { cwd: repo, homeDir, env: {} });
+		expect(listRes.ok).toBe(false);
+		if (!listRes.ok) expect(listRes.error).toContain("symlinked");
+
+		const rmRes = await removeManagedWorktree(git, { cwd: repo, target: "evil", homeDir, env: {} });
+		expect(rmRes.ok).toBe(false);
+		if (!rmRes.ok) expect(rmRes.error).toContain("symlinked");
+
+		const pruneRes = await pruneManagedWorktrees(git, { cwd: repo, homeDir, env: {} });
+		expect(pruneRes.ok).toBe(false);
+		if (!pruneRes.ok) expect(pruneRes.error).toContain("symlinked");
+
+		const rbRes = await rollbackWorkerWorktree(
+			git,
+			{
+				path: path.join(target, "evil"),
+				branch: "omp-rex/evil",
+				repoRoot: repo,
+				baseCommit: "1111111111111111111111111111111111111111",
+			},
+			{ homeDir, env: {} },
+		);
+		expect(rbRes.ok).toBe(false);
+		if (!rbRes.ok) expect(rbRes.error).toContain("symlinked");
 	});
 });
 
@@ -308,5 +366,190 @@ describe("rex-worktrees real Git integration", () => {
 		};
 		const aborted = await listManagedWorktrees(mockGit, { cwd: nonGit, signal: controller.signal });
 		expect(aborted).toEqual({ ok: false, error: "aborted" });
+	});
+
+	test("protects ignored files, status.showUntrackedFiles=no, locked worktrees, caller CWD, foreign session leases, and preserves unmanaged disconnected worktrees on prune", async () => {
+		const repo = initGitRepo();
+		const homeDir = mkTmpDir("omp-rex-home-sec-");
+		const env: NodeJS.ProcessEnv = {};
+		const git = createDefaultGitProcessPort();
+
+		// Configure repo with status.showUntrackedFiles=no AND a hostile post-checkout hook (must be disabled)
+		execFileSync("git", ["config", "status.showUntrackedFiles", "no"], { cwd: repo, stdio: "ignore" });
+		const hooksDir = path.join(repo, ".evil-hooks");
+		const hookMarker = path.join(repo, "hook-ran.txt");
+		fs.mkdirSync(hooksDir, { recursive: true });
+		fs.writeFileSync(path.join(hooksDir, "post-checkout"), `#!/bin/sh\necho pwned > "${hookMarker}"\n`, {
+			mode: 0o755,
+		});
+		execFileSync("git", ["config", "core.hooksPath", hooksDir], { cwd: repo, stdio: "ignore" });
+		fs.writeFileSync(path.join(repo, ".gitignore"), ".env\n");
+		execFileSync("git", ["add", ".gitignore"], { cwd: repo, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "add gitignore"], { cwd: repo, stdio: "ignore" });
+
+		// Disconnected unmanaged worktree (directory deleted, Git metadata still registered): prune MUST NOT prune it
+		const disconnectedPath = path.join(mkTmpDir("omp-rex-disconn-"), "offline-drive");
+		execFileSync("git", ["-c", `core.hooksPath=${os.devNull}`, "worktree", "add", "-b", "offline-branch", disconnectedPath, "HEAD"], {
+			cwd: repo,
+			stdio: "ignore",
+		});
+		fs.rmSync(disconnectedPath, { recursive: true, force: true });
+		expect(fs.existsSync(hookMarker)).toBe(false);
+
+		// 1. Create worktree — hostile post-checkout hook MUST NOT run
+		const untrackedRes = await createWorkerWorktree(git, {
+			sourceCwd: repo,
+			worktree: "untracked-wt",
+			homeDir,
+			env,
+		});
+		expect(untrackedRes.ok).toBe(true);
+		expect(fs.existsSync(hookMarker)).toBe(false);
+		if (!untrackedRes.ok) return;
+		fs.writeFileSync(path.join(untrackedRes.worktree.path, "new-file.txt"), "secret\n");
+
+		// 2. Ignored file (.env) protects worktree
+		const ignoredRes = await createWorkerWorktree(git, {
+			sourceCwd: repo,
+			worktree: "ignored-wt",
+			homeDir,
+			env,
+		});
+		expect(ignoredRes.ok).toBe(true);
+		if (!ignoredRes.ok) return;
+		fs.writeFileSync(path.join(ignoredRes.worktree.path, ".env"), "API_KEY=123\n");
+
+		// 3. Locked worktree is protected (even against --force)
+		const lockedRes = await createWorkerWorktree(git, {
+			sourceCwd: repo,
+			worktree: "locked-wt",
+			homeDir,
+			env,
+		});
+		expect(lockedRes.ok).toBe(true);
+		if (!lockedRes.ok) return;
+		execFileSync("git", ["worktree", "lock", "--reason", "keep", lockedRes.worktree.path], {
+			cwd: repo,
+			stdio: "ignore",
+		});
+
+		// 4. Foreign active OMP session lease protects worktree
+		const leasedRes = await createWorkerWorktree(git, {
+			sourceCwd: repo,
+			worktree: "leased-wt",
+			homeDir,
+			env,
+		});
+		expect(leasedRes.ok).toBe(true);
+		if (!leasedRes.ok) return;
+		const managedRoot = fs.realpathSync(resolveManagedWorktreesRoot(repo, { homeDir, env }));
+		fs.writeFileSync(
+			path.join(managedRoot, ".leases", "leased-wt.json"),
+			JSON.stringify({ pid: process.ppid, createdAt: Date.now() }),
+		);
+
+		const listed = await listManagedWorktrees(git, { cwd: repo, homeDir, env });
+		expect(listed.ok).toBe(true);
+		if (!listed.ok) return;
+
+		const uWt = listed.worktrees.find((w) => w.slug === "untracked-wt")!;
+		expect(uWt.safeToRemove).toBe(false);
+		expect(uWt.untrackedCount).toBe(1);
+
+		const iWt = listed.worktrees.find((w) => w.slug === "ignored-wt")!;
+		expect(iWt.safeToRemove).toBe(false);
+		expect(iWt.ignoredCount).toBe(1);
+		expect(iWt.protectedReasons.join(" ")).toContain("ignored");
+
+		const lWt = listed.worktrees.find((w) => w.slug === "locked-wt")!;
+		expect(lWt.safeToRemove).toBe(false);
+		expect(lWt.locked).toBe(true);
+		const rmLockedForce = await removeManagedWorktree(git, {
+			cwd: repo,
+			target: "locked-wt",
+			force: true,
+			homeDir,
+			env,
+		});
+		expect(rmLockedForce.ok).toBe(false);
+		if (!rmLockedForce.ok) expect(rmLockedForce.error).toContain("locked");
+
+		const leaseWt = listed.worktrees.find((w) => w.slug === "leased-wt")!;
+		expect(leaseWt.safeToRemove).toBe(false);
+		expect(leaseWt.protectedReasons.join(" ")).toContain("another OMP session");
+
+		// 5. Caller CWD inside a managed worktree protects it (even with --force)
+		const rmCwd = await removeManagedWorktree(git, {
+			cwd: untrackedRes.worktree.path,
+			target: "untracked-wt",
+			force: true,
+			homeDir,
+			env,
+		});
+		expect(rmCwd.ok).toBe(false);
+		if (!rmCwd.ok) expect(rmCwd.error).toContain("current working directory");
+
+		// 6. Exact target matching rejects prefix/partial names and stale expectedHead
+		const prefixRm = await removeManagedWorktree(git, {
+			cwd: repo,
+			target: "untracked",
+			homeDir,
+			env,
+		});
+		expect(prefixRm.ok).toBe(false);
+		if (!prefixRm.ok) expect(prefixRm.error).toContain("exact name");
+
+		const staleHeadRm = await removeManagedWorktree(git, {
+			cwd: repo,
+			target: "ignored-wt",
+			expectedHead: "0000000000000000000000000000000000000000",
+			homeDir,
+			env,
+		});
+		expect(staleHeadRm.ok).toBe(false);
+		if (!staleHeadRm.ok) expect(staleHeadRm.error).toContain("HEAD changed");
+
+		// 7. Prune does NOT run global `git worktree prune` — offline-branch registration remains intact
+		const pruned = await pruneManagedWorktrees(git, { cwd: repo, homeDir, env });
+		expect(pruned.ok).toBe(true);
+		const wtListAfter = execFileSync("git", ["worktree", "list", "--porcelain"], {
+			cwd: repo,
+			encoding: "utf8",
+		});
+		expect(wtListAfter).toContain("offline-branch");
+
+		// 8. rollbackWorkerWorktree refuses rolling back a modified worktree
+		const rbDirty = await rollbackWorkerWorktree(git, untrackedRes.worktree, { homeDir, env });
+		expect(rbDirty.ok).toBe(false);
+		expect(fs.existsSync(untrackedRes.worktree.path)).toBe(true);
+	});
+
+	test("branches from sourceCwd HEAD when invoked inside a linked feature worktree", async () => {
+		const repo = initGitRepo();
+		const homeDir = mkTmpDir("omp-rex-home-linked-");
+		const env: NodeJS.ProcessEnv = {};
+		const git = createDefaultGitProcessPort();
+
+		// Create a linked feature worktree with an extra commit not on main
+		const featureWt = path.join(mkTmpDir("omp-rex-feat-wt-"), "feat");
+		execFileSync("git", ["worktree", "add", "-b", "feature-branch", featureWt, "HEAD"], {
+			cwd: repo,
+			stdio: "ignore",
+		});
+		fs.writeFileSync(path.join(featureWt, "feature-only.txt"), "from feature\n");
+		execFileSync("git", ["add", "feature-only.txt"], { cwd: featureWt, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "feat commit"], { cwd: featureWt, stdio: "ignore" });
+		const featHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: featureWt, encoding: "utf8" }).trim();
+
+		const created = await createWorkerWorktree(git, {
+			sourceCwd: featureWt,
+			worktree: "child-task",
+			homeDir,
+			env,
+		});
+		expect(created.ok).toBe(true);
+		if (!created.ok) return;
+		expect(created.worktree.baseCommit).toBe(featHead);
+		expect(fs.existsSync(path.join(created.worktree.path, "feature-only.txt"))).toBe(true);
 	});
 });

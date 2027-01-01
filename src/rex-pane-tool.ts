@@ -2209,17 +2209,33 @@ async function handleWorker(
 		signal,
 	);
 	if (!spawned.ok) {
+		let worktreeNote = "";
 		if (createdWorktree && git) {
-			try {
-				await rollbackWorkerWorktree(git, createdWorktree, {
-					env: deps.env,
-					homeDir: deps.homeDir,
-				});
-			} catch {
-				// Best-effort rollback on spawn failure.
+			// Ambiguous outcomes (aborted, timeout, unparseable response) may have already created the pane
+			// on the Rex server; retain the checkout rather than risking deleting a live worker's files.
+			const ambiguous =
+				signal?.aborted === true ||
+				spawned.error === "aborted" ||
+				spawned.error === "invalid_rex_json" ||
+				/timed?\s*out/i.test(spawned.error);
+			if (ambiguous) {
+				worktreeNote = ` Retained worktree ${display(createdWorktree.path, MAX_CWD_DISPLAY_CHARS)} (branch ${createdWorktree.branch}) because spawn outcome was ambiguous; clean up via /rex worktrees if unused.`;
+			} else {
+				try {
+					const rolled = await rollbackWorkerWorktree(git, createdWorktree, {
+						env: deps.env,
+						homeDir: deps.homeDir,
+					});
+					if (!rolled.ok) {
+						worktreeNote = ` Worktree ${display(createdWorktree.path, MAX_CWD_DISPLAY_CHARS)} (branch ${createdWorktree.branch}) was retained (${display(rolled.error)}).`;
+					}
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					worktreeNote = ` Worktree ${display(createdWorktree.path, MAX_CWD_DISPLAY_CHARS)} (branch ${createdWorktree.branch}) was retained (${display(msg)}).`;
+				}
 			}
 		}
-		return errorResult(`Failed to spawn omp worker pane: ${display(spawned.error)}`);
+		return errorResult(`Failed to spawn omp worker pane: ${display(spawned.error)}${worktreeNote}`);
 	}
 	if (spawned.warning) warnings.push(display(spawned.warning));
 

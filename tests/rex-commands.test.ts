@@ -5457,7 +5457,11 @@ describe("/rex remote --host and --session commands", () => {
 			expect(overlayFocus.level).toBe("info");
 			expect(focused).toEqual(["block:01a2-wtpane"]);
 
-			// 4. /rex worktrees rm refuses protected dirty-one without --force, succeeds with --force
+			// 4. /rex worktrees rm requires exact match (rejects prefix) and refuses protected dirty-one without --force
+			const prefixMiss = await runRexCommand("worktrees rm dirty", baseDeps);
+			expect(prefixMiss.level).toBe("error");
+			expect(prefixMiss.message).toContain("exact name");
+
 			const refused = await runRexCommand("worktrees rm dirty-one", baseDeps);
 			expect(refused.level).toBe("warning");
 			expect(refused.message).toContain("--force");

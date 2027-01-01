@@ -3078,7 +3078,7 @@ async function handleWorktrees(
 	const cwd = deps.cwd || process.cwd();
 	const baseOpts = {
 		cwd,
-		trackedPanes: deps.registry.list(),
+		getTrackedPanes: () => deps.registry.list(),
 		env: deps.env,
 		homeDir: deps.homeDir,
 		signal: deps.signal,
@@ -3110,7 +3110,6 @@ async function handleWorktrees(
 							onRefresh: async (refreshSignal): Promise<WorktreesRefreshResult> => {
 								const refreshed = await listManagedWorktrees(git, {
 									...baseOpts,
-									trackedPanes: deps.registry.list(),
 									signal: refreshSignal,
 								});
 								if (!refreshed.ok) return { ok: false, error: refreshed.error };
@@ -3135,8 +3134,10 @@ async function handleWorktrees(
 					if (outcome?.action === "remove") {
 						const removed = await removeManagedWorktree(git, {
 							...baseOpts,
-							trackedPanes: deps.registry.list(),
 							target: outcome.worktree.slug,
+							expectedPath: outcome.worktree.path,
+							expectedBranch: outcome.worktree.branch,
+							expectedHead: outcome.worktree.headCommit,
 							force: false,
 						});
 						if (deps.signal?.aborted) return CANCELLED;
