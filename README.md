@@ -11,7 +11,7 @@ The plugin adds:
 - Project layout presets: a window of panes described in `.omp/omp-rex.json` and opened with one command.
 - `/rex setup` and `/rex doctor`, which write and check the Rex config that lets Rex resume `omp` sessions after a restart.
 
-Outside Rex (`REX_BLOCK` unset) the tools are not registered and the plugin does nothing.
+Outside Rex (`REX_BLOCK` unset) the tools and session hooks stay inactive; `/rex` commands that do not depend on a local pane remain available.
 
 ## Requirements
 
@@ -162,13 +162,13 @@ Commands:
 | `/rex`, `/rex status` | Session, watcher, tracked panes, forwards, attached apps, settings and resume rule status |
 | `/rex doctor` | Check the Rex server, config, terminfo, resume rule, Command Palette actions and `.omp/omp-rex.json`, with a fix for each problem |
 | `/rex setup [--dry-run\|--apply]` | Install or repair the Rex config; `--apply` runs without asking |
-| `/rex panes [--host <host>]` | Tracked panes and untracked terminals; with `--host`, also works outside Rex |
-| `/rex agents [--all] [--blocked] [--self] [--host <host>]` | Agent Radar; with `--host`, also works outside Rex |
+| `/rex panes [--host <host> [--session <session>]]` | Tracked panes and untracked terminals; with `--host`, also works outside Rex |
+| `/rex agents [--all] [--blocked] [--self] [--host <host> [--session <session>]]` | Agent Radar; with `--all` or `--host`, also works outside Rex |
 | `/rex focus [<pane>\|--all]` | Jump to a pane, or pick one |
-| `/rex watch`, `/rex unwatch` | Attach or detach one of your panes |
+| `/rex watch`, `/rex unwatch` | Attach or detach one of your panes (opens a picker without a target) |
 | `/rex clean` | Close every pane the agent opened and every forward; watched panes stay |
 | `/rex hosts [--check]` | Configured Rex hosts |
-| `/rex open [<target>] [--url-only]` | Open a pane's port, a URL or a file on your Rex client |
+| `/rex open [<target>] [--url-only]` | Open a pane's port, a URL or a file on your Rex client (opens a picker without a target) |
 | `/rex forward [ls\|close <id>\|close --all\|close --orphaned]` | List or close port forwards |
 | `/rex layout [list\|<preset>]` | Open a layout preset |
 | `/rex rule`, `/rex lua` | Print or write (`--write`) the resume rule alone (`rule`) or with the Command Palette actions (`lua`) |

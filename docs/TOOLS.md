@@ -24,17 +24,17 @@ A tracked pane is either `owned` (the agent opened it with `spawn`, `worker` or 
 
 ### `spawn`
 
-Opens a labeled split (`split-right`, `split-below`, `split-left`, `split-above`), a new `window`, or a `float` pane anchored to your OMP pane, and tracks it as `owned`. `keepOpen` defaults to `true`, so output stays readable after the command exits.
+Runs `command` (required non-empty argv array) in a tracked `owned` pane. Options: `label`, `cwd` (defaults to the OMP session working directory locally), `placement` (`split-right`, `split-below`, `split-left`, `split-above`, `window`, or `float`; default from `defaultPlacement`), `ratio` (`10`–`90`, for splits), `focus` (default `false`), `shell` (`"login"` default, `"interactive"`, or `"none"`), `keepOpen` (default `true`, so output stays readable after the command exits), and `wakeOnFail` (default `false`).
 
 With `wait: true` it also blocks until the pane is ready or done, using the same options as `wait` (`waitFor`, `port`, `pattern`, `ignoreCase`, `timeoutSeconds`, `stopOnBlocked`, `closeOnExit`, `includeOutput`, `lines`). Those options are rejected without `wait: true` (except at their default values), and wait arguments are validated before the pane is created.
 
 ### `worker`
 
-Opens a visible `omp` pane through your login shell's environment, so `PATH` and provider credentials from your profile apply; the argv is passed unchanged. Options: `prompt`; `mode` (`"interactive"` by default, which stays open for follow-ups and status waits, or `"print"`, which runs `omp -p` and exits); and optional `model`, `thinking`, `approvalMode`, `noSession`, `maxTime`, `maxCost`, `placement` (default from `defaultPlacement`), `ratio`, `focus` and `wakeOnFail`.
+Opens a visible `omp` pane through your login shell's environment, so `PATH` and provider credentials from your profile apply; the argv is passed unchanged. Options: `prompt`; `mode` (`"interactive"` by default, which stays open for follow-ups and status waits, or `"print"`, which runs `omp -p` and exits); and optional `label`, `cwd` (defaults to the OMP session working directory locally), `model`, `thinking`, `approvalMode`, `noSession`, `maxTime`, `maxCost`, `placement` (default from `defaultPlacement`), `ratio` (`10`–`90`), `focus` (default `false`) and `wakeOnFail` (default `false`).
 
 On Rex Server 0.1.0-preview.26 or newer, `OMP_PROFILE`, `PI_PROFILE` and `PI_CODING_AGENT_DIR` are forwarded with `--env` so the worker uses the same omp profile. Older servers do not support `--env`, so the worker starts without them and the result includes a warning.
 
-`wait: true` (with optional `waitFor`, `port`, `pattern`, `ignoreCase`, `stopOnBlocked`, `closeOnExit`, `timeoutSeconds`, `includeOutput`, `lines`) blocks until completion, surfacing blocked alerts without stealing focus. As with `spawn`, those options are rejected without `wait: true` (except at their default values).
+`wait: true` (with optional `waitFor`, `port`, `pattern`, `ignoreCase`, `stopOnBlocked`, `closeOnExit`, `timeoutSeconds` — `1`–`3600`, default `300` — `includeOutput`, `lines`) blocks until completion, surfacing blocked alerts without stealing focus. As with `spawn`, those options are rejected without `wait: true` (except at their default values).
 
 ### `agents`
 
@@ -50,7 +50,7 @@ OSC 7501 child records (sub-agents a program reports under its pane) are listed 
 
 ### `handoff`
 
-Opens a focused floating pane for a task that needs you: `git rebase -i`, MFA or Duo SSH, an interactive debugger or TUI. It notifies the UI with an optional `prompt`, waits with `rex wait --for --json`, and captures trailing output (`includeOutput: false` skips it).
+Runs `command` (required non-empty argv array) in a focused floating pane for a task that needs you: `git rebase -i`, MFA or Duo SSH, an interactive debugger or TUI. Options: `label`, `cwd` (defaults to the OMP session working directory), `shell` (`"login"` default, `"interactive"`, or `"none"`), `prompt` (notifies the UI), `timeoutSeconds` (`5`–`3600`, default `300`), `includeOutput` (default `true`), `lines` (default `captureMaxLines`, max `2000`), `closeOnExit`, and `allowDetached`. It waits with `rex wait --for --json`.
 
 By default the pane closes on exit `0` and stays open for inspection on a non-zero exit or timeout; `closeOnExit: true` closes it after any exit, `false` never. Focus returns to OMP on exit or close, and stays on the floating pane on timeout or abort.
 
@@ -65,7 +65,7 @@ A handoff always waits for exit, so it rejects `waitFor`, `stopOnBlocked`, `port
 - `"status"`: streams live OSC 7501 `program_status` transitions. `stopOnBlocked: true` returns early on `blocked`. Returns `status_idle` when a pane that was working goes idle or drops its status for 15 seconds, for example after an interrupt.
 - `"port"` and `"pattern"`: see [Ready waits](#ready-waits).
 
-`closeOnExit: true` closes an owned pane on exit `0` or `status=done`. A timeout reports the last status. The result has the outcome and, optionally, trailing output. `targets` waits on several panes; see [Fan-in](#fan-in).
+Options: `timeoutSeconds` (`1`–`3600`, default `120` for exit/port/pattern waits and `300` when any target uses a status wait), `includeOutput` (default `true`), `lines` (default `captureMaxLines`, max `2000`), and `closeOnExit` (default `false`; `true` closes an owned pane on exit `0` or `status=done`). A timeout reports the last status. The result has the outcome and, unless `includeOutput: false`, trailing output. `targets` waits on several panes; see [Fan-in](#fan-in).
 
 ### `list`
 
@@ -73,7 +73,7 @@ Lists owned and watched panes with their live foreground process, exit code and 
 
 ### `read`
 
-Captures output with `rex capture --trim --unwrap` and returns the trailing `lines` (default `200`, max `2000`), with the pane's process, working directory and ports. `sinceLastRead: true` returns only output added since the pane's read cursor; `pattern` (a JavaScript regex, optional `ignoreCase: true`) returns only matching lines. See [Incremental and filtered reads](#incremental-and-filtered-reads).
+Captures output with `rex capture --trim --unwrap` and returns the trailing `lines` (default `captureMaxLines`, max `2000`). `includeMeta` (default `true`) prepends a refreshed summary of the pane's state, process, working directory and ports. `sinceLastRead: true` returns only output added since the pane's read cursor; `pattern` (a JavaScript regex, optional `ignoreCase: true`) returns only matching lines. See [Incremental and filtered reads](#incremental-and-filtered-reads).
 
 ### `send`
 
@@ -87,7 +87,7 @@ Refreshes process, ports and OSC 7501 status, and reads the terminal's `input_mo
 
 ### `reset`
 
-Clears screen and scrollback (`com.superlogical.terminal.reset`) without stopping the program, and clears the pane's read cursor so the next `sinceLastRead` read starts fresh.
+Clears screen and scrollback (`com.superlogical.terminal.reset`) without stopping the program, and clears the pane's read cursor so the next `sinceLastRead` read starts fresh. A read-only watched pane is refused unless watched with `--writable`.
 
 ### `clipboard`
 
@@ -106,13 +106,13 @@ Rearranges the Rex layout with `op`:
 | `zoom` | Toggles zoom, or sets it with `zoom: true/false`. `target` defaults to `self`. |
 | `resize` | `target`, `anchor`, `direction`, `ratio` (`10`–`90`) |
 | `float` | Lifts a pane into a floating layer |
-| `dock` | Brings a floating or parked pane back beside `anchor` (default `self`); optional `direction`, `side`, `ratio` |
-| `move` | Moves `target` beside `anchor` |
+| `dock` | Brings a floating or parked pane back beside `anchor` (default `self` locally; required for a remote pane); optional `direction`, `side`, `ratio` |
+| `move` | Moves `target` beside `anchor`; optional `direction`, `side`, `ratio` |
 | `swap` | `target` and `anchor` trade places |
 | `park` | Detaches a tracked pane from its window without closing it; it shows as `parked` until docked or floated |
 | `presets` | Read-only: lists the presets in `.omp/omp-rex.json` |
 
-`target` and `anchor` are tracked panes, or `self` (except for `park`), in the same session on the same host. The tool never launches a preset; only you can, with `/rex layout`. See [LAYOUTS.md](LAYOUTS.md).
+`direction` is `"horizontal"` or `"vertical"` (required for `resize`; default `"horizontal"` for `dock` and `move`), and `side` is `"before"` or `"after"` (default `"after"`). `target` and `anchor` are tracked panes, or `self` (except for `park`), in the same session on the same host. The tool never launches a preset; only you can, with `/rex layout`. See [LAYOUTS.md](LAYOUTS.md).
 
 ## Ready waits
 
@@ -150,12 +150,12 @@ omp-rex asks Rex which clients are attached to your session (`rex client ls`) at
 
 ## Remote hosts
 
-`spawn`, `worker` and `agents` accept `host`, a label from `rex_remote` `hosts`, to work on that Rex host instead of your OMP session's server. Hosts are configured with `rex hosts`; omp-rex never adds or edits them.
+`spawn`, `worker` and `agents` accept `host` — either a label from `rex_remote` `hosts` or a server address — to work on that Rex host instead of your OMP session's server. Hosts are configured with `rex hosts`; omp-rex never adds or edits them.
 
 - Placement: `session` (a session ID or label on that host; requires `host`) says where a new pane goes. By default the host's first session is used, and a session named `omp-remote` is created when it has none. A pane on a host defaults to `placement: "window"` and starts in the host's default directory unless `cwd` (a path on that host) is set.
 - Workers: a `worker` on a host runs `omp` from that host's `PATH`, never this machine's binary path. It gets this machine's `OMP_PROFILE` and `PI_PROFILE` (when set) through `--env` when the host's Rex Server supports it (preview.26 or newer; otherwise the result warns), and never `PI_CODING_AGENT_DIR`, which is a path on this machine.
 - Agents: `agents` with `host` scans that host's whole server by default; `scope: "session"` with `session` scans just that session.
-- A remote pane is an owned pane like any other, so `list`, `read`, `send`, `wait` and `close` follow it to its host and session without a `host` argument. `/rex clean` closes panes with one call per host; a host that fails to close keeps its panes tracked.
+- A tracked remote pane (whether `owned` or `watched`) follows its host and session automatically without a `host` argument across `list`, `read`, `send`, `wait`, `inspect`, `reset`, `clipboard`, `layout` (`dock` requires an explicit `anchor` on a remote host), and — for `owned` panes — `close`. `/rex clean` closes owned panes with one call per host; a host that fails to close keeps its panes tracked.
 - Remote panes are saved with their host and session. When OMP starts, each host and session is listed concurrently, and a pane is dropped only when its host lists that session's blocks and the pane is gone. A host that does not answer keeps its panes tracked (OMP warns which host), and the watcher reconciles them once its event stream connects. The watcher opens one event stream per host and session, and only while a live pane there (or a status wait) needs it.
 
 ## `rex_remote`
@@ -164,7 +164,7 @@ omp-rex asks Rex which clients are attached to your session (`rex client ls`) at
 | --- | --- |
 | `hosts` | Lists the Rex home server and the hosts configured on it. `check: true` also tests whether each host is reachable; `host` narrows the list to one label. |
 | `open` | Opens a `url` (absolute `http:` or `https:` only) or a `path` on the Rex client with `rex open`. Needs Rex CLI 0.1.0-preview.27 or newer; older CLIs get an upgrade hint. With `target` (a tracked pane) it forwards that pane's listening port (its first one, or `port`) on the pane's own host to a local URL and opens it; with `host` plus `url` or `port` it does the same for a service on that host. `bind`, `localPort` and `urlOnly` (only print the local URL) tune the forward. |
-| `forward` | `op: "start"` runs a managed forward: a `-L`/`-R` tunnel (`local`/`remote` specs) or an open-style forward of a pane `target`, a `url` or a `port`. `op: "list"` shows the managed forwards and the server's own. `op: "close"` closes one managed forward (`forwardId`), every managed forward (`all: true`), or the server's orphaned ones (`orphaned: true`). `host` and `session` scope a forward to a host and session. |
+| `forward` | `op: "start"` runs a managed forward: a `-L`/`-R` tunnel (`local`/`remote` specs) or an open-style forward of a pane `target`, a `url` or a `port`. `op: "list"` shows the managed forwards and the server's own. `op: "close"` closes a managed forward (`fwd-N` or its server ID) or an unmanaged server forward ID from `list` (`forwardId`), every managed forward (`all: true`; when `host` or `session` is given, also closes all server forwards in that scope), or the server's orphaned ones (`orphaned: true`). `host` and `session` scope a forward to a host and session. |
 | `cp` | Copies files or directories between this machine and a host with `rex cp`: `direction` (`"to-host"` or `"from-host"`), `source`, `destination`, `recursive`, and an optional `session`. A local path with a `:` before its first `/` is refused, because `rex cp` would read it as `host:path`. |
 
 ### Managed forwards
@@ -176,14 +176,15 @@ Every forward the agent starts, and every `/rex open <pane>`, runs as a supervis
 ## Watching panes
 
 ```text
-/rex watch [--host <host> [--session <session>]] <block-id-or-label> [--writable|--readonly] [--wake|--no-wake]
+/rex watch [--host <host> [--session <session>]] [<block-id-or-label>] [--writable|--readonly] [--wake|--no-wake]
 ```
 
-- A watched pane is read-only by default: the agent can read its output and inspect its process and ports, but cannot type into it without `--writable`. The agent can never close a watched pane.
+- Omitting `<block-id-or-label>` on `/rex watch` (local or with `--host`), `/rex unwatch`, or `/rex open` opens an interactive picker in the OMP UI.
+- A watched pane is read-only by default: the agent can read its output and inspect its process and ports, but cannot type into (`send`) or `reset` it without `--writable`. The agent can never close a watched pane.
 - Local watches attach terminal blocks in the current session. `--host <host>` attaches an existing block on another Rex host, optionally narrowed with `--session <id-or-label>`. A local block whose ID matches a pane already tracked on another host is refused rather than replacing that pane.
 - Running `/rex watch` on an already-watched pane updates its flags; omitted flags keep their current values. On an owned pane, `--wake`/`--no-wake` toggles the wake setting.
 - omp-rex runs one `rex events -s <session> --json` stream per tracked session (`rex -S <host> events ...` for a remote one), and only while at least one pane there is tracked. Exits and status failures raise a UI notification and are added to the agent's context on its next turn.
-- With `--wake` (or `wakeOnFail`), a non-zero `child_exited` or a `program_status` change to `failed` captures the last 40 lines and starts an agent turn, at most once per `wakeCooldownMs` per pane. The turn is shown as a card you can expand to see the output.
+- With `--wake` (or `wakeOnFail`), a non-zero `child_exited` or a `program_status` change to `error` captures the last 40 lines and starts an agent turn, at most once per `wakeCooldownMs` per pane. The turn is shown as a card you can expand to see the output.
 
 ### Terminal events
 
