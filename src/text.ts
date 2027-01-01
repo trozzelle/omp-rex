@@ -22,6 +22,18 @@ export function sanitizeSingleLine(raw: string, maxChars = 160): string {
 	return maxChars <= 1 ? cleaned.slice(0, maxChars) : `${cleaned.slice(0, maxChars - 1)}…`;
 }
 
+/** One expanded body line from untrusted text: strips ANSI/controls/format chars while preserving indentation and spacing. */
+export function sanitizeBodyLine(raw: string, maxChars = 1000): string {
+	const cleaned = raw
+		.replace(ANSI_ESCAPE_RE, "")
+		.replace(/\t/g, "  ")
+		.replace(/[\x00-\x08\x0a-\x1f\x7f-\x9f]+/g, "")
+		.replace(FORMAT_CHAR_RE, "")
+		.replace(/[ \t]+$/, "");
+	if (cleaned.length <= maxChars) return cleaned;
+	return maxChars <= 1 ? cleaned.slice(0, maxChars) : `${cleaned.slice(0, maxChars - 1)}…`;
+}
+
 export function safeMarkdownFence(content: string): string {
 	let maxRun = 2;
 	const matches = content.match(/`+/g);

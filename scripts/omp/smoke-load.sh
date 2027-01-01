@@ -50,13 +50,17 @@ if grep -qiE "failed to load extension|syntaxerror|cannot find module|referencee
 fi
 
 echo "smoke: verifying isolated registration with and without REX_BLOCK"
-bun -e '
+env -u PI_CODING_AGENT_DIR -u PI_CONFIG_DIR -u PI_CONFIG_FILES -u OMP_PROFILE -u PI_PROFILE \
+	-u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u REX_BLOCK \
+	HOME="$scratch/home" \
+	bun -e '
 const mod = await import(process.argv[1]);
+const homeDir = process.argv[2];
 function collect(env: Record<string, string>) {
 	const tools: string[] = [];
 	const commands: string[] = [];
 	const shortcuts: string[] = [];
-	const ext = mod.createOmpRexExtension({ env, argv: ["omp", "cli.ts"] });
+	const ext = mod.createOmpRexExtension({ env, homeDir, argv: ["omp", "cli.ts"] });
 	ext({
 		on() {},
 		registerCommand(name: string) { commands.push(name); },
@@ -76,7 +80,7 @@ if (!outside.commands.includes("rex") || outside.tools.includes("rex_pane") || o
 	process.exit(1);
 }
 console.log("smoke: isolated registration OK");
-' "$scratch/plugin/extensions/index.ts"
+' "$scratch/plugin/extensions/index.ts" "$scratch/home"
 
 echo "smoke: verifying CLI flag catalog against omp --help"
 env -u PI_CODING_AGENT_DIR -u PI_CONFIG_DIR -u PI_CONFIG_FILES -u OMP_PROFILE -u PI_PROFILE \

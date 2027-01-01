@@ -544,7 +544,7 @@ describe("runPaneWait and runMultiPaneWait progress wiring", () => {
 			condition: { kind: "exit" },
 			timeoutSeconds: 30,
 			closeOn: "never",
-			includeOutput: false,
+			includeOutput: true,
 			maxLines: 50,
 			timers: h.timers,
 			onProgress: (u) => updates.push(u),
@@ -634,8 +634,15 @@ describe("runPaneWait and runMultiPaneWait progress wiring", () => {
 					if (captureCount === 1) {
 						return { ok: true as const, text: "compiled 12 files\n\x1b[0m\n", truncated: false };
 					}
-					capturedSignal = signal;
-					return new Promise<never>(() => {});
+					if (captureCount === 2) {
+						capturedSignal = signal;
+						return new Promise<{ ok: false; error: string }>((resolve) => {
+							signal?.addEventListener("abort", () => resolve({ ok: false, error: "aborted" }), {
+								once: true,
+							});
+						});
+					}
+					return { ok: true as const, text: "done\n", truncated: false };
 				},
 			},
 		};
@@ -647,7 +654,7 @@ describe("runPaneWait and runMultiPaneWait progress wiring", () => {
 			condition: { kind: "exit" },
 			timeoutSeconds: 30,
 			closeOn: "never",
-			includeOutput: false,
+			includeOutput: true,
 			maxLines: 50,
 			timers: h.timers,
 			onProgress: (u) => updates.push(u),
@@ -666,5 +673,65 @@ describe("runPaneWait and runMultiPaneWait progress wiring", () => {
 		const report = await waitPromise;
 		expect(report.ok).toBe(true);
 		expect(capturedSignal?.aborted).toBe(true);
+	});
+
+	test("runPaneWait omits captureTailLine when includeOutput is false (e.g. sensitive handoff)", async () => {
+		const h = createWaitDeps({
+			captureReplies: [{ ok: true, text: "MFA secret code 123456\n", truncated: false }],
+		});
+		const entry = h.registry.addOwned({
+			blockId: "block:01a2-mfa001",
+			label: "mfa",
+			placement: "float",
+			createdAt: 1,
+		});
+		const updates: PaneWaitProgressUpdate[] = [];
+		const waitPromise = runPaneWait(h.deps, {
+			action: "handoff",
+			entry,
+			sessionId: "session:s1",
+			condition: { kind: "exit" },
+			timeoutSeconds: 30,
+			closeOn: "never",
+			includeOutput: false,
+			maxLines: 50,
+			timers: h.timers,
+			onProgress: (u) => updates.push(u),
+		});
+
+		h.timers.advance(DEFAULT_PROGRESS_INTERVAL_MS);
+		await flushAsync();
+		expect(updates).toHaveLength(2);
+		expect(updates[1]!.text).toBe('Waiting on "mfa" [mfa001] (exit · 2s)');
+		expect(updates[1]!.details.latestLine).toBeUndefined();
+		expect(h.captureScopes).toHaveLength(0);
+
+		h.resolveExit(entry.blockId, 0);
+		const report = await waitPromise;
+		expect(report.ok).toBe(true);
+	});
+
+	test("startFaninWaitProgress tracks failed panes separately from settled panes", () => {
+		const timers = createFakeClockTimers();
+		const updates: PaneWaitProgressUpdate[] = [];
+		const entries = [
+			makeEntry({ blockId: "block:01a2-f01", label: "api" }),
+			makeEntry({ blockId: "block:01a2-f02", label: "web" }),
+		];
+		const progress = startFaninWaitProgress({
+			entries,
+			timers,
+			onProgress: (u) => updates.push(u),
+		});
+
+		progress.markFailed(0);
+		expect(updates.at(-1)!.text).toBe("Waiting on 2 panes (0/2 settled, 1 failed · 0s) · remaining: web");
+		expect(updates.at(-1)!.details).toMatchObject({ settledCount: 0, failedCount: 1, totalCount: 2 });
+
+		progress.markSettled(1);
+		expect(updates.at(-1)!.text).toBe("Waiting on 2 panes (1/2 settled, 1 failed · 0s)");
+		expect(updates.at(-1)!.details).toMatchObject({ settledCount: 1, failedCount: 1, totalCount: 2 });
+
+		progress.stop();
 	});
 });

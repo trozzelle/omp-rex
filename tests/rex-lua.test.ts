@@ -686,6 +686,20 @@ describe("live Rex Lua 5.1", () => {
 			"out.agent_blocked = run(ctx)",
 			"out.agent_blocked_subtitle = last_pick.items[2].subtitle",
 
+			// Rootless active child record prompts for confirmation
+			"calls = {}; last_pick = nil",
+			'proc_reply = { foreground = { name = "zsh" } }; status_reply = { records = { { id = "sub1", app = "omp", state = "working" } } }',
+			'pick_reply = "cancel"',
+			"out.rootless_child = run(ctx)",
+			"out.rootless_child_subtitle = last_pick and last_pick.items[2].subtitle",
+
+			// Idle root with blocked child record prompts for confirmation
+			"calls = {}; last_pick = nil",
+			'proc_reply = { foreground = { name = "zsh" } }; status_reply = { records = { { app = "omp", state = "idle" }, { id = "sub2", app = "omp", state = "blocked" } } }',
+			'pick_reply = "cancel"',
+			"out.idle_root_blocked_child = run(ctx)",
+			"out.idle_root_blocked_child_subtitle = last_pick and last_pick.items[2].subtitle",
+
 			"return out",
 		].join("\n");
 
@@ -734,6 +748,10 @@ describe("live Rex Lua 5.1", () => {
 
 		expect(out.agent_blocked).toEqual({ closed: false, confirmed: false });
 		expect(out.agent_blocked_subtitle).toBe("omp is blocked");
+		expect(out.rootless_child).toEqual({ closed: false, confirmed: false });
+		expect(out.rootless_child_subtitle).toBe("omp is working");
+		expect(out.idle_root_blocked_child).toEqual({ closed: false, confirmed: false });
+		expect(out.idle_root_blocked_child_subtitle).toBe("omp is blocked");
 	});
 
 	test.skipIf(!rexAvailable)("omp_quote_clipboard reads OSC 52 chunks, quotes Markdown, and pastes safely into live omp", () => {
@@ -743,7 +761,10 @@ describe("live Rex Lua 5.1", () => {
 		const script = [
 			"local actions, calls, writes, queued = {}, {}, {}, {}",
 			"local clipboard_replies = {}",
+			"local clipboard_err = nil",
+			"local omp_alive = true",
 			"local pick_reply, input_reply = nil, nil",
+			"local on_input = nil",
 			"local mock_rex = {",
 			"  set = function() end,",
 			"  match = { under = function(p) return p end },",
@@ -752,12 +773,14 @@ describe("live Rex Lua 5.1", () => {
 			"  client = { queue = function(method, payload) queued[#queued + 1] = { method = method, payload = payload } end },",
 			"  ui = {",
 			"    pick = function() return pick_reply end,",
-			"    input = function() return input_reply end,",
+			"    input = function() if on_input then on_input() end return input_reply end,",
 			"  },",
 			"  call = function(method, payload)",
 			"    calls[#calls + 1] = { method = method, payload = payload }",
 			'    if method == "com.superlogical.terminal.clipboard_read" then',
-			"      return table.remove(clipboard_replies, 1)",
+			"      local reply = table.remove(clipboard_replies, 1)",
+			"      if reply == nil then return nil, clipboard_err end",
+			"      return reply",
 			'    elseif method == "session.list" then',
 			'      return { sessions = { { session_id = "s1", label = "main" }, { session_id = "s2", label = "other" } } }',
 			'    elseif method == "session.list_blocks" then',
@@ -776,7 +799,10 @@ describe("live Rex Lua 5.1", () => {
 			"      return { records = {} }",
 			'    elseif method == "com.superlogical.terminal.process" then',
 			'      if payload.block_id == "b_dead" then return { foreground = { name = "zsh", pid = 99 } } end',
-			'      if payload.block_id == "b_omp" then return { foreground = { name = "omp", pid = 42 } } end',
+			'      if payload.block_id == "b_omp" then',
+			'        if omp_alive then return { foreground = { name = "omp", pid = 42 } } end',
+			'        return { foreground = { name = "zsh", pid = 99 } }',
+			"      end",
 			'      return { foreground = { name = "zsh", pid = 11 } }',
 			'    elseif method == "com.superlogical.terminal.write" then',
 			"      writes[#writes + 1] = payload",
@@ -800,9 +826,14 @@ describe("live Rex Lua 5.1", () => {
 			// Invalid clipboard_id errors
 			"out.bad_cid = not pcall(run, ctx, { clipboard_id = -1 })",
 
-			// nil first clipboard_read -> empty
-			"clipboard_replies = {}",
+			// not_found first clipboard_read -> empty
+			'clipboard_replies = {}; clipboard_err = "not found: no clipboard write"',
 			"out.not_found = run(ctx, {})",
+
+			// operational RPC failure on first clipboard_read -> surfaces error
+			'clipboard_replies = {}; clipboard_err = "permission denied"',
+			"out.rpc_error = not pcall(run, ctx, {})",
+			"clipboard_err = nil",
 
 			// whitespace-only -> empty
 			'clipboard_replies = { { id = 1, data = "  \\n\\t ", total = 5, eof = true } }',
@@ -873,6 +904,14 @@ describe("live Rex Lua 5.1", () => {
 			"end",
 			"out.zero_clip_calls = zero_clip_calls",
 
+			// Target omp exits while note prompt is open -> fails closed without pasting
+			"calls = {}; writes = {}; omp_alive = true",
+			'clipboard_replies = { { id = 50, data = "secret", total = 6, eof = true } }',
+			'pick_reply = "1"; input_reply = ""; on_input = function() omp_alive = false end',
+			"out.toctou_rejected = not pcall(run, ctx, {})",
+			"out.toctou_writes = #writes",
+			"on_input = nil; omp_alive = true",
+
 			"return out",
 		].join("\n");
 
@@ -882,6 +921,7 @@ describe("live Rex Lua 5.1", () => {
 		expect(out.missing_errors).toBe(true);
 		expect(out.bad_cid).toBe(true);
 		expect(out.not_found).toEqual({ sent: false, reason: "empty" });
+		expect(out.rpc_error).toBe(true);
 		expect(out.whitespace).toEqual({ sent: false, reason: "empty" });
 
 		expect(out.chunked).toEqual({ sent: true, target_block_id: "b_omp" });
@@ -923,5 +963,7 @@ describe("live Rex Lua 5.1", () => {
 			{ offset: 0, max_bytes: 32768 },
 			{ id: 42, offset: 6, max_bytes: 32762 },
 		]);
+		expect(out.toctou_rejected).toBe(true);
+		expect(out.toctou_writes).toBe(0);
 	});
 });

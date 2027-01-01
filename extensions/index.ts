@@ -781,7 +781,19 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 				const agents = scanned.ok ? scanned.agents : [];
 				const items = buildServerFocusPickerItems(agents, blockedRemote);
 				if (items.length === 0) {
-					ctx.ui?.notify?.("No blocked agents across Rex sessions.", "info");
+					const incomplete =
+						scanned.ok &&
+						(scanned.truncated ||
+							(scanned.failedProbes ?? 0) > 0 ||
+							scanned.warnings.length > 0);
+					if (incomplete) {
+						ctx.ui?.notify?.(
+							"No blocked agents found in checked panes (scan incomplete; run /rex agents --all for details).",
+							"warning",
+						);
+					} else {
+						ctx.ui?.notify?.("No blocked agents across Rex sessions.", "info");
+					}
 					return;
 				}
 				let picked = items[0]!;

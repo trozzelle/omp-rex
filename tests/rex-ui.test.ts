@@ -1239,5 +1239,26 @@ describe("renderRexRemoteResult", () => {
 			"<toolOutput>  alpha (ok)</toolOutput>",
 			"<toolOutput>  beta (ok)</toolOutput>",
 		]);
+
+		// Expanded output preserves leading indentation and consecutive spaces while stripping ANSI/controls
+		const indented =
+			renderRexPaneResult(
+				{
+					content: [
+						{
+							type: "text",
+							text: "Header\n  function f() {\n    const x   = \x1b[32m1\x1b[0m;\n  }",
+						},
+					],
+				},
+				{ expanded: true },
+				markerTheme,
+			)?.render(120) ?? [];
+		expect(indented).toEqual([
+			"<success>✓ Header</success>",
+			"<toolOutput>    function f() {</toolOutput>",
+			"<toolOutput>      const x   = 1;</toolOutput>",
+			"<toolOutput>    }</toolOutput>",
+		]);
 	});
 });

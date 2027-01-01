@@ -304,7 +304,8 @@ export async function runMultiPaneWait(deps: PaneWaitDeps, request: MultiPaneWai
 					}
 					recordMatchCursor(deps, p.entry.blockId, result, { host: p.entry.host });
 					release(i, handled);
-					progress?.markSettled(i);
+					if (result.outcome === "error") progress?.markFailed(i);
+					else progress?.markSettled(i);
 					if (returnWhen === "any") fanInAbort.abort();
 				}),
 			);

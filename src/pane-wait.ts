@@ -330,16 +330,20 @@ export async function runPaneWait(deps: PaneWaitDeps, request: PaneWaitRequest):
 				entry,
 				condition,
 				getEntry: () => deps.registry.get(entry.blockId, where),
-				captureTailLine: async () => {
-					const res = await deps.rex.captureBlock(entry.blockId, progressSignal, paneServerScope(entry));
-					if (!res.ok) return undefined;
-					const lines = normalizeCaptureLines(res.text);
-					for (let i = lines.length - 1; i >= 0; i--) {
-						const clean = sanitizeSingleLine(lines[i]!, 100);
-						if (clean.length > 0) return clean;
-					}
-					return undefined;
-				},
+				...(request.includeOutput
+					? {
+							captureTailLine: async () => {
+								const res = await deps.rex.captureBlock(entry.blockId, progressSignal, paneServerScope(entry));
+								if (!res.ok) return undefined;
+								const lines = normalizeCaptureLines(res.text);
+								for (let i = lines.length - 1; i >= 0; i--) {
+									const clean = sanitizeSingleLine(lines[i]!, 100);
+									if (clean.length > 0) return clean;
+								}
+								return undefined;
+							},
+						}
+					: {}),
 				timers,
 				signal: progressSignal,
 				onProgress: request.onProgress,

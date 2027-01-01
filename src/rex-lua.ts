@@ -159,6 +159,30 @@ local function extract_root_status(records)
   return nil
 end
 
+local function find_active_status(records)
+  if type(records) ~= "table" then return nil, nil end
+  local best_record, best_state = nil, nil
+  for _, record in ipairs(records) do
+    if type(record) == "table" then
+      local state = normalize_state(record.state)
+      if state == "blocked" then
+        return record, "blocked"
+      elseif state == "working" and best_state == nil then
+        best_record, best_state = record, "working"
+      end
+    end
+  end
+  return best_record, best_state
+end
+
+local function is_clipboard_not_found(err)
+  if err == nil then return true end
+  local msg = tostring(err):lower()
+  return msg:find("not_found", 1, true) ~= nil
+    or msg:find("not found", 1, true) ~= nil
+    or msg:find("no clipboard", 1, true) ~= nil
+end
+
 local function terminal_call(method, session_id, block_id, args)
   return rex.call(TERMINAL_CREATOR .. "." .. method, {
     session_id = session_id,
@@ -281,6 +305,30 @@ local function is_live_omp(entry)
     return type(owner) == "table" and owner.pid ~= nil and owner.pid == entry.fg_pid
   end
   return entry.state == "working" or entry.state == "blocked" or entry.state == "idle"
+end
+
+local function assert_still_live_omp(action_name, target)
+  local proc = terminal_call("process", target.session_id, target.block_id)
+  if type(proc) ~= "table" then
+    error(action_name .. ": target pane is no longer a live omp pane", 0)
+  end
+  local status = terminal_call("program_status", target.session_id, target.block_id)
+  local root = type(status) == "table" and extract_root_status(status.records) or nil
+  local fg_name, fg_pid = nil, nil
+  if type(proc.foreground) == "table" then
+    fg_name = proc.foreground.name
+    fg_pid = proc.foreground.pid
+  end
+  local current = {
+    fg_name = fg_name,
+    fg_pid = fg_pid,
+    root = root,
+    app = root and (root.effective_app or root.app) or nil,
+    state = root and normalize_state(root.state) or "idle",
+  }
+  if not is_live_omp(current) then
+    error(action_name .. ": target pane is no longer running omp; paste cancelled", 0)
+  end
 end
 
 -- The newest MAX_FORMAT_BYTES of a format reply. A reply with an id holds only the first
@@ -573,6 +621,7 @@ rex.action{
     parts[#parts + 1] = fence .. "\n" .. body .. "\n" .. fence .. "\n"
     local payload = table.concat(parts)
 
+    assert_still_live_omp("omp_send_tail", target)
     local _, werr = terminal_call("write", target.session_id, target.block_id,
       { data = PASTE_START .. sanitize_paste(payload) .. PASTE_END })
     if werr ~= nil then error(werr, 0) end
@@ -601,12 +650,11 @@ rex.action{
       fg_name = normalize_shell_name(proc.foreground.name)
     end
     local root = type(status) == "table" and extract_root_status(status.records) or nil
-    local root_state = root and normalize_state(root.state) or nil
+    local active_record, active_state = find_active_status(type(status) == "table" and status.records or nil)
 
     local busy = proc_unknown
       or (fg_name ~= nil and fg_name ~= "" and not IDLE_SHELLS[fg_name])
-      or root_state == "working"
-      or root_state == "blocked"
+      or active_state ~= nil
 
     if not busy then
       local _, cerr = rex.call("block.close", { session_id = ctx.session_id, block_id = ctx.block_id, undoable = true })
@@ -614,7 +662,11 @@ rex.action{
       return { closed = true, confirmed = false }
     end
 
-    local app_name = root and sanitize_line(root.effective_app or root.app or "", 24) or ""
+    local status_rec = active_record or root
+    local app_name = status_rec and sanitize_line(status_rec.effective_app or status_rec.app or "", 24) or ""
+    if app_name == "" and root ~= nil then
+      app_name = sanitize_line(root.effective_app or root.app or "", 24)
+    end
     local raw_label = (fg_name ~= nil and fg_name ~= "" and not IDLE_SHELLS[fg_name] and fg_name)
       or (app_name ~= "" and app_name)
       or (fg_name ~= nil and fg_name ~= "" and fg_name)
@@ -623,14 +675,14 @@ rex.action{
     if label == "" then label = "pane " .. short_id(ctx.block_id) end
 
     local details = {}
-    local agent_active = root_state == "working" or root_state == "blocked"
+    local agent_active = active_state ~= nil
     if fg_name ~= nil and fg_name ~= "" and not IDLE_SHELLS[fg_name]
       and (not agent_active or fg_name ~= app_name:lower()) then
       details[#details + 1] = sanitize_line(fg_name, 40) .. " is running"
     end
     if agent_active then
       local agent_label = app_name ~= "" and app_name or "agent"
-      details[#details + 1] = agent_label .. " is " .. root_state
+      details[#details + 1] = agent_label .. " is " .. active_state
     end
     if proc_unknown and #details == 0 then
       details[#details + 1] = "process status unavailable"
@@ -683,7 +735,7 @@ rex.action{
       if clipboard_id ~= nil then req_args.id = clipboard_id end
       local chunk, cerr = terminal_call("clipboard_read", ctx.session_id, ctx.block_id, req_args)
       if chunk == nil then
-        if i == 1 then return { sent = false, reason = "empty" } end
+        if i == 1 and is_clipboard_not_found(cerr) then return { sent = false, reason = "empty" } end
         error(cerr or "omp_quote_clipboard: could not read the clipboard", 0)
       end
       if (clipboard_id == nil or clipboard_id == 0) and type(chunk.id) == "number" and chunk.id > 0 then
@@ -718,6 +770,7 @@ rex.action{
     parts[#parts + 1] = quoted .. "\n\n"
     local payload = table.concat(parts)
 
+    assert_still_live_omp("omp_quote_clipboard", target)
     local _, werr = terminal_call("write", target.session_id, target.block_id,
       { data = PASTE_START .. sanitize_paste(payload) .. PASTE_END })
     if werr ~= nil then error(werr, 0) end

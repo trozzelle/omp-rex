@@ -4725,6 +4725,62 @@ describe("omp-rex Phase 9 server-wide event-driven ambient radar", () => {
 		});
 		expect(emptyNotes).toContain("No blocked agents across Rex sessions.");
 
+		// Blocked shortcut warns when scan had incomplete coverage (failed status probes)
+		const partialProc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:01a2-self00",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "terminal",
+								placement: "tiled",
+							},
+						}),
+					};
+				}
+				if (args[0] === "ls") {
+					return { ok: true, stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "main" }] }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{ block_id: "block:01a2-unk001", label: "flaky", creator_name: "com.superlogical.terminal", flavor: "terminal", placement: "tiled" },
+							],
+						}),
+					};
+				}
+				if (args[0] === "api" && args[1] === "call" && args[2] === "com.superlogical.terminal.program_status") {
+					return { ok: false, error: "probe timed out" };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+		const partialPi = createFakePi();
+		createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:01a2-self00" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: partialProc,
+		})(partialPi.pi);
+		const partialNotes: Array<{ msg: string; level: string }> = [];
+		await partialPi.shortcuts.get("ctrl+alt+b")!.handler({
+			hasUI: true,
+			ui: { notify: (msg, level) => partialNotes.push({ msg, level }) },
+		});
+		expect(partialNotes).toEqual([
+			{
+				msg: "No blocked agents found in checked panes (scan incomplete; run /rex agents --all for details).",
+				level: "warning",
+			},
+		]);
+
 		// Blocked shortcut catches select errors cleanly instead of unhandled rejections
 		const multiProc = createMemoryRexProcessAdapter({
 			exec: (_bin, args) => {

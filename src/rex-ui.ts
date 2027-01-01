@@ -4,7 +4,7 @@ import type { WatcherStatus } from "./pane-watcher.ts";
 import { formatProgramState, formatStatusDetail, normalizeProgramState } from "./program-status.ts";
 import type { LayoutPreset } from "./rex-layout.ts";
 import { asRecord, type RexBlockInfo } from "./rex.ts";
-import { sanitizeSingleLine } from "./text.ts";
+import { sanitizeBodyLine, sanitizeSingleLine } from "./text.ts";
 
 export interface RexUiTheme {
 	fg?(color: string, text: string): string;
@@ -821,12 +821,20 @@ function renderToolResult(
 		return makeLineComponent((w) => [paint(theme, "accent", clip(single, w))]);
 	}
 
-	const lines = rawText.split("\n").map((line) => sanitizeSingleLine(line, MAX_LINE_CHARS));
-	while (lines.length > 0 && lines[0] === "") lines.shift();
-	while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-
-	const headline = lines[0] || fallback;
-	const bodyLines = lines.slice(1);
+	const rawLines = rawText.split("\n");
+	let start = 0;
+	while (start < rawLines.length && sanitizeSingleLine(rawLines[start]!, MAX_LINE_CHARS) === "") {
+		start++;
+	}
+	let end = rawLines.length - 1;
+	while (end >= start && sanitizeBodyLine(rawLines[end]!, MAX_LINE_CHARS) === "") {
+		end--;
+	}
+	const headline = start <= end ? sanitizeSingleLine(rawLines[start]!, MAX_LINE_CHARS) || fallback : fallback;
+	const bodyLines =
+		start < end
+			? rawLines.slice(start + 1, end + 1).map((line) => sanitizeBodyLine(line, MAX_LINE_CHARS))
+			: [];
 	const { glyph, color } = resolveResultStatus(result, details);
 	const header = `${glyph} ${headline}`;
 

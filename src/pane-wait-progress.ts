@@ -20,6 +20,7 @@ export interface PaneWaitProgressDetails {
 	readonly condition?: string;
 	readonly latestLine?: string;
 	readonly settledCount?: number;
+	readonly failedCount?: number;
 	readonly totalCount?: number;
 }
 
@@ -207,10 +208,14 @@ export function startSingleWaitProgress(options: {
 	return scheduler.stop;
 }
 
-function formatRemainingLabels(entries: readonly PaneEntry[], settled: ReadonlySet<number>): string {
+function formatRemainingLabels(
+	entries: readonly PaneEntry[],
+	settled: ReadonlySet<number>,
+	failed: ReadonlySet<number>,
+): string {
 	const remaining: string[] = [];
 	for (let i = 0; i < entries.length; i++) {
-		if (settled.has(i)) continue;
+		if (settled.has(i) || failed.has(i)) continue;
 		const entry = entries[i]!;
 		remaining.push(sanitizeSingleLine(entry.label, 40) || shortBlockId(entry.blockId));
 	}
@@ -222,7 +227,7 @@ function formatRemainingLabels(entries: readonly PaneEntry[], settled: ReadonlyS
 
 /**
  * Emits an immediate `0/N settled` update for a multi-pane wait, immediate updates whenever
- * `markSettled(index)` is called, and periodic elapsed-time ticks until `stop()` or abort.
+ * `markSettled(index)` or `markFailed(index)` is called, and periodic elapsed-time ticks until `stop()` or abort.
  */
 export function startFaninWaitProgress(options: {
 	readonly entries: readonly PaneEntry[];
@@ -230,21 +235,31 @@ export function startFaninWaitProgress(options: {
 	readonly intervalMs?: number;
 	readonly signal?: AbortSignal;
 	readonly onProgress: PaneWaitProgressCallback;
-}): { markSettled(index: number, summary?: string): void; stop(): void } {
+}): {
+	markSettled(index: number, summary?: string): void;
+	markFailed(index: number, summary?: string): void;
+	stop(): void;
+} {
 	const { entries, timers, signal, onProgress } = options;
 	const intervalMs = resolveIntervalMs(options.intervalMs);
 	const startMs = timers.nowMs();
 	const totalCount = entries.length;
 	const settled = new Set<number>();
+	const failed = new Set<number>();
 
 	const emitUpdate = (summary?: string): void => {
 		const elapsedSeconds = elapsedSecondsSince(timers, startMs);
 		const elapsed = formatElapsed(elapsedSeconds);
 		const settledCount = settled.size;
-		const remaining = formatRemainingLabels(entries, settled);
+		const failedCount = failed.size;
+		const remaining = formatRemainingLabels(entries, settled, failed);
 		const cleanSummary = summary ? sanitizeSingleLine(summary, MAX_CAPTURE_DETAIL_CHARS) : "";
 		const paneNoun = totalCount === 1 ? "pane" : "panes";
-		const parts = [`Waiting on ${totalCount} ${paneNoun} (${settledCount}/${totalCount} settled · ${elapsed})`];
+		const countSummary =
+			failedCount > 0
+				? `${settledCount}/${totalCount} settled, ${failedCount} failed`
+				: `${settledCount}/${totalCount} settled`;
+		const parts = [`Waiting on ${totalCount} ${paneNoun} (${countSummary} · ${elapsed})`];
 		if (remaining) parts.push(`remaining: ${remaining}`);
 		if (cleanSummary) parts.push(cleanSummary);
 		emitSafely(onProgress, {
@@ -254,6 +269,7 @@ export function startFaninWaitProgress(options: {
 				action: "wait",
 				elapsedSeconds,
 				settledCount,
+				...(failedCount > 0 ? { failedCount } : {}),
 				totalCount,
 				...(cleanSummary ? { latestLine: cleanSummary } : {}),
 			},
@@ -274,8 +290,15 @@ export function startFaninWaitProgress(options: {
 		markSettled(index: number, summary?: string): void {
 			if (scheduler.isStopped()) return;
 			if (!Number.isInteger(index) || index < 0 || index >= totalCount) return;
-			if (settled.has(index)) return;
+			if (settled.has(index) || failed.has(index)) return;
 			settled.add(index);
+			emitUpdate(summary);
+		},
+		markFailed(index: number, summary?: string): void {
+			if (scheduler.isStopped()) return;
+			if (!Number.isInteger(index) || index < 0 || index >= totalCount) return;
+			if (settled.has(index) || failed.has(index)) return;
+			failed.add(index);
 			emitUpdate(summary);
 		},
 		stop: scheduler.stop,
