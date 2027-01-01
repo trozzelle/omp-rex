@@ -1,4 +1,5 @@
-import type { OmpRexConfig } from "./config.ts";
+import type { OmpRexConfig, PaneWidgetMode } from "./config.ts";
+import { normalizeCaptureLines } from "./pane-output.ts";
 import {
 	formatPaneRef,
 	formatPaneSummary,
@@ -47,7 +48,13 @@ import {
 	buildServerFocusPickerItems,
 	buildUnwatchPickerItems,
 	buildWatchPickerItems,
+	createPeekOverlay,
+	type InteractiveRexUiComponent,
+	type PeekOverlayResult,
+	type PeekRefreshResult,
 	type PickerItem,
+	type RexUiHostLike,
+	type RexUiTheme,
 } from "./rex-ui.ts";
 import {
 	MAX_PRESET_NAME_CHARS,
@@ -72,7 +79,7 @@ import {
 	type RexProgramStatus,
 	type RuleVariant,
 } from "./rex.ts";
-import { sanitizeSingleLine } from "./text.ts";
+import { sanitizeBodyLine, sanitizeSingleLine } from "./text.ts";
 import { clearUnrefTimer, setUnrefTimer } from "./timers.ts";
 
 export interface RexCommandResult {
@@ -149,7 +156,24 @@ export interface RexCommandDeps {
 	readonly getSessionClients?: (sessionId: string) => Promise<SessionClientSummary | null>;
 	readonly nowMs?: () => number;
 	/** Interactive picker (OMP UI). When absent, commands that need a target keep their usage hints. */
-	readonly select?: (title: string, options: string[]) => Promise<string | undefined>;
+	readonly select?: (
+		title: string,
+		options: string[],
+		dialogOptions?: { readonly signal?: AbortSignal },
+	) => Promise<string | undefined>;
+	/** Current effective pane widget mode (including any session-local override). */
+	readonly getWidgetMode?: () => PaneWidgetMode;
+	/** Updates the session-local pane widget mode (null resets to configured default) and returns the applied mode. */
+	readonly setWidgetMode?: (mode: PaneWidgetMode | null) => PaneWidgetMode;
+	/** Opens an interactive OMP custom UI overlay (`ctx.ui.custom`). When absent (or when the host returns without mounting), `/rex peek` falls back to bounded text output. */
+	readonly openCustomOverlay?: <T>(
+		factory: (
+			host: RexUiHostLike,
+			theme: RexUiTheme | undefined,
+			done: (result: T) => void,
+		) => InteractiveRexUiComponent,
+		options?: { readonly overlay?: boolean; readonly signal?: AbortSignal },
+	) => Promise<T | undefined>;
 	readonly renderOmpLua?: (options: OmpLuaGenerationOptions) => {
 		readonly lua: string;
 		readonly initLuaHint: string;
@@ -167,6 +191,8 @@ const SUBCOMMANDS = [
 	"panes",
 	"agents",
 	"focus",
+	"peek",
+	"widget",
 	"watch",
 	"unwatch",
 	"clean",
@@ -179,6 +205,14 @@ const SUBCOMMANDS = [
 	"doctor",
 	"setup",
 ] as const;
+const WIDGET_ARGS = ["on", "off", "auto"] as const;
+const WIDGET_USAGE = "/rex widget [on|off|auto]";
+const PEEK_USAGE = "/rex peek [<target>] [--lines N]";
+const DEFAULT_PEEK_OVERLAY_LINES = 120;
+const DEFAULT_PEEK_FALLBACK_LINES = 40;
+const MIN_PEEK_LINES = 1;
+const MAX_PEEK_LINES = 500;
+const MAX_PEEK_FALLBACK_LINE_CHARS = 240;
 const AGENTS_FLAGS = ["--all", "--blocked", "--self"] as const;
 const AGENTS_FLAG_SET: ReadonlySet<string> = new Set(AGENTS_FLAGS);
 const WATCH_FLAGS = ["--writable", "--readonly", "--wake", "--no-wake"] as const;
@@ -253,23 +287,67 @@ function completeExclusiveOptions(
 	return matches.length > 0 ? matches : null;
 }
 
+function hasUnpairedSurrogate(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code >= 0xd800 && code <= 0xdbff) {
+			const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				i++;
+				continue;
+			}
+			return true;
+		}
+		if (code >= 0xdc00 && code <= 0xdfff) return true;
+	}
+	return false;
+}
+
+function isUnambiguousCompletionToken(token: string): boolean {
+	if (token.length === 0 || /\s/.test(token) || token.startsWith("-")) return false;
+	if (hasUnpairedSurrogate(token)) return false;
+	return sanitizeSingleLine(token, token.length + 1) === token;
+}
+
 /** Tracked panes whose label, short ID, or block ID starts with `current`, as completions. */
 function completePanes(
 	entries: readonly PaneEntry[],
 	current: string,
 	withPrefix: (candidate: string) => string,
+	allTracked: readonly PaneEntry[] = entries,
 ): Array<{ value: string; label: string }> {
-	return entries
-		.filter(
-			(e) =>
+	const out: Array<{ value: string; label: string }> = [];
+	for (const e of entries) {
+		const shortId = shortBlockId(e.blockId);
+		if (
+			!(
 				e.label.toLowerCase().startsWith(current) ||
-				shortBlockId(e.blockId).toLowerCase().startsWith(current) ||
-				e.blockId.toLowerCase().startsWith(current),
-		)
-		.map((e) => ({
-			value: withPrefix(shortBlockId(e.blockId)),
-			label: `${e.label} [${shortBlockId(e.blockId)}]`,
-		}));
+				shortId.toLowerCase().startsWith(current) ||
+				e.blockId.toLowerCase().startsWith(current)
+			)
+		) {
+			continue;
+		}
+		let targetToken: string | null = null;
+		for (const candidate of [shortId, e.label, e.blockId]) {
+			if (!isUnambiguousCompletionToken(candidate)) continue;
+			const resolved = resolveBlockTarget(candidate, allTracked, () => "");
+			if (resolved.ok && resolved.item.blockId === e.blockId && resolved.item.host === e.host) {
+				targetToken = candidate;
+				break;
+			}
+		}
+		if (targetToken === null) continue;
+		const cleanBlockId = display(e.blockId, 80);
+		const cleanShort = (cleanBlockId ? display(shortBlockId(cleanBlockId), 32) : "") || "pane";
+		const cleanLabel = display(e.label, MAX_PANE_LABEL_CHARS) || cleanShort;
+		const hostSuffix = e.host !== undefined ? ` @${display(e.host, MAX_HOST_CHARS)}` : "";
+		out.push({
+			value: withPrefix(targetToken),
+			label: `${cleanLabel} [${cleanShort}]${hostSuffix}`,
+		});
+	}
+	return out;
 }
 
 export function getRexArgumentCompletions(
@@ -356,6 +434,42 @@ export function getRexArgumentCompletions(
 		}
 		return null;
 	}
+	if (sub === "widget") {
+		if (leadingTokens.length > 1) return null;
+		const matches = WIDGET_ARGS.filter((arg) => arg.startsWith(current)).map((arg) => ({
+			value: withPrefix(arg),
+			label: arg,
+		}));
+		return matches.length > 0 ? matches : null;
+	}
+
+	if (sub === "peek") {
+		if (prevToken === "--lines") return null;
+		const used = leadingTokens.slice(1);
+		let hasLinesFlag = false;
+		let hasTarget = false;
+		for (let i = 0; i < used.length; i++) {
+			const token = used[i]!;
+			const lower = token.toLowerCase();
+			if (lower === "--lines") {
+				hasLinesFlag = true;
+				i++; // skip value token
+			} else if (lower.startsWith("--lines=")) {
+				hasLinesFlag = true;
+			} else if (!token.startsWith("-")) {
+				hasTarget = true;
+			}
+		}
+		const out: Array<{ value: string; label: string }> = [];
+		if (!hasLinesFlag && "--lines".startsWith(current)) {
+			out.push({ value: withPrefix("--lines"), label: "--lines" });
+		}
+		if (!hasTarget && !current.startsWith("-")) {
+			out.push(...completePanes(registry?.list() ?? [], current, withPrefix));
+		}
+		return out.length > 0 ? out : null;
+	}
+
 	if (sub === "focus" || (sub === "unwatch" && registry)) {
 		if (leadingTokens.length > 1) return null;
 		const out: Array<{ value: string; label: string }> = [];
@@ -364,7 +478,7 @@ export function getRexArgumentCompletions(
 		}
 		const tracked = registry?.list() ?? [];
 		const entries = sub === "unwatch" ? tracked.filter((e) => e.role === "watched") : tracked;
-		out.push(...completePanes(entries, current, withPrefix));
+		out.push(...completePanes(entries, current, withPrefix, tracked));
 		return out.length > 0 ? out : null;
 	}
 
@@ -565,21 +679,34 @@ async function pickItem(
 	select: SelectFn,
 	title: string,
 	items: readonly PickerItem[],
+	signal?: AbortSignal,
 ): Promise<PickOutcome> {
 	try {
-		const choice = await select(
-			title,
-			items.map((item) => item.label),
-		);
+		const options = items.map((item) => item.label);
+		const choice = signal ? await select(title, options, { signal }) : await select(title, options);
+		if (signal?.aborted) return {};
 		return { item: choice === undefined ? undefined : items.find((item) => item.label === choice) };
 	} catch (err) {
+		if (signal?.aborted) return {};
 		return {
 			failure: {
 				level: "error",
-				message: `Interactive picker failed: ${err instanceof Error ? err.message : String(err)}`,
+				message: `Interactive picker failed: ${display(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
 			},
 		};
 	}
+}
+
+/** Sanitizes a pane label, block ID, and optional host for human-facing display strings. */
+function displayPaneRef(label: string | undefined, blockId: string, host?: string): string {
+	const cleanBlockId = display(blockId, 80);
+	const cleanShort = (cleanBlockId ? display(shortBlockId(cleanBlockId), 32) : "") || "pane";
+	const cleanLabel = label !== undefined ? display(label, MAX_PANE_LABEL_CHARS) : "";
+	const base = cleanLabel
+		? formatPaneRef(cleanLabel, cleanShort)
+		: cleanBlockId || cleanShort;
+	const cleanHost = host !== undefined ? display(host, MAX_HOST_CHARS) : "";
+	return cleanHost ? `${base} on ${cleanHost}` : base;
 }
 
 async function handlePanes(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
@@ -818,7 +945,7 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 		const { blockId, label, host } = tracked.entry;
 		return { ok: true, blockId, label, host };
 	}
-	if (tracked.reason !== "not_found") return { ok: false, error: tracked.error };
+	if (tracked.reason !== "not_found") return { ok: false, error: display(tracked.error, MAX_ERROR_CHARS) };
 
 	// Every other source belongs to the local Rex server: a block is never matched to a tracked pane by its ID.
 	const local = (block: { readonly blockId: string; readonly label?: string }): FocusTarget => ({
@@ -828,18 +955,20 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 		host: undefined,
 	});
 
-	const notFound = (trimmed: string): string => `No Rex pane matching "${trimmed}".`;
+	const notFound = (trimmed: string): string => `No Rex pane matching "${display(trimmed, MAX_PANE_LABEL_CHARS)}".`;
 	const listErrors: string[] = [];
 	const currentSessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
+	if (deps.signal?.aborted) return { ok: false, error: "aborted" };
 	if (currentSessionId) {
-		const listed = await deps.rex.listBlocks(currentSessionId);
+		const listed = await deps.rex.listBlocks(currentSessionId, deps.signal);
+		if (deps.signal?.aborted) return { ok: false, error: "aborted" };
 		if (listed.ok) {
 			deps.onSessionBlocksListed?.(listed.blocks);
 			const matched = resolveBlockTarget(target, listed.blocks, notFound);
 			if (matched.ok) return local(matched.item);
-			if (matched.reason !== "not_found") return { ok: false, error: matched.error };
+			if (matched.reason !== "not_found") return { ok: false, error: display(matched.error, MAX_ERROR_CHARS) };
 		} else {
-			listErrors.push(listed.error);
+			listErrors.push(display(listed.error, MAX_ERROR_CHARS));
 		}
 	}
 
@@ -848,27 +977,29 @@ async function resolveFocusTarget(target: string, deps: RexCommandDeps): Promise
 	}
 
 	// Short IDs and labels listed by `/rex agents --all` can belong to other sessions.
-	const sessions = await deps.rex.listSessions();
+	const sessions = await deps.rex.listSessions(deps.signal);
+	if (deps.signal?.aborted) return { ok: false, error: "aborted" };
 	if (sessions.ok) {
 		const others = sessions.sessions.filter((s) => s.sessionId !== currentSessionId);
-		const listed = await listBlocksForSessions(deps.rex, others);
+		const listed = await listBlocksForSessions(deps.rex, others, deps.signal);
+		if (deps.signal?.aborted || listed.aborted) return { ok: false, error: "aborted" };
 		const blocks: RexBlockInfo[] = [];
 		for (const { res } of listed.listings) {
 			if (res.ok) blocks.push(...res.blocks);
-			else listErrors.push(res.error);
+			else listErrors.push(display(res.error, MAX_ERROR_CHARS));
 		}
 		const matched = resolveBlockTarget(target, blocks, notFound);
 		if (matched.ok) return local(matched.item);
-		if (matched.reason !== "not_found") return { ok: false, error: matched.error };
+		if (matched.reason !== "not_found") return { ok: false, error: display(matched.error, MAX_ERROR_CHARS) };
 	} else {
-		listErrors.push(sessions.error);
+		listErrors.push(display(sessions.error, MAX_ERROR_CHARS));
 	}
 
 	return {
 		ok: false,
 		error:
 			listErrors.length > 0
-				? `No Rex pane matching "${target}" (failed to list session blocks: ${listErrors[0]}).`
+				? `No Rex pane matching "${display(target, MAX_PANE_LABEL_CHARS)}" (failed to list session blocks: ${listErrors[0]}).`
 				: notFound(target),
 	};
 }
@@ -884,13 +1015,14 @@ async function focusBlockById(
 	deps: RexCommandDeps,
 	host?: string,
 ): Promise<RexCommandResult> {
-	const where = host !== undefined ? ` on ${display(host, MAX_HOST_CHARS)}` : "";
-	const ref = `${label ? formatPaneRef(label, blockId) : blockId}${where}`;
-	const focused = await deps.rex.focusBlock(blockId, undefined, paneServerScope({ host }));
+	if (deps.signal?.aborted) return CANCELLED;
+	const ref = displayPaneRef(label, blockId, host);
+	const focused = await deps.rex.focusBlock(blockId, deps.signal, paneServerScope({ host }));
+	if (deps.signal?.aborted) return CANCELLED;
 	if (!focused.ok) {
 		return {
 			level: "error",
-			message: `Failed to focus Rex pane ${ref}: ${focused.error}`,
+			message: `Failed to focus Rex pane ${ref}: ${display(focused.error, MAX_ERROR_CHARS)}`,
 		};
 	}
 
@@ -998,10 +1130,285 @@ async function handleFocus(
 	}
 
 	const resolved = await resolveFocusTarget(positional[0], deps);
+	if (deps.signal?.aborted) return CANCELLED;
 	if (!resolved.ok) {
-		return { level: "error", message: resolved.error };
+		return { level: "error", message: display(resolved.error, MAX_ERROR_CHARS) };
 	}
 	return focusBlockById(resolved.blockId, resolved.label, deps, resolved.host);
+}
+
+function handleWidget(tokens: readonly string[], deps: RexCommandDeps): RexCommandResult {
+	if (!deps.rexBlock) {
+		return {
+			level: "warning",
+			message: "Not running inside a Rex pane (REX_BLOCK unset). The live pane widget is only active inside Rex.",
+		};
+	}
+	if (tokens.length > 2) {
+		return { level: "warning", message: `Usage: ${WIDGET_USAGE}` };
+	}
+	const currentMode = deps.getWidgetMode?.() ?? deps.config.paneWidget;
+	if (tokens.length === 1) {
+		if (currentMode === "off") {
+			const nextMode: PaneWidgetMode = deps.config.paneWidget === "off" ? "auto" : deps.config.paneWidget;
+			const applied = deps.setWidgetMode ? deps.setWidgetMode(nextMode) : nextMode;
+			return { level: "info", message: `Rex pane widget enabled (${applied}).` };
+		}
+		deps.setWidgetMode?.("off");
+		return { level: "info", message: "Rex pane widget hidden (off)." };
+	}
+
+	const arg = tokens[1]!.toLowerCase();
+	if (arg === "on") {
+		const applied = deps.setWidgetMode ? deps.setWidgetMode("always") : "always";
+		return { level: "info", message: `Rex pane widget set to ${applied}.` };
+	}
+	if (arg === "auto" || arg === "off") {
+		const applied = deps.setWidgetMode ? deps.setWidgetMode(arg) : arg;
+		return {
+			level: "info",
+			message: arg === "off" ? "Rex pane widget hidden (off)." : `Rex pane widget set to ${applied}.`,
+		};
+	}
+	return {
+		level: "warning",
+		message: `Unknown /rex widget mode "${display(tokens[1]!, 40)}". Usage: ${WIDGET_USAGE}`,
+	};
+}
+
+type ParsedPeekArgs =
+	| { readonly ok: true; readonly target?: string; readonly lines?: number }
+	| { readonly ok: false; readonly error: string };
+
+function parsePeekLinesValue(raw: string): number | null {
+	if (!/^\d+$/.test(raw)) return null;
+	const parsed = Number.parseInt(raw, 10);
+	if (!Number.isSafeInteger(parsed) || parsed < MIN_PEEK_LINES) return null;
+	return Math.min(MAX_PEEK_LINES, parsed);
+}
+
+function parsePeekArgs(args: readonly string[]): ParsedPeekArgs {
+	let target: string | undefined;
+	let lines: number | undefined;
+	for (let i = 0; i < args.length; i++) {
+		const token = args[i]!;
+		const lower = token.toLowerCase();
+		if (lower === "--lines" || lower.startsWith("--lines=")) {
+			if (lines !== undefined) {
+				return { ok: false, error: `Duplicate --lines option. Usage: ${PEEK_USAGE}` };
+			}
+			let rawValue: string | undefined;
+			if (lower === "--lines") {
+				rawValue = args[i + 1];
+				if (rawValue === undefined) {
+					return { ok: false, error: `Missing value for --lines. Usage: ${PEEK_USAGE}` };
+				}
+				i++;
+			} else {
+				rawValue = token.slice("--lines=".length);
+			}
+			const parsed = parsePeekLinesValue(rawValue);
+			if (parsed === null) {
+				return {
+					ok: false,
+					error: `Invalid --lines value "${display(rawValue, 40)}" (expected an integer >= ${MIN_PEEK_LINES}). Usage: ${PEEK_USAGE}`,
+				};
+			}
+			lines = parsed;
+			continue;
+		}
+		if (token.startsWith("-")) {
+			return {
+				ok: false,
+				error: `Unknown /rex peek option "${display(token, 40)}". Usage: ${PEEK_USAGE}`,
+			};
+		}
+		if (target !== undefined) {
+			return {
+				ok: false,
+				error: `Unexpected argument "${display(token, 40)}". Usage: ${PEEK_USAGE}`,
+			};
+		}
+		target = token;
+	}
+	return { ok: true, target, lines };
+}
+
+function formatPeekSubtitle(entry: PaneEntry | undefined, host: string | undefined): string | undefined {
+	const parts: string[] = [];
+	if (host !== undefined) {
+		const cleanHost = display(host, MAX_HOST_CHARS);
+		if (cleanHost) parts.push(`@${cleanHost}`);
+	}
+	if (entry) {
+		parts.push(entry.role === "owned" && entry.workerMode ? `worker:${entry.workerMode}` : entry.role);
+		if (entry.state === "exited") {
+			parts.push(entry.lastExit ? `exited(${entry.lastExit.exitCode})` : "exited");
+		} else {
+			parts.push("running");
+		}
+	}
+	return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+async function resolvePeekViaPicker(
+	select: SelectFn,
+	deps: RexCommandDeps,
+): Promise<
+	| {
+			readonly kind: "picked";
+			readonly blockId: string;
+			readonly label: string | undefined;
+			readonly host: string | undefined;
+			readonly entry: PaneEntry | undefined;
+	  }
+	| { readonly kind: "result"; readonly result: RexCommandResult }
+> {
+	let siblings: RexBlockInfo[] = [];
+	const sessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
+	if (deps.signal?.aborted) return { kind: "result", result: CANCELLED };
+	if (deps.rexBlock && sessionId) {
+		const listed = await deps.rex.listBlocks(sessionId, deps.signal);
+		if (deps.signal?.aborted) return { kind: "result", result: CANCELLED };
+		if (listed.ok) {
+			deps.onSessionBlocksListed?.(listed.blocks);
+			siblings = getUntrackedSiblingTerminals(listed.blocks, deps.rexBlock, deps.registry);
+		}
+	}
+	const tracked = deps.registry.list();
+	const items = buildFocusPickerItems(tracked, siblings);
+	if (items.length === 0) {
+		return { kind: "result", result: { level: "info", message: "No Rex panes to peek." } };
+	}
+	const outcome = await pickItem(select, "Peek Rex pane", items, deps.signal);
+	if (deps.signal?.aborted) return { kind: "result", result: CANCELLED };
+	if (outcome.failure) return { kind: "result", result: outcome.failure };
+	const picked = outcome.item;
+	if (!picked) return { kind: "result", result: CANCELLED };
+	const entry = tracked.find((e) => e.blockId === picked.id && e.host === picked.host);
+	const label = entry?.label ?? siblings.find((b) => b.blockId === picked.id)?.label;
+	return { kind: "picked", blockId: picked.id, label, host: picked.host, entry };
+}
+
+async function handlePeek(
+	tokens: readonly string[],
+	deps: RexCommandDeps,
+): Promise<RexCommandResult> {
+	if (deps.signal?.aborted) return CANCELLED;
+	const parsed = parsePeekArgs(tokens.slice(1));
+	if (!parsed.ok) {
+		return { level: "warning", message: parsed.error };
+	}
+	const captureBlock = deps.rex.captureBlock;
+	if (!captureBlock) {
+		return { level: "error", message: "Rex pane capture is unavailable." };
+	}
+
+	let blockId: string;
+	let label: string | undefined;
+	let host: string | undefined;
+	let entry: PaneEntry | undefined;
+
+	if (parsed.target === undefined) {
+		if (!deps.select) {
+			return { level: "warning", message: `Usage: ${PEEK_USAGE}` };
+		}
+		const picked = await resolvePeekViaPicker(deps.select, deps);
+		if (picked.kind === "result") return picked.result;
+		blockId = picked.blockId;
+		label = picked.label;
+		host = picked.host;
+		entry = picked.entry;
+	} else {
+		const resolved = await resolveFocusTarget(parsed.target, deps);
+		if (deps.signal?.aborted) return CANCELLED;
+		if (!resolved.ok) {
+			return { level: "error", message: display(resolved.error, MAX_ERROR_CHARS) };
+		}
+		blockId = resolved.blockId;
+		label = resolved.label;
+		host = resolved.host;
+		entry = deps.registry.get(blockId, { host });
+	}
+
+	const hasOverlay = typeof deps.openCustomOverlay === "function";
+	const maxLines = parsed.lines ?? (hasOverlay ? DEFAULT_PEEK_OVERLAY_LINES : DEFAULT_PEEK_FALLBACK_LINES);
+	const scope = paneServerScope({ host });
+	const ref = displayPaneRef(label, blockId, host);
+
+	// Human-only inspection: never advances the agent's read cursor or mutates registry state.
+	const captureTail = async (signal?: AbortSignal): Promise<PeekRefreshResult> => {
+		const captured = await captureBlock.call(deps.rex, blockId, signal, scope);
+		if (!captured.ok) {
+			return { ok: false, error: captured.error };
+		}
+		const allLines = normalizeCaptureLines(captured.text);
+		const truncated = captured.truncated || allLines.length > maxLines;
+		const tail = allLines.length > maxLines ? allLines.slice(-maxLines) : allLines;
+		return { ok: true, lines: tail, truncated };
+	};
+
+	const initial = await captureTail(deps.signal);
+	if (deps.signal?.aborted) return CANCELLED;
+	if (!initial.ok) {
+		return {
+			level: "error",
+			message: `Failed to capture Rex pane ${ref}: ${display(initial.error, MAX_ERROR_CHARS)}`,
+		};
+	}
+
+	const cleanBlockId = display(blockId, 80);
+	const cleanShort = (cleanBlockId ? display(shortBlockId(cleanBlockId), 32) : "") || "pane";
+	const cleanLabel = label !== undefined ? display(label, MAX_PANE_LABEL_CHARS) : "";
+	const title = cleanLabel ? formatPaneRef(cleanLabel, cleanShort) : cleanShort;
+	const subtitle = formatPeekSubtitle(entry, host);
+
+	if (deps.openCustomOverlay) {
+		let mounted = false;
+		try {
+			const outcome = await deps.openCustomOverlay<PeekOverlayResult>(
+				(hostUi, theme, done) => {
+					mounted = true;
+					return createPeekOverlay({
+						title,
+						subtitle,
+						initialLines: initial.lines,
+						truncated: initial.truncated,
+						onRefresh: (refreshSignal) => captureTail(refreshSignal),
+						host: hostUi,
+						theme,
+						done,
+					});
+				},
+				{ overlay: true, signal: deps.signal },
+			);
+			if (deps.signal?.aborted) return CANCELLED;
+			if (mounted) {
+				if (outcome?.action === "focus") {
+					return focusBlockById(blockId, label, deps, host);
+				}
+				return { level: "info", message: `Closed peek of ${ref}.` };
+			}
+			// Host exposes `custom()` without mounting (e.g. RPC mode): fall through to bounded text fallback.
+		} catch (err) {
+			if (deps.signal?.aborted) return CANCELLED;
+			return {
+				level: "error",
+				message: `Peek overlay failed: ${display(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+			};
+		}
+	}
+
+	const fallbackLimit = parsed.lines ?? DEFAULT_PEEK_FALLBACK_LINES;
+	const fallbackTruncated = initial.truncated === true || initial.lines.length > fallbackLimit;
+	const fallbackLines =
+		initial.lines.length > fallbackLimit ? initial.lines.slice(-fallbackLimit) : initial.lines;
+	const header = `Peek ${ref}${subtitle ? ` (${subtitle})` : ""} — ${fallbackLines.length} line${fallbackLines.length === 1 ? "" : "s"}${fallbackTruncated ? " (truncated)" : ""}`;
+	if (fallbackLines.length === 0) {
+		return { level: "info", message: `${header}\n  (no output yet)` };
+	}
+	const body = fallbackLines.map((line) => `  ${sanitizeBodyLine(line, MAX_PEEK_FALLBACK_LINE_CHARS)}`);
+	return { level: "info", message: [header, ...body].join("\n") };
 }
 
 async function handleWatch(
@@ -1404,6 +1811,14 @@ async function handleClean(deps: RexCommandDeps): Promise<RexCommandResult> {
 	};
 }
 
+function formatPaneWidgetConfig(
+	configured: PaneWidgetMode,
+	effective: PaneWidgetMode | undefined,
+): string {
+	if (!effective || effective === configured) return configured;
+	return `${effective} (configured: ${configured})`;
+}
+
 function formatAmbientRadarConfig(
 	scope: OmpRexConfig["ambientRadar"],
 	mode: AmbientRadarTransportMode | undefined,
@@ -1443,7 +1858,7 @@ async function handleStatus(deps: RexCommandDeps): Promise<RexCommandResult> {
 		`  Tracked panes: ${ownedCount} owned, ${watchedCount} watched`,
 		...(remotePanes ? [`  Remote panes: ${remotePanes}`] : []),
 		...(managedForwards > 0 ? [`  Managed forwards: ${managedForwards}`] : []),
-		`  Config: sessionContext=${deps.config.sessionContext}, closeOwnedOnExit=${deps.config.closeOwnedOnExit}, defaultPlacement=${deps.config.defaultPlacement}, captureMaxLines=${deps.config.captureMaxLines}, wakeCooldownMs=${deps.config.wakeCooldownMs}, autoRename=${deps.config.autoRename}, statusBar=${deps.config.statusBar}, ambientRadar=${formatAmbientRadarConfig(deps.config.ambientRadar, deps.ambientRadarMode?.())}, shortcuts=(focus=${deps.config.shortcuts.focus === false ? "off" : deps.config.shortcuts.focus}, blocked=${deps.config.shortcuts.blocked === false ? "off" : deps.config.shortcuts.blocked})`,
+		`  Config: sessionContext=${deps.config.sessionContext}, closeOwnedOnExit=${deps.config.closeOwnedOnExit}, defaultPlacement=${deps.config.defaultPlacement}, captureMaxLines=${deps.config.captureMaxLines}, wakeCooldownMs=${deps.config.wakeCooldownMs}, autoRename=${deps.config.autoRename}, statusBar=${deps.config.statusBar}, paneWidget=${formatPaneWidgetConfig(deps.config.paneWidget, deps.getWidgetMode?.())}, ambientRadar=${formatAmbientRadarConfig(deps.config.ambientRadar, deps.ambientRadarMode?.())}, shortcuts=(focus=${deps.config.shortcuts.focus === false ? "off" : deps.config.shortcuts.focus}, blocked=${deps.config.shortcuts.blocked === false ? "off" : deps.config.shortcuts.blocked}, widget=${deps.config.shortcuts.widget === false ? "off" : deps.config.shortcuts.widget})`,
 	];
 
 	if (deps.configWarning) {
@@ -2045,6 +2460,10 @@ export async function runRexCommand(
 			return handleAgents(tokens, deps, nowMs);
 		case "focus":
 			return handleFocus(tokens, deps);
+		case "peek":
+			return handlePeek(tokens, deps);
+		case "widget":
+			return handleWidget(tokens, deps);
 		case "watch":
 			return handleWatch(tokens, deps, nowMs);
 		case "unwatch":
@@ -2068,7 +2487,7 @@ export async function runRexCommand(
 		default:
 			return {
 				level: "warning",
-				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | doctor | setup [--dry-run|--apply] | panes [--host <host> [--session <session>]] | agents [--all] [--blocked] [--self] [--host <host> [--session <session>]] | focus <target> | focus [--all] | watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | layout [list | <preset>] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
+				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | doctor | setup [--dry-run|--apply] | panes [--host <host> [--session <session>]] | agents [--all] [--blocked] [--self] [--host <host> [--session <session>]] | focus <target> | focus [--all] | peek [<target>] [--lines N] | widget [on|off|auto] | watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | layout [list | <preset>] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
 			};
 	}
 }

@@ -4855,7 +4855,7 @@ describe("omp-rex Phase 9 server-wide event-driven ambient radar", () => {
 		// Disabled shortcuts config: skips disabled keys
 		const custom = createFakePi();
 		createOmpRexExtension({
-			config: { ...DEFAULT_CONFIG, shortcuts: { focus: false, blocked: "alt+b" } },
+			config: { ...DEFAULT_CONFIG, shortcuts: { focus: false, blocked: "alt+b", widget: false } },
 			env: { REX_BLOCK: "block:01a2-self00" },
 			argv: ["omp", "cli.ts"],
 			rexProcess: proc,
@@ -4863,5 +4863,266 @@ describe("omp-rex Phase 9 server-wide event-driven ambient radar", () => {
 		expect(custom.shortcuts.has("ctrl+alt+r")).toBe(false);
 		expect(custom.shortcuts.has("alt+b")).toBe(true);
 		expect(custom.shortcuts.size).toBe(1);
+	});
+
+	test("mounts live pane widget via setWidget, toggles via shortcut and /rex widget, enforces outside-Rex/subagent isolation, and wires /rex peek custom overlay", async () => {
+		const focused: string[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "block" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							session_id: "session:s1",
+							block: {
+								block_id: "block:01a2-self00",
+								label: "omp",
+								creator_name: "com.superlogical.terminal",
+								flavor: "terminal",
+								placement: "tiled",
+							},
+						}),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:01a2-self00",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "terminal",
+									placement: "tiled",
+								},
+							],
+						}),
+					};
+				}
+				if (args[0] === "split") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							block_ids: ["block:01a2-dev999"],
+						}),
+					};
+				}
+				if (args[0] === "capture" && args[1] === "-b") {
+					return { ok: true, stdout: "listening on :3000\nready\n" };
+				}
+				if (args[0] === "block" && args[1] === "focus" && args[2]) {
+					focused.push(args[2]);
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+
+		// Outside Rex: 0 shortcuts registered and setWidget never mounted with content
+		const outside = createFakePi();
+		createOmpRexExtension({
+			config: { ...DEFAULT_CONFIG, paneWidget: "always" },
+			env: {},
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(outside.pi);
+		expect(outside.shortcuts.size).toBe(0);
+		const outsideWidgets: Array<{ key: string; content: unknown }> = [];
+		await outside.handlers.get("session_start")?.({}, {
+			hasUI: true,
+			ui: {
+				setWidget: (key, content) => outsideWidgets.push({ key, content }),
+			},
+		});
+		expect(outsideWidgets.every((w) => w.content === undefined)).toBe(true);
+
+		// Inside Rex with default config: 3 shortcuts (focus, blocked, widget)
+		const inside = createFakePi();
+		createOmpRexExtension({
+			config: DEFAULT_CONFIG,
+			env: { REX_BLOCK: "block:01a2-self00" },
+			argv: ["omp", "cli.ts"],
+			rexProcess: proc,
+		})(inside.pi);
+		expect(inside.shortcuts.size).toBe(3);
+		expect(inside.shortcuts.has("ctrl+alt+r")).toBe(true);
+		expect(inside.shortcuts.has("ctrl+alt+b")).toBe(true);
+		expect(inside.shortcuts.has("ctrl+alt+w")).toBe(true);
+
+		// Contract-faithful OMP setWidget mock: accepts undefined, string[], or (ui, theme) => rows factory.
+		const fakeHost = { requestRender: () => {}, size: () => ({ columns: 100, rows: 30 }) };
+		const fakeTheme = { fg: (_color: string, text: string) => text };
+		const widgetUpdates: Array<{
+			key: string;
+			lines: string[] | undefined;
+			placement: string | undefined;
+		}> = [];
+		const notes: Array<{ msg: string; level: string }> = [];
+		const mainCtx = {
+			hasUI: true,
+			ui: {
+				notify: (msg: string, level: "info" | "warning" | "error") => notes.push({ msg, level }),
+				setWidget: (
+					key: string,
+					content:
+						| readonly string[]
+						| ((ui: typeof fakeHost, theme: typeof fakeTheme) => { render(width: number): string[] })
+						| undefined,
+					opts?: { readonly placement?: "aboveEditor" | "belowEditor" },
+				) => {
+					if (content === undefined) {
+						widgetUpdates.push({ key, lines: undefined, placement: opts?.placement });
+						return;
+					}
+					if (Array.isArray(content)) {
+						widgetUpdates.push({ key, lines: [...content], placement: opts?.placement });
+						return;
+					}
+					if (typeof content !== "function") {
+						throw new TypeError("factory is not a function");
+					}
+					const rendered = content(fakeHost, fakeTheme).render(100);
+					widgetUpdates.push({ key, lines: rendered, placement: opts?.placement });
+				},
+			},
+		};
+
+		// 0 tracked panes in auto mode -> widget hidden (undefined)
+		await inside.handlers.get("session_start")?.({}, mainCtx);
+		expect(widgetUpdates.at(-1)?.key).toBe("omp-rex:panes");
+		expect(widgetUpdates.at(-1)?.lines).toBeUndefined();
+		expect(widgetUpdates.at(-1)?.placement).toBe("aboveEditor");
+
+		// Spawning a companion pane mounts the aboveEditor widget factory containing the pane label
+		const paneTool = inside.tools.get("rex_pane")!;
+		await paneTool.execute("call-spawn", {
+			action: "spawn",
+			label: "api-server",
+			command: ["bun", "run", "dev"],
+		});
+		const mounted = widgetUpdates.at(-1);
+		expect(mounted?.key).toBe("omp-rex:panes");
+		expect(mounted?.placement).toBe("aboveEditor");
+		expect(mounted?.lines).toBeDefined();
+		expect(mounted!.lines!.join("\n")).toContain("api-server");
+
+		// ctrl+alt+w shortcut hides widget, pressing again restores it
+		await inside.shortcuts.get("ctrl+alt+w")!.handler(mainCtx);
+		expect(widgetUpdates.at(-1)?.lines).toBeUndefined();
+		expect(notes.at(-1)?.msg).toContain("off");
+
+		await inside.shortcuts.get("ctrl+alt+w")!.handler(mainCtx);
+		expect(widgetUpdates.at(-1)?.lines).toBeDefined();
+		expect(widgetUpdates.at(-1)!.lines!.join("\n")).toContain("api-server");
+
+		// Subagent context: shortcut, hooks, and /rex commands never mutate main UI or call setWidget/custom
+		const subWidgets: unknown[] = [];
+		const subNotes: string[] = [];
+		let subCustomCalled = false;
+		const subCtx = {
+			hasUI: true,
+			agent: { kind: "sub" as const },
+			ui: {
+				notify: (m: string) => subNotes.push(m),
+				setWidget: (_k: string, content: unknown) => subWidgets.push(content),
+				custom: async () => {
+					subCustomCalled = true;
+					return undefined;
+				},
+			},
+		};
+		const widgetCountBeforeSub = widgetUpdates.length;
+		await inside.shortcuts.get("ctrl+alt+w")!.handler(subCtx);
+		await inside.handlers.get("session_start")?.({}, subCtx);
+		await inside.commands.get("rex")!.handler("widget off", subCtx);
+		await inside.commands.get("rex")!.handler("peek api-server", subCtx);
+		expect(subWidgets).toEqual([]);
+		expect(subNotes).toEqual([]);
+		expect(subCustomCalled).toBe(false);
+		expect(widgetUpdates.length).toBe(widgetCountBeforeSub);
+
+		// /rex peek invokes ctx.ui.custom with { overlay: true, signal } and focuses on 'f'
+		const rexCmd = inside.commands.get("rex")!;
+		const customCalls: Array<{ overlay?: boolean; hasSignal: boolean }> = [];
+		let peekRendered = "";
+		await rexCmd.handler("peek api-server", {
+			...mainCtx,
+			ui: {
+				...mainCtx.ui,
+				custom: async (factory, opts) => {
+					customCalls.push({ overlay: opts?.overlay, hasSignal: opts?.signal instanceof AbortSignal });
+					let resolved: unknown;
+					const host = { requestRender: () => {}, size: () => ({ columns: 80, rows: 24 }) };
+					const comp = await factory(host, { fg: (_c, t) => t }, {}, (r) => {
+						resolved = r;
+					});
+					peekRendered = comp.render(80).join("\n");
+					comp.handleInput("f");
+					comp.dispose();
+					return resolved as never;
+				},
+			},
+		});
+		expect(customCalls).toEqual([{ overlay: true, hasSignal: true }]);
+		expect(peekRendered).toContain("listening on :3000");
+		expect(focused).toEqual(["block:01a2-dev999"]);
+
+		// /rex peek closing with 'q' does not focus again
+		await rexCmd.handler("peek api-server", {
+			...mainCtx,
+			ui: {
+				...mainCtx.ui,
+				custom: async (factory) => {
+					let resolved: unknown;
+					const host = { requestRender: () => {}, size: () => ({ columns: 80, rows: 24 }) };
+					const comp = await factory(host, { fg: (_c, t) => t }, {}, (r) => {
+						resolved = r;
+					});
+					comp.handleInput("q");
+					comp.dispose();
+					return resolved as never;
+				},
+			},
+		});
+		expect(focused).toEqual(["block:01a2-dev999"]);
+
+		// Unsupported host whose custom() returns undefined without mounting falls back to notification text
+		const rpcNotes: Array<{ msg: string; level: string }> = [];
+		await rexCmd.handler("peek api-server", {
+			...mainCtx,
+			ui: {
+				...mainCtx.ui,
+				notify: (msg, level) => rpcNotes.push({ msg, level }),
+				custom: async () => undefined,
+			},
+		});
+		expect(rpcNotes.at(-1)?.level).toBe("info");
+		expect(rpcNotes.at(-1)?.msg).toContain("listening on :3000");
+		expect(rpcNotes.at(-1)?.msg).not.toContain("Closed peek");
+
+		// session_tree preserves widgetModeOverride within the same session; session_switch resets it
+		await rexCmd.handler("widget on", mainCtx);
+		expect(widgetUpdates.at(-1)?.lines).toBeDefined();
+		await inside.handlers.get("session_tree")?.({}, mainCtx);
+		expect(widgetUpdates.at(-1)?.lines).toBeDefined();
+		await inside.handlers.get("session_switch")?.({}, mainCtx);
+		// With 0 panes in new session and override reset to "auto", widget clears to undefined
+		expect(widgetUpdates.at(-1)?.lines).toBeUndefined();
+		const statusNotes: string[] = [];
+		await rexCmd.handler("status", {
+			...mainCtx,
+			ui: { ...mainCtx.ui, notify: (m) => statusNotes.push(m) },
+		});
+		expect(statusNotes.at(-1)).toContain("paneWidget=auto");
+		expect(statusNotes.at(-1)).not.toContain("(configured:");
+
+		// session_shutdown clears omp-rex:panes with undefined and blocks post-shutdown shortcut notifications
+		await inside.handlers.get("session_shutdown")?.({}, mainCtx);
+		expect(widgetUpdates.at(-1)?.key).toBe("omp-rex:panes");
+		expect(widgetUpdates.at(-1)?.lines).toBeUndefined();
+		const noteCountAtShutdown = notes.length;
+		await inside.shortcuts.get("ctrl+alt+w")!.handler(mainCtx);
+		expect(notes.length).toBe(noteCountAtShutdown);
 	});
 });

@@ -9,12 +9,21 @@ import {
 	buildServerFocusPickerItems,
 	buildUnwatchPickerItems,
 	buildWatchPickerItems,
+	clipCells,
+	createPeekOverlay,
+	DEFAULT_PEEK_VIEWPORT_ROWS,
+	displayCellWidth,
 	formatRexStatusBar,
+	MAX_WIDGET_PANES,
 	renderPaneEventCard,
 	renderRexPaneCall,
 	renderRexPaneResult,
+	renderRexPaneWidget,
 	renderRexRemoteCall,
 	renderRexRemoteResult,
+	type PeekOverlayResult,
+	type PeekRefreshResult,
+	type RexUiHostLike,
 	type RexUiTheme,
 	type ToolResultLike,
 } from "../src/rex-ui.ts";
@@ -1260,5 +1269,655 @@ describe("renderRexRemoteResult", () => {
 			"<toolOutput>      const x   = 1;</toolOutput>",
 			"<toolOutput>    }</toolOutput>",
 		]);
+	});
+});
+
+describe("renderRexPaneWidget", () => {
+	test("respects off, auto, and always visibility modes", () => {
+		const sample = [pane("block:a1")];
+		expect(
+			renderRexPaneWidget(sample, "running", {
+				mode: "off",
+				ambient: { otherBlocked: 2, otherErrored: 1 },
+			}),
+		).toBeUndefined();
+
+		expect(
+			renderRexPaneWidget([], "reconnecting", {
+				mode: "auto",
+				ambient: { otherBlocked: 0, otherErrored: 0 },
+			}),
+		).toBeUndefined();
+
+		const alwaysEmpty = renderRexPaneWidget([], "idle", { mode: "always" }, markerTheme);
+		expect(alwaysEmpty?.render(80)).toEqual(["<dim>Rex panes: none tracked (/rex watch)</dim>"]);
+		expect(stripThemeTags(alwaysEmpty?.render(20)?.[0] ?? "")).toBe("Rex panes: none tra…");
+
+		const autoAmbient = renderRexPaneWidget(
+			[],
+			"running",
+			{ mode: "auto", ambient: { otherBlocked: 2, otherErrored: 0 } },
+			markerTheme,
+		);
+		expect(autoAmbient?.render(120)).toEqual([
+			"<accent>Rex panes</accent><warning> · 2 other blocked!</warning>",
+			"<dim>/rex peek <pane></dim>",
+		]);
+
+		const alwaysErrorAmbient = renderRexPaneWidget(
+			[],
+			"reconnecting",
+			{ mode: "always", ambient: { otherBlocked: 0, otherErrored: 1 } },
+			markerTheme,
+		);
+		expect(alwaysErrorAmbient?.render(120)).toEqual([
+			"<accent>Rex panes</accent><warning> (reconnecting)</warning><error> · 1 other error</error>",
+			"<dim>/rex peek <pane></dim>",
+		]);
+	});
+
+	test("sorts by urgency with stable ties and caps at MAX_WIDGET_PANES with overflow hint", () => {
+		expect(MAX_WIDGET_PANES).toBe(5);
+		const entries = [
+			pane("block:calm-1", { label: "calm-1" }),
+			withStatus("block:work-1", "working", { label: "work-1" }),
+			pane("block:err-1", { label: "err-1", state: "exited", lastExit: { exitCode: 2, at: 1 } }),
+			withStatus("block:calm-2", "done", { label: "calm-2" }),
+			withStatus("block:blk-1", "blocked", { label: "blk-1", programStatus: { state: "blocked", kind: "permission" } }),
+			withStatus("block:work-2", "working", { label: "work-2" }),
+			withStatus("block:err-2", "error", { label: "err-2" }),
+		];
+
+		const widget = renderRexPaneWidget(
+			entries,
+			"running",
+			{
+				mode: "auto",
+				shortcuts: { focus: "ctrl+alt+r", blocked: "ctrl+alt+b", widget: "ctrl+alt+w" },
+			},
+			markerTheme,
+		);
+		const lines = widget?.render(200) ?? [];
+		expect(lines).toHaveLength(7);
+		expect(lines[0]).toBe("<accent>Rex panes (7)</accent>");
+		expect(lines.slice(1, 6).map(stripThemeTags)).toEqual([
+			"  ! blk-1 [blk-1] · blocked(permission)",
+			"  ✗ err-1 [err-1] · exited(2)",
+			"  ✗ err-2 [err-2] · error",
+			"  ● work-1 [work-1] · working",
+			"  ● work-2 [work-2] · working",
+		]);
+		expect(lines[6]).toBe(
+			"<dim>… +2 more · ctrl+alt+r focus · /rex peek <pane> · ctrl+alt+w hide</dim>",
+		);
+	});
+
+	test("renders glyphs, colors, tags, up to 3 ports, and respects disabled shortcuts", () => {
+		const entries = [
+			withStatus("block:b1", "blocked", {
+				label: "agent",
+				role: "owned",
+				workerMode: "interactive",
+				host: "gpu-box",
+				programStatus: { state: "blocked", kind: "input", title: "Need input" },
+			}),
+			pane("block:e1", {
+				label: "ci",
+				role: "watched",
+				progress: { state: "error" },
+			}),
+			pane("block:p1", {
+				label: "dev",
+				progress: { state: "set", progress: 65 },
+				ports: [
+					{ address: "127.0.0.1", port: 3000, protocol: "tcp" },
+					{ address: "127.0.0.1", port: 5173, protocol: "tcp" },
+					{ address: "127.0.0.1", port: 8080, protocol: "tcp" },
+					{ address: "127.0.0.1", port: 9222, protocol: "tcp" },
+				],
+			}),
+			pane("block:p2", {
+				label: "indet",
+				progress: { state: "indeterminate" },
+			}),
+			pane("block:c1", {
+				label: "shell",
+				foreground: { pid: 10, name: "zsh" },
+			}),
+		];
+
+		const widget = renderRexPaneWidget(
+			entries,
+			"reconnecting",
+			{
+				mode: "auto",
+				ambient: { otherBlocked: 0, otherErrored: 2 },
+				shortcuts: { focus: false, blocked: "ctrl+alt+b", widget: "ctrl+alt+w" },
+			},
+			markerTheme,
+		);
+		const lines = widget?.render(200) ?? [];
+		expect(lines).toEqual([
+			"<accent>Rex panes (5)</accent><warning> (reconnecting)</warning><error> · 2 other errors</error>",
+			"<warning>  ! agent [b1] worker @gpu-box</warning><dim> · blocked(input): Need input</dim>",
+			"<error>  ✗ ci [e1] watched</error><dim> · running (error)</dim>",
+			"<accent>  ● dev [p1]</accent><dim> · running (65%) · ports: 3000,5173,8080</dim>",
+			"<accent>  ● indet [p2]</accent><dim> · running (busy)</dim>",
+			"<dim>  ○ shell [c1] · running: zsh</dim>",
+			"<dim>/rex peek <pane> · ctrl+alt+w hide</dim>",
+		]);
+	});
+
+	test("sanitizes untrusted pane strings and clips every line to width", () => {
+		const evil = withStatus("block:evil123", "blocked", {
+			label: "bad\u001b[31m\n\rname\u202e",
+			host: "h\u0007ost\u001b]0;x\u0007",
+			programStatus: { state: "blocked", title: "hi\u0000\u200bthere" },
+		});
+		const widget = renderRexPaneWidget(
+			[evil],
+			"reconnecting",
+			{ mode: "always", ambient: { otherBlocked: 1, otherErrored: 0 } },
+			markerTheme,
+		);
+		for (const width of [1, 10, 20, 40, 80]) {
+			const lines = widget?.render(width) ?? [];
+			for (const line of lines) {
+				const plain = stripThemeTags(line);
+				expect(Array.from(plain).length).toBeLessThanOrEqual(width);
+				expect(plain).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u200b\u202e]/);
+				expect(plain).not.toContain("\u001b");
+			}
+		}
+	});
+});
+
+describe("createPeekOverlay", () => {
+	function makeHost(rows = 28, columns = 80): RexUiHostLike & { renderCount: number; rows: number } {
+		return {
+			renderCount: 0,
+			rows,
+			requestRender() {
+				this.renderCount++;
+			},
+			size() {
+				return { columns, rows: this.rows };
+			},
+		};
+	}
+
+	function makeLines(count: number): string[] {
+		return Array.from({ length: count }, (_, i) => `line ${i + 1}`);
+	}
+
+	test("renders empty state, omits refresh hint when onRefresh is absent, and sanitizes untrusted text", () => {
+		const host = makeHost(28);
+		const results: PeekOverlayResult[] = [];
+		const overlay = createPeekOverlay({
+			title: "ev\u001b[31mil\npane\u202e",
+			subtitle: "sub\u0007title",
+			initialLines: [],
+			host,
+			theme: markerTheme,
+			done: (r) => results.push(r),
+		});
+
+		const lines = overlay.render(80);
+		expect(lines).toHaveLength(3);
+		expect(stripThemeTags(lines[0]).startsWith("ev il pane · sub title")).toBe(true);
+		expect(stripThemeTags(lines[0]).endsWith("empty")).toBe(true);
+		expect(Array.from(stripThemeTags(lines[0])).length).toBe(80);
+		expect(lines[1]).toBe("<dim>(no output)</dim>");
+		expect(lines[2]).toBe("<dim>j/k ↑/↓ scroll · u/d page · g/G top/end · f focus · q/Esc close</dim>");
+
+		const indented = createPeekOverlay({
+			title: "code",
+			initialLines: ["  if (x) {", "    const a   = \u001b[32m1\u001b[0m;\u202e\u0007", "  }"],
+			truncated: true,
+			host,
+			theme: markerTheme,
+			done: () => {},
+		});
+		const codeLines = indented.render(80);
+		expect(stripThemeTags(codeLines[0])).toContain("lines 1-3 of 3 (truncated)");
+		expect(codeLines.slice(1, 4)).toEqual([
+			"<toolOutput>  if (x) {</toolOutput>",
+			"<toolOutput>    const a   = 1;</toolOutput>",
+			"<toolOutput>  }</toolOutput>",
+		]);
+	});
+
+	test("computes viewport height from host rows with clamping and non-finite fallback", () => {
+		expect(DEFAULT_PEEK_VIEWPORT_ROWS).toBe(20);
+		const makeCountCheck = (rows: number) => {
+			const overlay = createPeekOverlay({
+				title: "t",
+				initialLines: makeLines(50),
+				host: makeHost(rows),
+				done: () => {},
+			});
+			// header + viewport body lines + footer
+			return overlay.render(80).length - 2;
+		};
+		expect(makeCountCheck(10)).toBe(6);
+		expect(makeCountCheck(18)).toBe(10);
+		expect(makeCountCheck(60)).toBe(30);
+		expect(makeCountCheck(Number.NaN)).toBe(DEFAULT_PEEK_VIEWPORT_ROWS);
+		expect(makeCountCheck(Number.POSITIVE_INFINITY)).toBe(DEFAULT_PEEK_VIEWPORT_ROWS);
+	});
+
+	test("starts at tail and handles all scroll keys with requestRender only on change", () => {
+		const host = makeHost(18); // viewport = 10
+		const overlay = createPeekOverlay({
+			title: "logs",
+			initialLines: makeLines(30),
+			host,
+			done: () => {},
+		});
+
+		const header = () => overlay.render(80)[0];
+		expect(header()).toContain("lines 21-30 of 30");
+
+		// Already at bottom: j / Down should not re-render
+		overlay.handleInput("j");
+		overlay.handleInput("\x1b[B");
+		expect(host.renderCount).toBe(0);
+
+		overlay.handleInput("k");
+		expect(host.renderCount).toBe(1);
+		expect(header()).toContain("lines 20-29 of 30");
+
+		overlay.handleInput("\x1b[A");
+		expect(host.renderCount).toBe(2);
+		expect(header()).toContain("lines 19-28 of 30");
+
+		overlay.handleInput("j");
+		expect(header()).toContain("lines 20-29 of 30");
+		overlay.handleInput("\x1b[B");
+		expect(header()).toContain("lines 21-30 of 30");
+
+		// Page up/down (floor(10 / 2) = 5)
+		overlay.handleInput("u");
+		expect(header()).toContain("lines 16-25 of 30");
+		overlay.handleInput("\x1b[5~");
+		expect(header()).toContain("lines 11-20 of 30");
+		overlay.handleInput("d");
+		expect(header()).toContain("lines 16-25 of 30");
+		overlay.handleInput("\x1b[6~");
+		expect(header()).toContain("lines 21-30 of 30");
+
+		// Top / bottom jumps
+		overlay.handleInput("g");
+		expect(header()).toContain("lines 1-10 of 30");
+		const rendersAtTop = host.renderCount;
+		overlay.handleInput("k");
+		expect(host.renderCount).toBe(rendersAtTop);
+
+		overlay.handleInput("G");
+		expect(header()).toContain("lines 21-30 of 30");
+	});
+
+	test("clips header, error, body, and footer cleanly to narrow widths", () => {
+		const host = makeHost(14);
+		const overlay = createPeekOverlay({
+			title: "very-long-pane-title",
+			subtitle: "remote-host-name",
+			initialLines: ["abcdefghijklmnopqrstuvwxyz0123456789"],
+			host,
+			theme: markerTheme,
+			done: () => {},
+		});
+		for (const width of [8, 20, 40]) {
+			for (const line of overlay.render(width)) {
+				expect(Array.from(stripThemeTags(line)).length).toBeLessThanOrEqual(width);
+			}
+		}
+	});
+
+	test("supports single-flight r refresh, stick-to-bottom, scroll preservation, and error banners", async () => {
+		const host = makeHost(18); // viewport = 10
+		let calls = 0;
+		let resolveNext: ((value: PeekRefreshResult) => void) | undefined;
+		const overlay = createPeekOverlay({
+			title: "worker",
+			initialLines: makeLines(20),
+			onRefresh: () => {
+				calls++;
+				return new Promise((resolve) => {
+					resolveNext = resolve;
+				});
+			},
+			host,
+			theme: markerTheme,
+			done: () => {},
+		});
+
+		expect(overlay.render(100)[overlay.render(100).length - 1]).toContain("r refresh · f focus");
+		expect(stripThemeTags(overlay.render(100)[0])).toContain("lines 11-20 of 20");
+
+		// Trigger single-flight refresh while pinned to bottom
+		overlay.handleInput("r");
+		overlay.handleInput("r");
+		expect(calls).toBe(1);
+		expect(host.renderCount).toBe(1);
+		expect(stripThemeTags(overlay.render(100)[0])).toContain("refreshing…");
+
+		resolveNext!({ ok: true, lines: makeLines(25), truncated: true });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(host.renderCount).toBe(2);
+		expect(stripThemeTags(overlay.render(100)[0])).toContain("lines 16-25 of 25 (truncated)");
+		expect(stripThemeTags(overlay.render(100)[0])).not.toContain("refreshing…");
+
+		// Scroll up so user is no longer pinned to bottom; refresh preserves offset
+		overlay.handleInput("g");
+		expect(stripThemeTags(overlay.render(100)[0])).toContain("lines 1-10 of 25");
+		overlay.handleInput("r");
+		resolveNext!({ ok: true, lines: makeLines(35), truncated: false });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(stripThemeTags(overlay.render(100)[0])).toContain("lines 1-10 of 35");
+		expect(stripThemeTags(overlay.render(100)[0])).not.toContain("(truncated)");
+
+		// Error result shows sanitized error banner; subsequent success clears it
+		overlay.handleInput("r");
+		resolveNext!({ ok: false, error: "pane \u001b[31mclosed\u001b[0m\nnow" });
+		await Promise.resolve();
+		await Promise.resolve();
+		const withErr = overlay.render(100);
+		expect(withErr[1]).toBe("<error>pane closed now</error>");
+
+		overlay.handleInput("r");
+		resolveNext!({ ok: true, lines: ["recovered"] });
+		await Promise.resolve();
+		await Promise.resolve();
+		const clearedErr = overlay.render(100);
+		expect(clearedErr[1]).toBe("<toolOutput>recovered</toolOutput>");
+
+		// Rejected promise also turns into sanitized error banner
+		const rejectingOverlay = createPeekOverlay({
+			title: "worker",
+			initialLines: ["ok"],
+			onRefresh: async () => {
+				throw new Error("boom\u0007\u202e!");
+			},
+			host: makeHost(18),
+			theme: markerTheme,
+			done: () => {},
+		});
+		rejectingOverlay.handleInput("r");
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(rejectingOverlay.render(100)[1]).toBe("<error>boom !</error>");
+	});
+
+	test("f, q, Esc, Ctrl+C close once and abort in-flight refresh; dispose suppresses future callbacks", async () => {
+		for (const [key, expected] of [
+			["f", { action: "focus" }],
+			["q", { action: "close" }],
+			["\x1b", { action: "close" }],
+			["\x03", { action: "close" }],
+		] as const) {
+			const host = makeHost(18);
+			const results: PeekOverlayResult[] = [];
+			let aborted = false;
+			let resolveRefresh: ((value: PeekRefreshResult) => void) | undefined;
+			const overlay = createPeekOverlay({
+				title: "pane",
+				initialLines: ["hello"],
+				onRefresh: (signal) => {
+					signal.addEventListener("abort", () => {
+						aborted = true;
+					});
+					return new Promise((resolve) => {
+						resolveRefresh = resolve;
+					});
+				},
+				host,
+				done: (r) => results.push(r),
+			});
+
+			overlay.handleInput("r");
+			overlay.handleInput(key);
+			expect(aborted).toBe(true);
+			expect(results).toEqual([expected]);
+
+			// Subsequent inputs and delayed resolution are ignored
+			const rendersAfterClose = host.renderCount;
+			overlay.handleInput("q");
+			overlay.handleInput("j");
+			overlay.dispose();
+			resolveRefresh!({ ok: true, lines: ["late"] });
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(results).toEqual([expected]);
+			expect(host.renderCount).toBe(rendersAfterClose);
+		}
+
+		// dispose() while refresh is in flight aborts signal and suppresses render/done
+		const host = makeHost(18);
+		const results: PeekOverlayResult[] = [];
+		let aborted = false;
+		let rejectRefresh: ((err: unknown) => void) | undefined;
+		const overlay = createPeekOverlay({
+			title: "pane",
+			initialLines: ["hello"],
+			onRefresh: (signal) => {
+				signal.addEventListener("abort", () => {
+					aborted = true;
+				});
+				return new Promise((_, reject) => {
+					rejectRefresh = reject;
+				});
+			},
+			host,
+			done: (r) => results.push(r),
+		});
+		overlay.handleInput("r");
+		const rendersBeforeDispose = host.renderCount;
+		overlay.dispose();
+		expect(aborted).toBe(true);
+		rejectRefresh!(new Error("aborted"));
+		await Promise.resolve();
+		await Promise.resolve();
+		overlay.handleInput("f");
+		expect(host.renderCount).toBe(rendersBeforeDispose);
+		expect(results).toEqual([]);
+	});
+
+	test("handles wide CJK/emoji/combining cell widths, progress-only widget ranking, control-only blockId fallback, Kitty/app-cursor keys, and short terminal heights", async () => {
+		// M5: displayCellWidth and clipCells respect CJK (width 2), combining marks (width 0), emoji, and unpaired surrogates
+		expect(displayCellWidth("中文")).toBe(4);
+		expect(displayCellWidth("e\u0301")).toBe(1);
+		expect(displayCellWidth("🚀")).toBe(2);
+		expect(clipCells("中文测试", 5)).toBe("中文…");
+		expect(displayCellWidth(clipCells("中文测试", 5))).toBeLessThanOrEqual(5);
+		expect(clipCells("e\u0301x", 2)).toBe("e\u0301x");
+		// Unpaired surrogate is stripped cleanly
+		expect(clipCells("ok\uD800tail", 10)).toBe("oktail");
+
+		// Real ANSI styling theme preserves visible cell width without clipping escape sequences
+		const ansiTheme: RexUiTheme = { fg: (_color, text) => `\x1b[36m${text}\x1b[0m` };
+		const stripAnsi = (s: string): string => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+		// H2: control-only blockId never leaks raw escape bytes into widget row
+		const evilPane = pane("\x1b[31m\n\x07", { label: "\x1b[32m\u202e" });
+		const evilWidget = renderRexPaneWidget([evilPane], "running", { mode: "auto" }, ansiTheme);
+		expect(evilWidget).toBeDefined();
+		const evilPlain = evilWidget!.render(40).map(stripAnsi).join("\n");
+		expect(evilPlain).not.toContain("\x1b");
+		expect(evilPlain).not.toContain("\x07");
+		expect(evilPlain).not.toContain("\u202e");
+		expect(evilPlain).toContain("[pane]");
+
+		// L1: progress-only busy pane ranks ahead of 5 older idle panes
+		const idles = Array.from({ length: 5 }, (_, i) => pane(`block:01a2-idl00${i}`, { label: `idle-${i}` }));
+		const building = pane("block:01a2-bld001", {
+			label: "compiler",
+			progress: { state: "set", progress: 42 },
+		});
+		const rankedWidget = renderRexPaneWidget([...idles, building], "running", { mode: "auto" });
+		const rankedLines = rankedWidget!.render(80);
+		expect(rankedLines[1]).toContain("compiler");
+		expect(rankedLines[1]).toContain("●");
+		expect(rankedLines.join("\n")).toContain("+1 more");
+
+		// M5: CJK title in peek header fits exact terminal cell width without pushing status off-screen
+		const cjkHost: RexUiHostLike = { requestRender: () => {}, size: () => ({ columns: 50, rows: 16 }) };
+		const cjkOverlay = createPeekOverlay({
+			title: "中文服务名称",
+			initialLines: ["hello"],
+			host: cjkHost,
+			theme: ansiTheme,
+			done: () => {},
+		});
+		const cjkHeaderPlain = stripAnsi(cjkOverlay.render(50)[0]!);
+		expect(displayCellWidth(cjkHeaderPlain)).toBeLessThanOrEqual(50);
+		expect(cjkHeaderPlain).toContain("lines 1-1 of 1");
+
+		// M6: Kitty CSI-u Esc/Ctrl+C/f, application-cursor arrows, and rejection of modified chords & bracketed paste
+		const keyResults: PeekOverlayResult[] = [];
+		const keyHost: RexUiHostLike = { requestRender: () => {}, size: () => ({ columns: 60, rows: 16 }) };
+		const scrollLines = Array.from({ length: 30 }, (_, i) => `L${i + 1}`);
+		const keyOverlay = createPeekOverlay({
+			title: "keys",
+			initialLines: scrollLines,
+			host: keyHost,
+			done: (r) => keyResults.push(r),
+		});
+		const beforeUp = keyOverlay.render(60)[0]!;
+		// Application-cursor Up (\x1bOA) scrolls up
+		keyOverlay.handleInput("\x1bOA");
+		expect(keyOverlay.render(60)[0]!).not.toBe(beforeUp);
+		// Application-cursor Down (\x1bOB) scrolls back down
+		keyOverlay.handleInput("\x1bOB");
+		expect(keyOverlay.render(60)[0]!).toBe(beforeUp);
+		// Bracketed paste containing 'q' or 'f' is ignored
+		keyOverlay.handleInput("\x1b[200~qf\x1b[201~");
+		// Ctrl+F (\x1b[102;5u) and Kitty release event (\x1b[27;1:3u) are ignored
+		keyOverlay.handleInput("\x1b[102;5u");
+		keyOverlay.handleInput("\x1b[27;1:3u");
+		expect(keyResults).toEqual([]);
+		// Kitty Escape (\x1b[27u) closes overlay
+		keyOverlay.handleInput("\x1b[27u");
+		expect(keyResults).toEqual([{ action: "close" }]);
+
+		// Kitty Ctrl+C (\x1b[99;5u) closes overlay
+		const ctrlCResults: PeekOverlayResult[] = [];
+		const ctrlCOverlay = createPeekOverlay({
+			title: "keys",
+			initialLines: ["a"],
+			host: keyHost,
+			done: (r) => ctrlCResults.push(r),
+		});
+		ctrlCOverlay.handleInput("\x1b[99;5u");
+		expect(ctrlCResults).toEqual([{ action: "close" }]);
+
+		// L3: Very short terminal (6 rows) keeps total rendered lines <= host rows, even with refresh error banner
+		const shortHost: RexUiHostLike = { requestRender: () => {}, size: () => ({ columns: 80, rows: 6 }) };
+		const shortOverlay = createPeekOverlay({
+			title: "short",
+			initialLines: Array.from({ length: 20 }, (_, i) => `line ${i + 1}`),
+			onRefresh: async () => ({ ok: false, error: "timeout" }),
+			host: shortHost,
+			done: () => {},
+		});
+		expect(shortOverlay.render(80).length).toBeLessThanOrEqual(6);
+		shortOverlay.handleInput("r");
+		await Promise.resolve();
+		await Promise.resolve();
+		const shortWithError = shortOverlay.render(80);
+		expect(shortWithError.length).toBeLessThanOrEqual(6);
+		expect(shortWithError.join("\n")).toContain("timeout");
+		expect(shortWithError.at(-1)).toContain("close");
+
+		// Round 2 L2: unclipped peek header strips unpaired UTF-16 surrogates
+		const surrOverlay = createPeekOverlay({
+			title: "pane\uD800ok",
+			initialLines: ["x"],
+			host: cjkHost,
+			done: () => {},
+		});
+		const surrHeader = surrOverlay.render(80)[0]!;
+		expect(surrHeader).toContain("paneok");
+		expect(/[\uD800-\uDFFF]/.test(surrHeader)).toBe(false);
+
+		// Round 2 L3: Kitty arrow and PageUp/PageDown sequences work with NumLock/CapsLock active and ignore releases
+		const lockHost: RexUiHostLike = { requestRender: () => {}, size: () => ({ columns: 60, rows: 16 }) };
+		const lockOverlay = createPeekOverlay({
+			title: "lock",
+			initialLines: scrollLines,
+			host: lockHost,
+			done: () => {},
+		});
+		const bottomHeader = lockOverlay.render(60)[0]!;
+		// NumLock (128) -> rawMods = 129; CapsLock+NumLock (192) -> rawMods = 193
+		lockOverlay.handleInput("\x1b[1;129A"); // Up + NumLock
+		const afterNumLockUp = lockOverlay.render(60)[0]!;
+		expect(afterNumLockUp).not.toBe(bottomHeader);
+		lockOverlay.handleInput("\x1b[1;193:3B"); // Release Down + CapsLock+NumLock -> ignored
+		expect(lockOverlay.render(60)[0]!).toBe(afterNumLockUp);
+		lockOverlay.handleInput("\x1b[1;193B"); // Press Down + CapsLock+NumLock
+		expect(lockOverlay.render(60)[0]!).toBe(bottomHeader);
+		lockOverlay.handleInput("\x1b[5;129~"); // PageUp + NumLock
+		expect(lockOverlay.render(60)[0]!).not.toBe(bottomHeader);
+		lockOverlay.handleInput("\x1b[6;129~"); // PageDown + NumLock
+		expect(lockOverlay.render(60)[0]!).toBe(bottomHeader);
+		// Ctrl+Up (rawMods = 5) is ignored
+		lockOverlay.handleInput("\x1b[1;5A");
+		expect(lockOverlay.render(60)[0]!).toBe(bottomHeader);
+
+		// Round 3 M1: picker labels sanitize malformed blockIds containing escape/control sequences
+		const evilPickerItems = buildFocusPickerItems(
+			[pane("\x1b[31m\n\x07", { label: "tracked-evil" })],
+			[
+				{
+					blockId: "\x1b[32m\n\u202e",
+					label: "sib-evil",
+					creatorName: "com.superlogical.terminal",
+					flavor: "shell",
+					placement: "tiled",
+				},
+			],
+		);
+		for (const item of evilPickerItems) {
+			expect(item.label).not.toContain("\x1b");
+			expect(item.label).not.toContain("\n");
+			expect(item.label).not.toContain("\x07");
+			expect(item.label).not.toContain("\u202e");
+			expect(item.label).toContain("[pane]");
+		}
+
+		// Round 3 L4: ultra-short terminals (1, 2, and 3 rows with error) never exceed host height
+		for (const rows of [1, 2, 3]) {
+			const tinyHost: RexUiHostLike = { requestRender: () => {}, size: () => ({ columns: 60, rows }) };
+			const tinyOverlay = createPeekOverlay({
+				title: "tiny",
+				initialLines: ["l1", "l2", "l3"],
+				onRefresh: async () => ({ ok: false, error: "err" }),
+				host: tinyHost,
+				done: () => {},
+			});
+			expect(tinyOverlay.render(60).length).toBeLessThanOrEqual(rows);
+			tinyOverlay.handleInput("r");
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(tinyOverlay.render(60).length).toBeLessThanOrEqual(rows);
+		}
+
+		// Round 3 L5: Unicode supplementary kana (U+1B000) has display cell width 2
+		expect(displayCellWidth("\u{1B000}\u{1B000}")).toBe(4);
+		expect(clipCells("\u{1B000}\u{1B000}\u{1B000}", 5)).toBe("\u{1B000}\u{1B000}…");
+
+		// Round 3 L6: Kitty CSI-u with empty shifted-key subfield (ESC[102::102;129u) triggers focus
+		const emptySubfieldResults: PeekOverlayResult[] = [];
+		const emptySubfieldOverlay = createPeekOverlay({
+			title: "kitty-empty",
+			initialLines: ["a"],
+			host: lockHost,
+			done: (r) => emptySubfieldResults.push(r),
+		});
+		emptySubfieldOverlay.handleInput("\x1b[102::102;129u");
+		expect(emptySubfieldResults).toEqual([{ action: "focus" }]);
 	});
 });

@@ -1,5 +1,11 @@
 import { hasNoToolsFlag } from "../src/cli-flags.ts";
-import { loadConfig, resolveConfigPath, type AutoRenameMode, type OmpRexConfig } from "../src/config.ts";
+import {
+	loadConfig,
+	resolveConfigPath,
+	type AutoRenameMode,
+	type OmpRexConfig,
+	type PaneWidgetMode,
+} from "../src/config.ts";
 import {
 	PANES_ENTRY_TYPE,
 	createPaneRegistry,
@@ -34,7 +40,10 @@ import {
 	buildServerFocusPickerItems,
 	formatRexStatusBar,
 	renderPaneEventCard,
+	renderRexPaneWidget,
+	type InteractiveRexUiComponent,
 	type RexUiComponent,
+	type RexUiHostLike,
 	type RexUiTheme,
 } from "../src/rex-ui.ts";
 import {
@@ -53,6 +62,9 @@ import {
 import { sanitizeSingleLine } from "../src/text.ts";
 import { clearUnrefTimer, setUnrefTimer } from "../src/timers.ts";
 
+export type OmpWidgetFactory = (ui: RexUiHostLike, theme: RexUiTheme) => RexUiComponent;
+export type OmpWidgetContent = readonly string[] | OmpWidgetFactory | undefined;
+
 export interface OmpExtensionContext {
 	hasUI?: boolean;
 	cwd?: string;
@@ -67,7 +79,29 @@ export interface OmpExtensionContext {
 	ui?: {
 		notify?: (message: string, level: "info" | "warning" | "error") => void;
 		setStatus?: (key: string, text: string | undefined) => void;
-		select?: (title: string, options: string[]) => Promise<string | undefined>;
+		setWidget?: (
+			key: string,
+			content: OmpWidgetContent,
+			options?: { readonly placement?: "aboveEditor" | "belowEditor" },
+		) => void;
+		custom?: <T>(
+			factory: (
+				ui: RexUiHostLike,
+				theme: RexUiTheme,
+				keybindings: unknown,
+				done: (result: T) => void,
+			) => InteractiveRexUiComponent | Promise<InteractiveRexUiComponent>,
+			options?: {
+				readonly overlay?: boolean;
+				readonly fullscreen?: boolean;
+				readonly signal?: AbortSignal;
+			},
+		) => Promise<T | undefined>;
+		select?: (
+			title: string,
+			options: string[],
+			dialogOptions?: { readonly signal?: AbortSignal },
+		) => Promise<string | undefined>;
 		theme?: RexUiTheme;
 	};
 }
@@ -211,6 +245,17 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			null;
 		let latestUi: OmpExtensionContext["ui"] | null = null;
 		let latestCwd: string | undefined;
+		let widgetModeOverride: PaneWidgetMode | null = null;
+
+		function effectiveWidgetMode(): PaneWidgetMode {
+			return widgetModeOverride ?? loaded.config.paneWidget;
+		}
+
+		function setWidgetMode(mode: PaneWidgetMode | null): PaneWidgetMode {
+			widgetModeOverride = mode;
+			refreshPaneWidget();
+			return effectiveWidgetMode();
+		}
 
 		function isSubagent(ctx: OmpExtensionContext | undefined): boolean {
 			return ctx?.agent?.kind === "sub";
@@ -229,7 +274,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			}
 		}
 
-		function refreshStatusBar(): void {
+		function refreshStatusBarOnly(): void {
 			const ui = latestUi;
 			if (!ui?.setStatus) return;
 			try {
@@ -244,6 +289,41 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			} catch {
 				// Status bar rendering is cosmetic; never disrupt registry or watcher flows.
 			}
+		}
+
+		function refreshPaneWidget(): void {
+			const ui = latestUi;
+			if (!ui?.setWidget) return;
+			try {
+				if (shutdownAbort.signal.aborted || !rexBlock) {
+					ui.setWidget("omp-rex:panes", undefined, { placement: "aboveEditor" });
+					return;
+				}
+				const entries = registry.list();
+				const status = watcher.status();
+				const widgetOptions = {
+					mode: effectiveWidgetMode(),
+					ambient: ambientRadar?.snapshot(),
+					shortcuts: loaded.config.shortcuts,
+				};
+				const preview = renderRexPaneWidget(entries, status, widgetOptions, ui.theme);
+				if (!preview) {
+					ui.setWidget("omp-rex:panes", undefined, { placement: "aboveEditor" });
+					return;
+				}
+				ui.setWidget(
+					"omp-rex:panes",
+					(_host, theme) => renderRexPaneWidget(entries, status, widgetOptions, theme ?? ui.theme) ?? preview,
+					{ placement: "aboveEditor" },
+				);
+			} catch {
+				// Pane widget rendering is cosmetic; never disrupt registry or watcher flows.
+			}
+		}
+
+		function refreshStatusBar(): void {
+			refreshStatusBarOnly();
+			refreshPaneWidget();
 		}
 
 		function notifyUi(message: string, level: "info" | "warning" | "error"): void {
@@ -489,7 +569,10 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			return pruned;
 		}
 
-		async function reconcileSession(ctx: OmpExtensionContext): Promise<void> {
+		async function reconcileSession(
+			ctx: OmpExtensionContext,
+			eventName?: (typeof RECONCILE_EVENTS)[number],
+		): Promise<void> {
 			if (isSubagent(ctx)) return;
 			const generation = ++reconcileGeneration;
 			reconcileAbort?.abort();
@@ -499,6 +582,9 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			reconcileAbort = abortController;
 			rememberUi(ctx);
 			activeGoalObjective = null;
+			if (eventName !== "session_tree") {
+				widgetModeOverride = null;
+			}
 			watcher.resetSession();
 			ambientRadar?.resetSession();
 			clientCache.clear();
@@ -576,7 +662,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 
 		for (const eventName of RECONCILE_EVENTS) {
 			pi.on(eventName, async (_event, ctx) => {
-				await reconcileSession(ctx);
+				await reconcileSession(ctx, eventName);
 			});
 		}
 
@@ -709,6 +795,14 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		function buildRexCommandDeps(ctx: OmpExtensionContext): RexCommandDeps {
 			const ui = ctx.hasUI ? ctx.ui : undefined;
 			const select = ui?.select ? ui.select.bind(ui) : undefined;
+			const custom = ui?.custom ? ui.custom.bind(ui) : undefined;
+			const openCustomOverlay: RexCommandDeps["openCustomOverlay"] = custom
+				? (factory, overlayOptions) =>
+						custom(
+							(host, theme, _keybindings, done) => factory(host, theme, done),
+							overlayOptions,
+						)
+				: undefined;
 			return {
 				rex,
 				registry,
@@ -731,6 +825,9 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 				recordProbedStatus: watcher.recordProbedStatus,
 				nowMs,
 				select,
+				getWidgetMode: effectiveWidgetMode,
+				setWidgetMode,
+				openCustomOverlay,
 				env,
 				homeDir: options.homeDir,
 				renderOmpLua: (luaOptions) =>
@@ -870,6 +967,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 
 			const focusKey = loaded.config.shortcuts.focus;
 			const blockedKey = loaded.config.shortcuts.blocked;
+			const widgetKey = loaded.config.shortcuts.widget;
 			if (focusKey !== false) {
 				pi.registerShortcut?.(focusKey, {
 					description: "Focus a Rex pane or agent",
@@ -895,6 +993,30 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					handler: jumpToBlockedAgent,
 				});
 			}
+			if (widgetKey !== false && widgetKey !== focusKey && widgetKey !== blockedKey) {
+				pi.registerShortcut?.(widgetKey, {
+					description: "Toggle the live Rex panes widget",
+					handler: async (ctx) => {
+						if (!ctx?.hasUI || isSubagent(ctx)) return;
+						const signal = commandAbort.signal;
+						const isAborted = (): boolean => signal.aborted || shutdownAbort.signal.aborted;
+						if (isAborted()) return;
+						rememberUi(ctx);
+						try {
+							const note = await runRexCommand("widget", buildRexCommandDeps(ctx));
+							if (isAborted()) return;
+							ctx.ui?.notify?.(note.message, note.level);
+						} catch (err) {
+							if (isAborted()) return;
+							const detail = err instanceof Error ? err.message : String(err);
+							ctx.ui?.notify?.(
+								`Widget shortcut failed: ${sanitizeSingleLine(detail, 200)}`,
+								"error",
+							);
+						}
+					},
+				});
+			}
 		}
 
 		pi.registerMessageRenderer?.("omp-rex:pane-event", (message, rendererOptions, theme) =>
@@ -903,11 +1025,12 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 
 		pi.registerCommand("rex", {
 			description:
-				"Inspect Rex status, run diagnostics and guided setup, manage watched/companion panes, scan running agents, focus panes, list Rex hosts, open URLs and pane ports on the Rex client, manage port forwards, launch project layout presets, and manage resume trust rules",
+				"Inspect Rex status, run diagnostics and guided setup, manage watched/companion panes, peek pane output, toggle the live pane widget, scan running agents, focus panes, list Rex hosts, open URLs and pane ports on the Rex client, manage port forwards, launch project layout presets, and manage resume trust rules",
 			getArgumentCompletions(prefix: string) {
 				return getRexArgumentCompletions(prefix, registry, forwards, latestCwd);
 			},
 			handler: async (rawArgs: string, ctx: OmpExtensionContext) => {
+				if (isSubagent(ctx)) return;
 				rememberUi(ctx);
 				const note = await runRexCommand(rawArgs, buildRexCommandDeps(ctx));
 				ctx.ui?.notify?.(note.message, note.level);

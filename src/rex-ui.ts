@@ -1,10 +1,11 @@
+import type { OmpRexShortcutsConfig, PaneWidgetMode } from "./config.ts";
 import type { AgentRadarEntry } from "./rex-agents.ts";
 import { describeTerminalProgress, paneKey, shortBlockId, type PaneEntry, type PaneRole } from "./pane-registry.ts";
 import type { WatcherStatus } from "./pane-watcher.ts";
 import { formatProgramState, formatStatusDetail, normalizeProgramState } from "./program-status.ts";
 import type { LayoutPreset } from "./rex-layout.ts";
 import { asRecord, type RexBlockInfo } from "./rex.ts";
-import { sanitizeBodyLine, sanitizeSingleLine } from "./text.ts";
+import { sanitizeBodyLine, sanitizeSingleLine, stripUnpairedSurrogates } from "./text.ts";
 
 export interface RexUiTheme {
 	fg?(color: string, text: string): string;
@@ -229,8 +230,13 @@ export function renderPaneEventCard(
 	};
 }
 
+function safeShortBlockId(blockId: string): string {
+	const clean = sanitizeSingleLine(blockId, MAX_DETAIL_CHARS);
+	return (clean ? sanitizeSingleLine(shortBlockId(clean), 32) : "") || "pane";
+}
+
 function displayLabel(label: string, blockId: string): string {
-	return sanitizeSingleLine(label, MAX_LABEL_CHARS) || shortBlockId(blockId);
+	return sanitizeSingleLine(label, MAX_LABEL_CHARS) || safeShortBlockId(blockId);
 }
 
 type LabelAllocator = (label: string, blockId: string) => string;
@@ -239,12 +245,13 @@ type LabelAllocator = (label: string, blockId: string) => string;
 function createLabelAllocator(): LabelAllocator {
 	const used = new Set<string>();
 	return (label, blockId) => {
+		const safeId = sanitizeSingleLine(blockId, MAX_DETAIL_CHARS) || "pane";
 		let candidate = label;
 		if (used.has(candidate)) {
-			candidate = `${label} (${sanitizeSingleLine(blockId, MAX_DETAIL_CHARS)})`;
+			candidate = `${label} (${safeId})`;
 		}
 		for (let n = 2; used.has(candidate); n++) {
-			candidate = `${label} (${sanitizeSingleLine(blockId, MAX_DETAIL_CHARS)} #${n})`;
+			candidate = `${label} (${safeId} #${n})`;
 		}
 		used.add(candidate);
 		return candidate;
@@ -277,12 +284,12 @@ function paneStateText(entry: PaneEntry): string {
 function trackedPaneLabel(entry: PaneEntry): string {
 	const name = displayLabel(entry.label, entry.blockId);
 	const where = entry.host !== undefined ? `, host: ${sanitizeSingleLine(entry.host, MAX_HOST_CHARS)}` : "";
-	return `${name} [${shortBlockId(entry.blockId)}] (${paneRoleTag(entry)}, ${paneStateText(entry)}${where})`;
+	return `${name} [${safeShortBlockId(entry.blockId)}] (${paneRoleTag(entry)}, ${paneStateText(entry)}${where})`;
 }
 
 function siblingLabel(block: RexBlockInfo): string {
 	const name = sanitizeSingleLine(block.label, MAX_LABEL_CHARS) || "(unlabeled)";
-	return `${name} [${shortBlockId(block.blockId)}] (untracked)`;
+	return `${name} [${safeShortBlockId(block.blockId)}] (untracked)`;
 }
 
 /** Keeps the first of the items that name one pane: a block ID is only unique within one Rex host. */
@@ -878,4 +885,613 @@ export function renderRexRemoteResult(
 	args?: unknown,
 ): RexUiComponent | undefined {
 	return renderToolResult("rex_remote", result, options, theme, args);
+}
+
+export const MAX_WIDGET_PANES = 5;
+export const DEFAULT_PEEK_VIEWPORT_ROWS = 20;
+
+export interface RexUiHostLike {
+	requestRender(): void;
+	size(): { readonly columns: number; readonly rows: number };
+}
+
+export interface InteractiveRexUiComponent extends RexUiComponent {
+	handleInput(data: string): void;
+	dispose(): void;
+}
+
+export interface PaneWidgetRenderOptions {
+	readonly mode: PaneWidgetMode;
+	readonly ambient?: AmbientRadarSummary;
+	readonly shortcuts?: OmpRexShortcutsConfig;
+}
+
+interface ColoredSegment {
+	readonly text: string;
+	readonly color?: string;
+}
+
+const GRAPHEME_SEGMENTER: Intl.Segmenter | null =
+	typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+		? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+		: null;
+const ZERO_WIDTH_ONLY_RE = /^[\p{Mn}\p{Me}\p{Cf}\uFE00-\uFE0F\u200D]+$/u;
+const EXTENDED_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
+const REGIONAL_INDICATOR_RE = /^[\u{1F1E6}-\u{1F1FF}]/u;
+
+function splitGraphemes(text: string): string[] {
+	const safe = stripUnpairedSurrogates(text);
+	if (!safe) return [];
+	if (GRAPHEME_SEGMENTER) {
+		const out: string[] = [];
+		for (const part of GRAPHEME_SEGMENTER.segment(safe)) {
+			if (part.segment) out.push(part.segment);
+		}
+		return out;
+	}
+	return Array.from(safe);
+}
+
+function isWideCodePoint(cp: number): boolean {
+	return (
+		(cp >= 0x1100 && cp <= 0x115f) ||
+		cp === 0x2329 ||
+		cp === 0x232a ||
+		(cp >= 0x2e80 && cp <= 0x303e) ||
+		(cp >= 0x3040 && cp <= 0xa4cf) ||
+		(cp >= 0xac00 && cp <= 0xd7a3) ||
+		(cp >= 0xf900 && cp <= 0xfaff) ||
+		(cp >= 0xfe10 && cp <= 0xfe19) ||
+		(cp >= 0xfe30 && cp <= 0xfe6f) ||
+		(cp >= 0xff00 && cp <= 0xff60) ||
+		(cp >= 0xffe0 && cp <= 0xffe6) ||
+		(cp >= 0x1b000 && cp <= 0x1b2ff) ||
+		(cp >= 0x1f300 && cp <= 0x1faff) ||
+		(cp >= 0x20000 && cp <= 0x3fffd)
+	);
+}
+
+function graphemeCellWidth(grapheme: string): number {
+	if (!grapheme || ZERO_WIDTH_ONLY_RE.test(grapheme)) return 0;
+	if (REGIONAL_INDICATOR_RE.test(grapheme)) return 2;
+	if (EXTENDED_PICTOGRAPHIC_RE.test(grapheme) && !grapheme.includes("\uFE0E")) return 2;
+	for (const ch of grapheme) {
+		if (ZERO_WIDTH_ONLY_RE.test(ch)) continue;
+		const cp = ch.codePointAt(0);
+		if (cp === undefined) return 0;
+		return isWideCodePoint(cp) ? 2 : 1;
+	}
+	return 0;
+}
+
+/** Visible terminal cell width of plain (non-ANSI) text, accounting for graphemes and wide characters. */
+export function displayCellWidth(text: string): number {
+	let width = 0;
+	for (const g of splitGraphemes(text)) {
+		width += graphemeCellWidth(g);
+	}
+	return width;
+}
+
+/** Clips plain (non-ANSI) text on whole grapheme boundaries to at most `maxCells` terminal cells. */
+export function clipCells(text: string, maxCells: number): string {
+	const limit = Number.isFinite(maxCells) ? Math.max(0, Math.floor(maxCells)) : DEFAULT_CARD_WIDTH;
+	if (limit <= 0) return "";
+	const graphemes = splitGraphemes(text);
+	let total = 0;
+	for (const g of graphemes) total += graphemeCellWidth(g);
+	if (total <= limit) return graphemes.join("");
+	if (limit === 1) return "…";
+	const budget = limit - 1;
+	let used = 0;
+	let out = "";
+	for (const g of graphemes) {
+		const w = graphemeCellWidth(g);
+		if (used + w > budget) break;
+		out += g;
+		used += w;
+	}
+	return `${out}…`;
+}
+
+function renderColoredSegments(
+	segments: readonly ColoredSegment[],
+	width: number,
+	theme?: RexUiTheme,
+): string {
+	const limit = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : DEFAULT_CARD_WIDTH;
+	if (limit <= 0) return "";
+	const merged: ColoredSegment[] = [];
+	for (const seg of segments) {
+		if (!seg.text) continue;
+		const prev = merged[merged.length - 1];
+		if (prev && prev.color === seg.color) {
+			merged[merged.length - 1] = { text: `${prev.text}${seg.text}`, color: prev.color };
+		} else {
+			merged.push(seg);
+		}
+	}
+	const segmented = merged.map((seg) => {
+		const graphemes = splitGraphemes(seg.text);
+		let cells = 0;
+		for (const g of graphemes) cells += graphemeCellWidth(g);
+		return { color: seg.color, graphemes, cells };
+	});
+	const totalCells = segmented.reduce((sum, s) => sum + s.cells, 0);
+	if (totalCells <= limit) {
+		return segmented
+			.map((s) => {
+				const text = s.graphemes.join("");
+				return s.color ? paint(theme, s.color, text) : text;
+			})
+			.join("");
+	}
+	if (limit === 1) {
+		const firstColor = segmented[0]?.color;
+		return firstColor ? paint(theme, firstColor, "…") : "…";
+	}
+	const budget = limit - 1;
+	let used = 0;
+	let out = "";
+	let lastColor: string | undefined;
+	for (const seg of segmented) {
+		let part = "";
+		for (const g of seg.graphemes) {
+			const w = graphemeCellWidth(g);
+			if (used + w > budget) {
+				if (part) {
+					out += seg.color ? paint(theme, seg.color, part) : part;
+					lastColor = seg.color;
+				}
+				const ellipsisColor = seg.color ?? lastColor;
+				out += ellipsisColor ? paint(theme, ellipsisColor, "…") : "…";
+				return out;
+			}
+			part += g;
+			used += w;
+		}
+		if (part) {
+			out += seg.color ? paint(theme, seg.color, part) : part;
+			lastColor = seg.color;
+		}
+	}
+	out += lastColor ? paint(theme, lastColor, "…") : "…";
+	return out;
+}
+
+function nonNegativeInt(value: number | undefined): number {
+	return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+}
+
+function isProgressActive(entry: PaneEntry): boolean {
+	return entry.progress?.state === "set" || entry.progress?.state === "indeterminate";
+}
+
+function widgetPaneRank(entry: PaneEntry): number {
+	if (programState(entry) === "blocked") return 0;
+	if (isErrored(entry)) return 1;
+	if (programState(entry) === "working" || isProgressActive(entry)) return 2;
+	return 3;
+}
+
+function widgetPaneGlyph(entry: PaneEntry): { readonly glyph: string; readonly color: string } {
+	const rank = widgetPaneRank(entry);
+	if (rank === 0) return { glyph: "!", color: "warning" };
+	if (rank === 1) return { glyph: "✗", color: "error" };
+	if (rank === 2) return { glyph: "●", color: "accent" };
+	return { glyph: "○", color: "dim" };
+}
+
+function widgetPaneRowSegments(entry: PaneEntry): readonly ColoredSegment[] {
+	const { glyph, color } = widgetPaneGlyph(entry);
+	const cleanShortId = safeShortBlockId(entry.blockId);
+	const name = displayLabel(entry.label, entry.blockId);
+	const tags: string[] = [];
+	if (entry.role === "owned" && entry.workerMode) {
+		tags.push("worker");
+	} else if (entry.role === "watched") {
+		tags.push("watched");
+	}
+	if (entry.host !== undefined) {
+		const cleanHost = sanitizeSingleLine(entry.host, MAX_HOST_CHARS);
+		if (cleanHost) tags.push(`@${cleanHost}`);
+	}
+	const tagText = tags.length > 0 ? ` ${tags.join(" ")}` : "";
+	const ports = entry.ports
+		.filter((p) => Number.isFinite(p.port))
+		.slice(0, 3)
+		.map((p) => String(Math.trunc(p.port)));
+	const portsText = ports.length > 0 ? ` · ports: ${ports.join(",")}` : "";
+	return [
+		{ text: `  ${glyph} ${name} [${cleanShortId}]${tagText}`, color },
+		{ text: ` · ${paneStateText(entry)}${portsText}`, color: "dim" },
+	];
+}
+
+function widgetFooterText(overflow: number, shortcuts?: OmpRexShortcutsConfig): string {
+	const hints: string[] = [];
+	if (shortcuts?.focus) {
+		const focusKey = sanitizeSingleLine(shortcuts.focus, 32);
+		if (focusKey) hints.push(`${focusKey} focus`);
+	}
+	hints.push("/rex peek <pane>");
+	if (shortcuts?.widget) {
+		const widgetKey = sanitizeSingleLine(shortcuts.widget, 32);
+		if (widgetKey) hints.push(`${widgetKey} hide`);
+	}
+	const joined = hints.join(" · ");
+	return overflow > 0 ? `… +${overflow} more · ${joined}` : joined;
+}
+
+/** Renders the persistent above-editor Rex pane summary widget, or `undefined` when inactive. */
+export function renderRexPaneWidget(
+	entries: readonly PaneEntry[],
+	watcherStatus: WatcherStatus,
+	options: PaneWidgetRenderOptions,
+	theme?: RexUiTheme,
+): RexUiComponent | undefined {
+	if (options.mode === "off") return undefined;
+	const otherBlocked = nonNegativeInt(options.ambient?.otherBlocked);
+	const otherErrored = nonNegativeInt(options.ambient?.otherErrored);
+	const hasAmbient = otherBlocked > 0 || otherErrored > 0;
+
+	if (options.mode === "auto" && entries.length === 0 && !hasAmbient) return undefined;
+	if (options.mode === "always" && entries.length === 0 && !hasAmbient) {
+		return makeLineComponent((w) => [
+			paint(theme, "dim", clipCells("Rex panes: none tracked (/rex watch)", w)),
+		]);
+	}
+
+	const headerSegments: ColoredSegment[] = [
+		{ text: entries.length > 0 ? `Rex panes (${entries.length})` : "Rex panes", color: "accent" },
+	];
+	if (watcherStatus === "reconnecting") {
+		headerSegments.push({ text: " (reconnecting)", color: "warning" });
+	}
+	if (otherBlocked > 0) {
+		headerSegments.push({ text: ` · ${otherBlocked} other blocked!`, color: "warning" });
+	} else if (otherErrored > 0) {
+		headerSegments.push({
+			text: ` · ${otherErrored} other ${otherErrored === 1 ? "error" : "errors"}`,
+			color: "error",
+		});
+	}
+
+	const sorted = [...entries].sort((a, b) => widgetPaneRank(a) - widgetPaneRank(b));
+	const visible = sorted.slice(0, MAX_WIDGET_PANES);
+	const overflow = Math.max(0, sorted.length - MAX_WIDGET_PANES);
+	const footer = widgetFooterText(overflow, options.shortcuts);
+
+	return makeLineComponent((w) => {
+		const lines = [renderColoredSegments(headerSegments, w, theme)];
+		for (const entry of visible) {
+			lines.push(renderColoredSegments(widgetPaneRowSegments(entry), w, theme));
+		}
+		lines.push(paint(theme, "dim", clipCells(footer, w)));
+		return lines;
+	});
+}
+
+export type PeekOverlayResult = { readonly action: "close" } | { readonly action: "focus" };
+export type PeekRefreshResult =
+	| { readonly ok: true; readonly lines: readonly string[]; readonly truncated?: boolean }
+	| { readonly ok: false; readonly error: string };
+
+export interface PeekOverlayOptions {
+	readonly title: string;
+	readonly subtitle?: string;
+	readonly initialLines: readonly string[];
+	readonly truncated?: boolean;
+	readonly onRefresh?: (signal: AbortSignal) => Promise<PeekRefreshResult>;
+	readonly host: RexUiHostLike;
+	readonly theme?: RexUiTheme;
+	readonly done: (result: PeekOverlayResult) => void;
+}
+
+type PeekAction =
+	| "down"
+	| "up"
+	| "page_down"
+	| "page_up"
+	| "top"
+	| "bottom"
+	| "refresh"
+	| "focus"
+	| "close";
+
+const KITTY_CSI_U_RE = /^\x1b\[(\d+)(?::\d*)*(?:;(\d+)(?::(\d+))?)?u$/;
+const KITTY_CSI_ARROW_RE = /^\x1b\[1;(\d+)(?::(\d+))?([AB])$/;
+const KITTY_CSI_TILDE_RE = /^\x1b\[([56]);(\d+)(?::(\d+))?~$/;
+const KITTY_LOCK_BITS = 64 | 128; // CapsLock=64, NumLock=128
+
+function normalizeKittyMods(rawModsStr: string | undefined, eventTypeStr: string | undefined): number | null {
+	const rawMods = rawModsStr !== undefined ? Number.parseInt(rawModsStr, 10) : 1;
+	const eventType = eventTypeStr !== undefined ? Number.parseInt(eventTypeStr, 10) : 1;
+	// Ignore Kitty key-release events (3).
+	if (eventType === 3) return null;
+	// Kitty modifier bitmask is (rawMods - 1); mask out lock bits (CapsLock=64, NumLock=128).
+	return Math.max(0, rawMods - 1) & ~KITTY_LOCK_BITS;
+}
+
+/**
+ * Normalizes raw terminal input for the peek overlay across legacy VT sequences,
+ * application-cursor arrows, and Kitty keyboard disambiguation encodings.
+ * Rejects bracketed paste sequences, key-release events, and unrelated modified chords.
+ */
+function normalizePeekAction(data: string): PeekAction | null {
+	if (!data || data.includes("\x1b[200~") || data.includes("\x1b[201~")) return null;
+	switch (data) {
+		case "j":
+		case "\x1b[B":
+		case "\x1bOB":
+			return "down";
+		case "k":
+		case "\x1b[A":
+		case "\x1bOA":
+			return "up";
+		case "d":
+		case "\x1b[6~":
+			return "page_down";
+		case "u":
+		case "\x1b[5~":
+			return "page_up";
+		case "g":
+			return "top";
+		case "G":
+			return "bottom";
+		case "r":
+			return "refresh";
+		case "f":
+			return "focus";
+		case "q":
+		case "\x1b":
+		case "\x03":
+			return "close";
+		default:
+			break;
+	}
+
+	const arrow = KITTY_CSI_ARROW_RE.exec(data);
+	if (arrow) {
+		const mods = normalizeKittyMods(arrow[1], arrow[2]);
+		if (mods !== 0) return null;
+		return arrow[3] === "B" ? "down" : "up";
+	}
+
+	const tilde = KITTY_CSI_TILDE_RE.exec(data);
+	if (tilde) {
+		const mods = normalizeKittyMods(tilde[2], tilde[3]);
+		if (mods !== 0) return null;
+		return tilde[1] === "6" ? "page_down" : "page_up";
+	}
+
+	const kitty = KITTY_CSI_U_RE.exec(data);
+	if (!kitty) return null;
+	const codepoint = Number.parseInt(kitty[1]!, 10);
+	const mods = normalizeKittyMods(kitty[2], kitty[3]);
+	if (mods === null) return null;
+
+	if (codepoint === 27 && mods === 0) return "close"; // Escape
+	if ((codepoint === 99 || codepoint === 67) && mods === 4) return "close"; // Ctrl+C
+	if (codepoint === 113 && mods === 0) return "close"; // q
+	if (codepoint === 102 && mods === 0) return "focus"; // unmodified f
+	if (codepoint === 114 && mods === 0) return "refresh"; // r
+	if (codepoint === 106 && mods === 0) return "down"; // j
+	if (codepoint === 107 && mods === 0) return "up"; // k
+	if (codepoint === 100 && mods === 0) return "page_down"; // d
+	if (codepoint === 117 && mods === 0) return "page_up"; // u
+	if (codepoint === 103 && mods === 0) return "top"; // g
+	if ((codepoint === 103 && mods === 1) || (codepoint === 71 && (mods === 0 || mods === 1))) {
+		return "bottom"; // G / Shift+g
+	}
+	return null;
+}
+
+function computePeekViewportRows(host: RexUiHostLike, chromeRows = 2): number {
+	const rows = host.size().rows;
+	if (typeof rows !== "number" || !Number.isFinite(rows)) {
+		return DEFAULT_PEEK_VIEWPORT_ROWS;
+	}
+	const totalRows = Math.max(1, Math.floor(rows));
+	const maxAvailable = Math.max(1, totalRows - chromeRows);
+	const comfortable = Math.max(1, totalRows - Math.max(chromeRows, 8));
+	const preferred = maxAvailable <= 6 ? maxAvailable : Math.max(6, comfortable);
+	return Math.min(30, maxAvailable, preferred);
+}
+
+function formatPeekHeader(left: string, right: string, width: number): string {
+	const safeLeft = stripUnpairedSurrogates(left);
+	const safeRight = stripUnpairedSurrogates(right);
+	const leftWidth = displayCellWidth(safeLeft);
+	const rightWidth = displayCellWidth(safeRight);
+	if (leftWidth + 2 + rightWidth <= width) {
+		return `${safeLeft}${" ".repeat(width - leftWidth - rightWidth)}${safeRight}`;
+	}
+	if (rightWidth + 4 <= width) {
+		const clippedLeft = clipCells(safeLeft, width - rightWidth - 2);
+		const gap = Math.max(2, width - displayCellWidth(clippedLeft) - rightWidth);
+		return `${clippedLeft}${" ".repeat(gap)}${safeRight}`;
+	}
+	return clipCells(`${safeLeft}  ${safeRight}`, width);
+}
+
+/** Creates an interactive scrollable inline peek overlay for captured pane output. */
+export function createPeekOverlay(options: PeekOverlayOptions): InteractiveRexUiComponent {
+	const title = sanitizeSingleLine(options.title, MAX_LABEL_CHARS) || "Rex pane";
+	const subtitle = options.subtitle ? sanitizeSingleLine(options.subtitle, MAX_DETAIL_CHARS) : "";
+	const left = subtitle ? `${title} · ${subtitle}` : title;
+	const theme = options.theme;
+
+	let lines = options.initialLines.map((line) => sanitizeBodyLine(line, MAX_LINE_CHARS));
+	let truncated = options.truncated === true;
+	let errorMessage: string | undefined;
+	let refreshing = false;
+	let closed = false;
+	let activeRefreshController: AbortController | undefined;
+
+	const currentChromeRows = (): number => 2 + (errorMessage !== undefined ? 1 : 0);
+	const initialViewport = computePeekViewportRows(options.host, currentChromeRows());
+	let scrollOffset = Math.max(0, lines.length - initialViewport);
+	let pinnedToBottom = true;
+
+	const finish = (result: PeekOverlayResult): void => {
+		if (closed) return;
+		closed = true;
+		activeRefreshController?.abort();
+		activeRefreshController = undefined;
+		refreshing = false;
+		options.done(result);
+	};
+
+	const runRefresh = async (controller: AbortController): Promise<void> => {
+		try {
+			const result = await options.onRefresh!(controller.signal);
+			if (closed || activeRefreshController !== controller) return;
+			if (result.ok) {
+				lines = result.lines.map((line) => sanitizeBodyLine(line, MAX_LINE_CHARS));
+				truncated = result.truncated === true;
+				errorMessage = undefined;
+				const viewport = computePeekViewportRows(options.host, currentChromeRows());
+				const nextMaxScroll = Math.max(0, lines.length - viewport);
+				if (pinnedToBottom) {
+					scrollOffset = nextMaxScroll;
+				} else {
+					scrollOffset = Math.min(scrollOffset, nextMaxScroll);
+					pinnedToBottom = scrollOffset >= nextMaxScroll;
+				}
+			} else {
+				errorMessage = sanitizeSingleLine(result.error, MAX_REASON_CHARS) || "Refresh failed";
+			}
+		} catch (err) {
+			if (closed || activeRefreshController !== controller) return;
+			const msg = err instanceof Error ? err.message : String(err);
+			errorMessage = sanitizeSingleLine(msg, MAX_REASON_CHARS) || "Refresh failed";
+		} finally {
+			if (!closed && activeRefreshController === controller) {
+				refreshing = false;
+				activeRefreshController = undefined;
+				options.host.requestRender();
+			}
+		}
+	};
+
+	const footerText = options.onRefresh
+		? "j/k ↑/↓ scroll · u/d page · g/G top/end · r refresh · f focus · q/Esc close"
+		: "j/k ↑/↓ scroll · u/d page · g/G top/end · f focus · q/Esc close";
+
+	return {
+		invalidate() {},
+		render(width: number): string[] {
+			const w = Number.isFinite(width) ? Math.max(1, Math.floor(width)) : DEFAULT_CARD_WIDTH;
+			const rawRows = options.host.size().rows;
+			const hostRows =
+				typeof rawRows === "number" && Number.isFinite(rawRows)
+					? Math.max(1, Math.floor(rawRows))
+					: DEFAULT_PEEK_VIEWPORT_ROWS + currentChromeRows();
+			const chromeRows = currentChromeRows();
+			const bodyCapacity = Math.max(0, hostRows - chromeRows);
+			const viewport = bodyCapacity === 0 ? 0 : computePeekViewportRows(options.host, chromeRows);
+			const maxScroll = Math.max(0, lines.length - Math.max(1, viewport));
+			if (pinnedToBottom) {
+				scrollOffset = maxScroll;
+			} else if (scrollOffset > maxScroll) {
+				scrollOffset = maxScroll;
+				pinnedToBottom = scrollOffset >= maxScroll;
+			}
+			const visible = viewport > 0 ? lines.slice(scrollOffset, scrollOffset + viewport) : [];
+			const statusParts: string[] = [
+				lines.length === 0
+					? "empty"
+					: visible.length === 0
+						? `${lines.length} lines`
+						: `lines ${scrollOffset + 1}-${scrollOffset + visible.length} of ${lines.length}`,
+			];
+			if (truncated) statusParts.push("(truncated)");
+			if (refreshing) statusParts.push("refreshing…");
+			const headerLine = paint(theme, "accent", formatPeekHeader(left, statusParts.join(" "), w));
+			if (hostRows <= 1) return [headerLine];
+			const footerLine = paint(theme, "dim", clipCells(footerText, w));
+			if (hostRows === 2) {
+				return [
+					headerLine,
+					errorMessage !== undefined ? paint(theme, "error", clipCells(errorMessage, w)) : footerLine,
+				];
+			}
+			const out: string[] = [headerLine];
+			if (errorMessage !== undefined) {
+				out.push(paint(theme, "error", clipCells(errorMessage, w)));
+			}
+			if (bodyCapacity > 0) {
+				if (lines.length === 0) {
+					out.push(paint(theme, "dim", clipCells("(no output)", w)));
+				} else {
+					for (const line of visible) {
+						out.push(paint(theme, "toolOutput", clipCells(line, w)));
+					}
+				}
+			}
+			out.push(footerLine);
+			return out;
+		},
+		handleInput(data: string): void {
+			if (closed) return;
+			const action = normalizePeekAction(data);
+			if (!action) return;
+			const viewport = computePeekViewportRows(options.host, currentChromeRows());
+			const maxScroll = Math.max(0, lines.length - viewport);
+			const pageStep = Math.max(1, Math.floor(viewport / 2));
+
+			const setScroll = (next: number): void => {
+				const clamped = Math.max(0, Math.min(maxScroll, next));
+				pinnedToBottom = clamped >= maxScroll;
+				if (clamped !== scrollOffset) {
+					scrollOffset = clamped;
+					options.host.requestRender();
+				}
+			};
+
+			switch (action) {
+				case "down":
+					setScroll(scrollOffset + 1);
+					return;
+				case "up":
+					setScroll(scrollOffset - 1);
+					return;
+				case "page_down":
+					setScroll(scrollOffset + pageStep);
+					return;
+				case "page_up":
+					setScroll(scrollOffset - pageStep);
+					return;
+				case "top":
+					setScroll(0);
+					return;
+				case "bottom":
+					setScroll(maxScroll);
+					return;
+				case "refresh": {
+					if (!options.onRefresh || refreshing) return;
+					const controller = new AbortController();
+					activeRefreshController = controller;
+					refreshing = true;
+					options.host.requestRender();
+					void runRefresh(controller);
+					return;
+				}
+				case "focus":
+					finish({ action: "focus" });
+					return;
+				case "close":
+					finish({ action: "close" });
+					return;
+			}
+		},
+		dispose(): void {
+			if (closed) return;
+			closed = true;
+			activeRefreshController?.abort();
+			activeRefreshController = undefined;
+			refreshing = false;
+		},
+	};
 }

@@ -595,6 +595,8 @@ describe("/rex commands", () => {
 			"panes",
 			"agents",
 			"focus",
+			"peek",
+			"widget",
 			"watch",
 			"unwatch",
 			"clean",
@@ -2992,11 +2994,11 @@ describe("completions for hosts, open, and forward", () => {
 		expect(getRexArgumentCompletions("open ", registry)).toEqual([
 			{ value: "open --url-only", label: "--url-only" },
 			{ value: "open own111", label: "dev [own111]" },
-			{ value: "open rem777", label: "build [rem777]" },
+			{ value: "open rem777", label: "build [rem777] @gpu-box" },
 		]);
 		expect(getRexArgumentCompletions("open --url-only ", registry)).toEqual([
 			{ value: "open --url-only own111", label: "dev [own111]" },
-			{ value: "open --url-only rem777", label: "build [rem777]" },
+			{ value: "open --url-only rem777", label: "build [rem777] @gpu-box" },
 		]);
 		expect(getRexArgumentCompletions("open de", registry)).toEqual([
 			{ value: "open own111", label: "dev [own111]" },
@@ -4289,5 +4291,505 @@ describe("/rex remote --host and --session commands", () => {
 			level: "info",
 			message: "Cancelled.",
 		});
+	});
+
+	test("/rex widget switches modes, toggles cleanly, and guards outside Rex", async () => {
+		const proc = createMemoryRexProcessAdapter({
+			exec: () => ({ ok: true, stdout: "{}" }),
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		const state: { mode: "auto" | "always" | "off" } = { mode: "auto" };
+		const setCalls: Array<"auto" | "always" | "off" | null> = [];
+		const baseDeps = {
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:local",
+			onRegistryChanged: () => {},
+			getWidgetMode: () => state.mode,
+			setWidgetMode: (mode: "auto" | "always" | "off" | null) => {
+				setCalls.push(mode);
+				state.mode = mode ?? DEFAULT_CONFIG.paneWidget;
+				return state.mode;
+			},
+		};
+
+		// Explicit modes
+		const onRes = await runRexCommand("widget on", baseDeps);
+		expect(onRes.level).toBe("info");
+		expect(onRes.message).toContain("always");
+		expect(state.mode).toBe("always");
+
+		const offRes = await runRexCommand("widget off", baseDeps);
+		expect(offRes.level).toBe("info");
+		expect(offRes.message).toContain("off");
+		expect(state.mode).toBe("off");
+
+		const autoRes = await runRexCommand("widget auto", baseDeps);
+		expect(autoRes.level).toBe("info");
+		expect(autoRes.message).toContain("auto");
+		expect(state.mode).toBe("auto");
+
+		// Bare /rex widget toggles off -> restores configured mode ("auto")
+		const toggleOff = await runRexCommand("widget", baseDeps);
+		expect(toggleOff.level).toBe("info");
+		expect(state.mode).toBe("off");
+
+		const toggleOn = await runRexCommand("widget", baseDeps);
+		expect(toggleOn.level).toBe("info");
+		expect(toggleOn.message).toContain("auto");
+		expect(state.mode).toBe("auto");
+
+		// When configured paneWidget is "off", bare toggle enables "auto"
+		const offConfigState: { mode: "auto" | "always" | "off" } = { mode: "off" };
+		const offConfigRes = await runRexCommand("widget", {
+			...baseDeps,
+			config: { ...DEFAULT_CONFIG, paneWidget: "off" },
+			getWidgetMode: () => offConfigState.mode,
+			setWidgetMode: (mode) => {
+				offConfigState.mode = mode ?? "off";
+				return offConfigState.mode;
+			},
+		});
+		expect(offConfigRes.level).toBe("info");
+		expect(offConfigState.mode).toBe("auto");
+
+		// Invalid args
+		const badArg = await runRexCommand("widget sidebar", baseDeps);
+		expect(badArg.level).toBe("warning");
+		expect(badArg.message).toContain("/rex widget [on|off|auto]");
+
+		const extraArg = await runRexCommand("widget on extra", baseDeps);
+		expect(extraArg.level).toBe("warning");
+		expect(extraArg.message).toContain("/rex widget [on|off|auto]");
+
+		// Outside Rex
+		const outside = await runRexCommand("widget on", { ...baseDeps, rexBlock: null });
+		expect(outside.level).toBe("warning");
+		expect(outside.message).toContain("REX_BLOCK unset");
+
+		expect(setCalls).toEqual(["always", "off", "auto", "off", "auto"]);
+	});
+
+	test("/rex peek opens overlay without advancing read cursor, supports refresh/focus, remote hosts, siblings, picker, and headless fallback", async () => {
+		const calls: string[][] = [];
+		let captureCount = 0;
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				calls.push([...args]);
+				if (args[0] === "-S" && args[1] === "gpu") {
+					const rest = args.slice(2);
+					if (rest[0] === "capture" && rest[1] === "-b") {
+						return { ok: true, stdout: "gpu line 1\ngpu line 2\n" };
+					}
+					if (rest[0] === "block" && rest[1] === "focus") {
+						return { ok: true, stdout: "" };
+					}
+				}
+				if (args[0] === "capture" && args[1] === "-b") {
+					captureCount++;
+					if (args[2] === "block:01a2-sib999") {
+						return { ok: true, stdout: "sibling stdout\n" };
+					}
+					return {
+						ok: true,
+						stdout:
+							captureCount === 1
+								? "line 1\nline 2\n\x1b[31merror line 3\x1b[0m\n"
+								: "line 1\nline 2\nline 3\nline 4\n",
+					};
+				}
+				if (args[0] === "block" && args[1] === "focus") {
+					return { ok: true, stdout: "" };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:self",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-sib999",
+									label: "scratch",
+									creator_name: "com.superlogical.terminal",
+									flavor: "shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-dev111",
+			label: "dev",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		const initialCursor = { tailAnchor: ["prev"], totalLines: 10, truncated: false };
+		registry.recordReadCursor("block:01a2-dev111", initialCursor);
+		registry.upsertWatched({
+			blockId: "block:01a2-gpu222",
+			label: "train",
+			host: "gpu",
+			sessionId: "session:remote1",
+			writable: false,
+			wakeOnFail: false,
+			createdAt: 2,
+		});
+
+		const baseDeps = {
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:local",
+			onRegistryChanged: () => {},
+		};
+
+		// 1. Overlay open + refresh + close (no focusBlock called, readCursor untouched)
+		let renderedBeforeRefresh = "";
+		let renderedAfterRefresh = "";
+		const closeRes = await runRexCommand("peek dev --lines 2", {
+			...baseDeps,
+			openCustomOverlay: async (factory, options) => {
+				expect(options?.overlay).toBe(true);
+				let result: unknown;
+				const host = { requestRender: () => {}, size: () => ({ columns: 80, rows: 24 }) };
+				const comp = factory(host, undefined, (r) => {
+					result = r;
+				});
+				renderedBeforeRefresh = comp.render(80).join("\n");
+				comp.handleInput("r");
+				await flushAsync();
+				renderedAfterRefresh = comp.render(80).join("\n");
+				comp.handleInput("q");
+				comp.dispose();
+				return result as never;
+			},
+		});
+		expect(closeRes.level).toBe("info");
+		expect(closeRes.message).toContain("Closed peek");
+		expect(renderedBeforeRefresh).toContain("line 2");
+		expect(renderedBeforeRefresh).toContain("error line 3");
+		expect(renderedBeforeRefresh).not.toContain("line 1");
+		expect(renderedBeforeRefresh).not.toContain("\x1b[31m");
+		expect(renderedAfterRefresh).toContain("line 4");
+		expect(registry.get("block:01a2-dev111")?.readCursor).toEqual(initialCursor);
+		expect(calls.some((c) => c[0] === "block" && c[1] === "focus")).toBe(false);
+
+		// 2. Overlay focus action on remote tracked pane routes capture & focus to --host gpu
+		const remoteFocusRes = await runRexCommand("peek train", {
+			...baseDeps,
+			openCustomOverlay: async (factory) => {
+				let result: unknown;
+				const host = { requestRender: () => {}, size: () => ({ columns: 80, rows: 24 }) };
+				const comp = factory(host, undefined, (r) => {
+					result = r;
+				});
+				const view = comp.render(80).join("\n");
+				expect(view).toContain("gpu line 1");
+				expect(view).toContain("@gpu");
+				comp.handleInput("f");
+				comp.dispose();
+				return result as never;
+			},
+		});
+		expect(remoteFocusRes.level).toBe("info");
+		expect(remoteFocusRes.message).toContain("Focused Rex pane");
+		expect(remoteFocusRes.message).toContain("on gpu");
+		expect(
+			calls.some((c) => c[0] === "-S" && c[1] === "gpu" && c[2] === "block" && c[3] === "focus"),
+		).toBe(true);
+
+		// 3. Untracked sibling resolution without mutating registry (headless fallback)
+		const siblingRes = await runRexCommand("peek scratch --lines=10", baseDeps);
+		expect(siblingRes.level).toBe("info");
+		expect(siblingRes.message).toContain("sibling stdout");
+		expect(registry.has("block:01a2-sib999")).toBe(false);
+
+		// 4. Omitted target with picker selects pane; without picker returns usage warning
+		const noPicker = await runRexCommand("peek", baseDeps);
+		expect(noPicker.level).toBe("warning");
+		expect(noPicker.message).toContain("/rex peek [<target>] [--lines N]");
+
+		const pickedRes = await runRexCommand("peek --lines 5", {
+			...baseDeps,
+			select: async (title, options) => {
+				expect(title).toBe("Peek Rex pane");
+				return options.find((opt) => opt.includes("scratch"));
+			},
+		});
+		expect(pickedRes.level).toBe("info");
+		expect(pickedRes.message).toContain("sibling stdout");
+
+		// 5. Invalid --lines arguments return usage warnings
+		for (const bad of ["peek dev --lines 0", "peek dev --lines -3", "peek dev --lines abc", "peek dev --lines", "peek dev --unknown"]) {
+			const res = await runRexCommand(bad, baseDeps);
+			expect(res.level).toBe("warning");
+			expect(res.message).toContain("/rex peek [<target>] [--lines N]");
+		}
+	});
+
+	test("completions and /rex status include widget, peek, paneWidget, and shortcuts.widget", async () => {
+		const registry = createPaneRegistry("block:self");
+		registry.addOwned({
+			blockId: "block:01a2-dev111",
+			label: "dev",
+			placement: "split-right",
+			createdAt: 1,
+		});
+
+		const rootMatches = getRexArgumentCompletions("w", registry) ?? [];
+		expect(rootMatches.map((m) => m.value)).toContain("widget");
+		const peekRoot = getRexArgumentCompletions("p", registry) ?? [];
+		expect(peekRoot.map((m) => m.value)).toContain("peek");
+
+		const widgetOpts = getRexArgumentCompletions("widget ", registry) ?? [];
+		expect(widgetOpts.map((m) => m.label)).toEqual(["on", "off", "auto"]);
+		expect(getRexArgumentCompletions("widget a", registry)?.map((m) => m.value)).toEqual(["widget auto"]);
+		expect(getRexArgumentCompletions("widget on ", registry)).toBeNull();
+
+		const peekOpts = getRexArgumentCompletions("peek ", registry) ?? [];
+		expect(peekOpts.map((m) => m.label)).toContain("--lines");
+		expect(peekOpts.some((m) => m.label.includes("dev"))).toBe(true);
+		expect(getRexArgumentCompletions("peek --lines ", registry)).toBeNull();
+		const peekAfterLines = getRexArgumentCompletions("peek --lines 50 ", registry) ?? [];
+		expect(peekAfterLines.map((m) => m.label)).not.toContain("--lines");
+		expect(peekAfterLines.some((m) => m.label.includes("dev"))).toBe(true);
+
+		const proc = createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout: "{}" }) });
+		const statusRes = await runRexCommand("status", {
+			rex: createRexClient({ processPort: proc }),
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle",
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+			getWidgetMode: () => "always",
+		});
+		expect(statusRes.message).toContain("paneWidget=always (configured: auto)");
+		expect(statusRes.message).toContain("widget=ctrl+alt+w");
+	});
+
+	test("/rex peek sanitizes adversarial metadata/errors, falls back when custom() does not mount, threads abort signal, and handles remote completions", async () => {
+		const capturedSignals: Array<AbortSignal | undefined> = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args, _timeoutMs, signal) => {
+				capturedSignals.push(signal);
+				if (args[0] === "capture" && args[1] === "-b") {
+					const many = Array.from({ length: 60 }, (_, i) => `row-${i + 1}`).join("\n");
+					return { ok: true, stdout: `${many}\n` };
+				}
+				if (args[0] === "block" && args[1] === "focus") {
+					return { ok: false, error: "\x1b[31mfocus boom\nsecond line" };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:self");
+		// Adversarial label with ANSI, newline, and bidi override
+		registry.addOwned({
+			blockId: "block:01a2-bad001",
+			label: "evil\x1b[31m\n\u202elabel",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		// Two tracked panes on different hosts sharing the same blockId suffix
+		registry.upsertWatched({
+			blockId: "block:01a2-shared",
+			label: "local-pane",
+			createdAt: 2,
+		});
+		registry.upsertWatched({
+			blockId: "block:01a2-shared",
+			label: "gpu-pane",
+			host: "gpu-1",
+			sessionId: "session:r1",
+			createdAt: 3,
+		});
+
+		const baseDeps = {
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:self",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:local",
+			onRegistryChanged: () => {},
+		};
+
+		// H2: close notification and focus failure sanitize adversarial label & error
+		const closeRes = await runRexCommand("peek bad001", {
+			...baseDeps,
+			openCustomOverlay: async (factory) => {
+				let res: unknown;
+				const comp = factory(
+					{ requestRender: () => {}, size: () => ({ columns: 80, rows: 24 }) },
+					undefined,
+					(r) => {
+						res = r;
+					},
+				);
+				comp.handleInput("q");
+				comp.dispose();
+				return res as never;
+			},
+		});
+		expect(closeRes.message).not.toContain("\x1b[");
+		expect(closeRes.message).not.toContain("\n");
+		expect(closeRes.message).not.toContain("\u202e");
+
+		const focusFailRes = await runRexCommand("peek bad001", {
+			...baseDeps,
+			openCustomOverlay: async (factory) => {
+				let res: unknown;
+				const comp = factory(
+					{ requestRender: () => {}, size: () => ({ columns: 80, rows: 24 }) },
+					undefined,
+					(r) => {
+						res = r;
+					},
+				);
+				comp.handleInput("f");
+				comp.dispose();
+				return res as never;
+			},
+		});
+		expect(focusFailRes.level).toBe("error");
+		expect(focusFailRes.message).not.toContain("\x1b[");
+		expect(focusFailRes.message).not.toContain("\n");
+		expect(focusFailRes.message).not.toContain("\u202e");
+
+		// M4: openCustomOverlay returning undefined without calling factory falls back to bounded 40-line text
+		const unmountedRes = await runRexCommand("peek bad001", {
+			...baseDeps,
+			openCustomOverlay: async () => undefined,
+		});
+		expect(unmountedRes.level).toBe("info");
+		expect(unmountedRes.message).toContain("40 lines (truncated)");
+		expect(unmountedRes.message).toContain("row-60");
+		expect(unmountedRes.message).not.toContain("row-1\n");
+		expect(unmountedRes.message.split("\n")[0]).not.toContain("\x1b[");
+		expect(unmountedRes.message.split("\n")[0]).not.toContain("\u202e");
+
+		// M3: signal is passed to select dialog options and abort cancels cleanly
+		const controller = new AbortController();
+		let sawSelectSignal = false;
+		const abortedPick = await runRexCommand("peek", {
+			...baseDeps,
+			signal: controller.signal,
+			select: async (_title, _opts, dialogOpts) => {
+				sawSelectSignal = dialogOpts?.signal === controller.signal;
+				controller.abort();
+				return undefined;
+			},
+		});
+		expect(sawSelectSignal).toBe(true);
+		expect(abortedPick).toEqual({ level: "info", message: "Cancelled." });
+
+		// L2 & H2: completions sanitize labels, include @host, and pick unambiguous label when shortId collides
+		const completions = getRexArgumentCompletions("peek ", registry) ?? [];
+		const evilComp = completions.find((c) => c.value === "peek bad001");
+		expect(evilComp).toBeDefined();
+		expect(evilComp!.label).not.toContain("\x1b[");
+		expect(evilComp!.label).not.toContain("\n");
+		expect(evilComp!.label).not.toContain("\u202e");
+
+		const remoteComp = completions.find((c) => c.label.includes("@gpu-1"));
+		expect(remoteComp).toBeDefined();
+		expect(remoteComp!.value).toBe("peek gpu-pane");
+		const localComp = completions.find((c) => c.label.includes("local-pane"));
+		expect(localComp?.value).toBe("peek local-pane");
+
+		// Round 2 M1 & L1: rejects control/bidi/surrogate labels as completion values and avoids cross-colliding tokens
+		const trickyReg = createPaneRegistry("block:self");
+		trickyReg.addOwned({
+			blockId: "block:01a2-dup001",
+			label: "bad\x1b[31m\u202e\uD800lbl",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		trickyReg.upsertWatched({
+			blockId: "block:01a2-dup001",
+			label: "clean-remote",
+			host: "gpu-2",
+			sessionId: "session:r2",
+			createdAt: 2,
+		});
+		// Cross-collision: pane A's shortId ("worker") equals pane B's label ("worker")
+		trickyReg.addOwned({
+			blockId: "block:01a2-worker",
+			label: "api-svc",
+			placement: "split-right",
+			createdAt: 3,
+		});
+		trickyReg.addOwned({
+			blockId: "block:01a2-other9",
+			label: "worker",
+			placement: "split-right",
+			createdAt: 4,
+		});
+		const trickyComps = getRexArgumentCompletions("peek ", trickyReg) ?? [];
+		// Evil label with colliding shortId & blockId cannot produce a safe unambiguous token -> omitted safely
+		expect(trickyComps.every((c) => !c.value.includes("\x1b") && !c.value.includes("\u202e") && !/[\uD800-\uDFFF]/.test(c.value))).toBe(true);
+		expect(trickyComps.find((c) => c.label.includes("@gpu-2"))?.value).toBe("peek clean-remote");
+		// Cross-colliding shortId "worker" falls back to unambiguous label "api-svc"
+		expect(trickyComps.find((c) => c.label.includes("api-svc"))?.value).toBe("peek api-svc");
+		expect(trickyComps.find((c) => c.label.includes("other9"))?.value).toBe("peek other9");
+
+		// Round 3 L2: /rex unwatch validates completion candidates against ALL tracked panes (including owned)
+		const unwatchReg = createPaneRegistry("block:self");
+		unwatchReg.addOwned({
+			blockId: "block:01a2-own888",
+			label: "watch1",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		unwatchReg.upsertWatched({
+			blockId: "block:01a2-watch1",
+			label: "logs-watcher",
+			createdAt: 2,
+		});
+		const unwatchComps = getRexArgumentCompletions("unwatch ", unwatchReg) ?? [];
+		expect(unwatchComps).toEqual([
+			{ value: "unwatch logs-watcher", label: "logs-watcher [watch1]" },
+		]);
+
+		// Round 3 L1: surrogate-safe truncation in fallback output never leaves unpaired surrogates
+		const emojiProc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "capture" && args[1] === "-b") {
+					return { ok: true, stdout: `${"a".repeat(239)}🚀tail\n` };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+		const emojiRes = await runRexCommand("peek api-svc", {
+			...baseDeps,
+			rex: createRexClient({ processPort: emojiProc }),
+			registry: trickyReg,
+		});
+		expect(/[\uD800-\uDFFF]/.test(emojiRes.message.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ""))).toBe(false);
 	});
 });

@@ -152,9 +152,10 @@ Settings are read from `~/.omp/agent/omp-rex/config.json` (or `$PI_CODING_AGENT_
 | `wakeCooldownMs` | `3000` | Minimum time between two `--wake` turns from the same pane (`0`–`300000` ms) |
 | `autoRename` | `"block"` | Name the Rex pane (`"block"`) or session (`"session"`) after OMP's session title or active `/goal`; `"off"` disables it |
 | `statusBar` | `true` | Show the `rex: N panes` indicator in OMP's status line |
+| `paneWidget` | `"auto"` | Show a live above-editor summary of tracked panes (`"auto"` shows when panes or ambient issues are active, `"always"` keeps it visible, `"off"` hides it) |
 | `ambientRadar` | `"off"` | Watch other panes for blocked agents: `"off"`, `"session"` or `"server"` |
 | `ambientRadarIntervalMs` | `30000` | How often Ambient Radar polls when Rex can't stream events (`10000`–`300000` ms) |
-| `shortcuts` | `{ "focus": "ctrl+alt+r", "blocked": "ctrl+alt+b" }` | OMP keyboard shortcuts inside Rex (`focus` opens the pane picker; `blocked` jumps to the next blocked agent across sessions). Set either key to `false` or `"off"`, or `shortcuts: false` to disable both |
+| `shortcuts` | `{ "focus": "ctrl+alt+r", "blocked": "ctrl+alt+b", "widget": "ctrl+alt+w" }` | OMP keyboard shortcuts inside Rex (`focus` opens the pane picker; `blocked` jumps to the next blocked agent across sessions; `widget` toggles the live pane widget). Set any key to `false` or `"off"`, or `shortcuts: false` to disable all three |
 
 Commands:
 
@@ -166,6 +167,8 @@ Commands:
 | `/rex panes [--host <host> [--session <session>]]` | Tracked panes and untracked terminals; with `--host`, also works outside Rex |
 | `/rex agents [--all] [--blocked] [--self] [--host <host> [--session <session>]]` | Agent Radar; with `--all` or `--host`, also works outside Rex |
 | `/rex focus [<pane>\|--all]` | Jump to a pane, or pick one |
+| `/rex peek [<pane>] [--lines N]` | Inspect a pane's trailing output in a scrollable inline overlay (press `r` to refresh, `f` to focus, `q`/`Esc` to close; falls back to bounded notification text when custom overlays are unavailable, or requires a UI channel) |
+| `/rex widget [on\|off\|auto]` | Toggle or set the above-editor live pane widget for the current session |
 | `/rex watch`, `/rex unwatch` | Attach or detach one of your panes (opens a picker without a target) |
 | `/rex clean` | Close every pane the agent opened and every forward; watched panes stay |
 | `/rex hosts [--check]` | Configured Rex hosts |

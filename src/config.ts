@@ -18,22 +18,27 @@ export type AutoRenameMode = (typeof AUTO_RENAME_MODES)[number];
 export const MAX_CAPTURE_LINES = 2000;
 export const AMBIENT_RADAR_MODES = ["off", "session", "server"] as const;
 export type AmbientRadarMode = (typeof AMBIENT_RADAR_MODES)[number];
+export const PANE_WIDGET_MODES = ["auto", "always", "off"] as const;
+export type PaneWidgetMode = (typeof PANE_WIDGET_MODES)[number];
 export const MIN_AMBIENT_RADAR_INTERVAL_MS = 10_000;
 export const MAX_AMBIENT_RADAR_INTERVAL_MS = 300_000;
 
 export interface OmpRexShortcutsConfig {
 	readonly focus: string | false;
 	readonly blocked: string | false;
+	readonly widget: string | false;
 }
 
 export const DEFAULT_SHORTCUTS: OmpRexShortcutsConfig = {
 	focus: "ctrl+alt+r",
 	blocked: "ctrl+alt+b",
+	widget: "ctrl+alt+w",
 };
 
 const VALID_PLACEMENTS: ReadonlySet<string> = new Set(PANE_SPAWN_PLACEMENTS);
 const VALID_AUTO_RENAME_MODES: ReadonlySet<string> = new Set(AUTO_RENAME_MODES);
 const VALID_AMBIENT_RADAR_MODES: ReadonlySet<string> = new Set(AMBIENT_RADAR_MODES);
+const VALID_PANE_WIDGET_MODES: ReadonlySet<string> = new Set(PANE_WIDGET_MODES);
 const SHORTCUT_MODIFIER_ORDER = ["ctrl", "alt", "shift", "super"] as const;
 const SHORTCUT_KEY_RE = /^(?:(?:ctrl|alt|shift|super)\+)+[a-z0-9]$/i;
 
@@ -45,6 +50,7 @@ export interface OmpRexConfig {
 	readonly wakeCooldownMs: number;
 	readonly autoRename: AutoRenameMode;
 	readonly statusBar: boolean;
+	readonly paneWidget: PaneWidgetMode;
 	readonly ambientRadar: AmbientRadarMode;
 	readonly ambientRadarIntervalMs: number;
 	readonly shortcuts: OmpRexShortcutsConfig;
@@ -58,6 +64,7 @@ export const DEFAULT_CONFIG: OmpRexConfig = {
 	wakeCooldownMs: 3000,
 	autoRename: "block",
 	statusBar: true,
+	paneWidget: "auto",
 	ambientRadar: "off",
 	ambientRadarIntervalMs: 30_000,
 	shortcuts: { ...DEFAULT_SHORTCUTS },
@@ -73,6 +80,10 @@ export function isValidAutoRenameMode(value: unknown): value is AutoRenameMode {
 
 export function isValidAmbientRadarMode(value: unknown): value is AmbientRadarMode {
 	return typeof value === "string" && VALID_AMBIENT_RADAR_MODES.has(value);
+}
+
+export function isValidPaneWidgetMode(value: unknown): value is PaneWidgetMode {
+	return typeof value === "string" && VALID_PANE_WIDGET_MODES.has(value);
 }
 
 function canonicalizeShortcutKey(value: string): string {
@@ -239,6 +250,15 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 		warnings.push("statusBar must be a boolean");
 	}
 
+	let paneWidget: PaneWidgetMode = DEFAULT_CONFIG.paneWidget;
+	if (isValidPaneWidgetMode(obj.paneWidget)) {
+		paneWidget = obj.paneWidget;
+	} else if (obj.paneWidget !== undefined) {
+		warnings.push(
+			`invalid paneWidget ${JSON.stringify(obj.paneWidget)} (expected ${PANE_WIDGET_MODES.join(", ")})`,
+		);
+	}
+
 	let ambientRadar: AmbientRadarMode = DEFAULT_CONFIG.ambientRadar;
 	if (isValidAmbientRadarMode(obj.ambientRadar)) {
 		ambientRadar = obj.ambientRadar;
@@ -261,7 +281,7 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 
 	let shortcuts: OmpRexShortcutsConfig = { ...DEFAULT_SHORTCUTS };
 	if (obj.shortcuts === false) {
-		shortcuts = { focus: false, blocked: false };
+		shortcuts = { focus: false, blocked: false, widget: false };
 	} else if (
 		typeof obj.shortcuts === "object" &&
 		obj.shortcuts !== null &&
@@ -275,13 +295,37 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 			DEFAULT_SHORTCUTS.blocked,
 			warnings,
 		);
-		if (focus !== false && blocked !== false && focus === blocked) {
-			warnings.push(
-				`shortcuts.focus and shortcuts.blocked both map to ${JSON.stringify(focus)}; disabling shortcuts.blocked`,
-			);
-			blocked = false;
+		let widget = parseShortcutEntry(
+			shortcutsObj.widget,
+			"widget",
+			DEFAULT_SHORTCUTS.widget,
+			warnings,
+		);
+		const seen = new Map<string, keyof OmpRexShortcutsConfig>();
+		if (focus !== false) seen.set(focus, "focus");
+		if (blocked !== false) {
+			const owner = seen.get(blocked);
+			if (owner) {
+				warnings.push(
+					`shortcuts.${owner} and shortcuts.blocked both map to ${JSON.stringify(blocked)}; disabling shortcuts.blocked`,
+				);
+				blocked = false;
+			} else {
+				seen.set(blocked, "blocked");
+			}
 		}
-		shortcuts = { focus, blocked };
+		if (widget !== false) {
+			const owner = seen.get(widget);
+			if (owner) {
+				warnings.push(
+					`shortcuts.${owner} and shortcuts.widget both map to ${JSON.stringify(widget)}; disabling shortcuts.widget`,
+				);
+				widget = false;
+			} else {
+				seen.set(widget, "widget");
+			}
+		}
+		shortcuts = { focus, blocked, widget };
 	} else if (obj.shortcuts !== undefined) {
 		warnings.push("shortcuts must be an object or false");
 	}
@@ -294,6 +338,7 @@ export function loadConfig(configPath?: string): { config: OmpRexConfig; warning
 		wakeCooldownMs,
 		autoRename,
 		statusBar,
+		paneWidget,
 		ambientRadar,
 		ambientRadarIntervalMs,
 		shortcuts,

@@ -10,28 +10,65 @@ const ANSI_ESCAPE_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\
 // Format characters (bidi overrides, zero-width spaces/joiners) render invisibly or reorder text.
 const FORMAT_CHAR_RE = /\p{Cf}+/gu;
 
-/** One display line from untrusted text: escapes, C0/C1 controls, and format characters removed. */
-export function sanitizeSingleLine(raw: string, maxChars = 160): string {
-	const cleaned = raw
-		.replace(ANSI_ESCAPE_RE, " ")
-		.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")
-		.replace(FORMAT_CHAR_RE, "")
-		.replace(/\s+/g, " ")
-		.trim();
-	if (cleaned.length <= maxChars) return cleaned;
-	return maxChars <= 1 ? cleaned.slice(0, maxChars) : `${cleaned.slice(0, maxChars - 1)}…`;
+/** Removes unpaired UTF-16 surrogates while preserving valid surrogate pairs. */
+export function stripUnpairedSurrogates(text: string): string {
+	let out = "";
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code >= 0xd800 && code <= 0xdbff) {
+			const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				out += text[i]! + text[i + 1]!;
+				i++;
+			}
+			continue;
+		}
+		if (code >= 0xdc00 && code <= 0xdfff) continue;
+		out += text[i]!;
+	}
+	return out;
 }
 
-/** One expanded body line from untrusted text: strips ANSI/controls/format chars while preserving indentation and spacing. */
+/** Truncates a clean UTF-16 string to at most `maxChars` code units without splitting surrogate pairs. */
+function truncateUtf16Safe(text: string, maxChars: number): string {
+	if (maxChars <= 0) return "";
+	if (text.length <= maxChars) return text;
+	const limit = maxChars <= 1 ? maxChars : maxChars - 1;
+	let end = limit;
+	if (end > 0) {
+		const lastCode = text.charCodeAt(end - 1);
+		if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+			end--;
+		}
+	}
+	const head = text.slice(0, end);
+	return maxChars <= 1 ? head : `${head}…`;
+}
+
+/** One display line from untrusted text: escapes, C0/C1 controls, format characters, and unpaired surrogates removed. */
+export function sanitizeSingleLine(raw: string, maxChars = 160): string {
+	const cleaned = stripUnpairedSurrogates(
+		raw
+			.replace(ANSI_ESCAPE_RE, " ")
+			.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")
+			.replace(FORMAT_CHAR_RE, "")
+			.replace(/\s+/g, " ")
+			.trim(),
+	);
+	return truncateUtf16Safe(cleaned, maxChars);
+}
+
+/** One expanded body line from untrusted text: strips ANSI/controls/format chars/unpaired surrogates while preserving indentation and spacing. */
 export function sanitizeBodyLine(raw: string, maxChars = 1000): string {
-	const cleaned = raw
-		.replace(ANSI_ESCAPE_RE, "")
-		.replace(/\t/g, "  ")
-		.replace(/[\x00-\x08\x0a-\x1f\x7f-\x9f]+/g, "")
-		.replace(FORMAT_CHAR_RE, "")
-		.replace(/[ \t]+$/, "");
-	if (cleaned.length <= maxChars) return cleaned;
-	return maxChars <= 1 ? cleaned.slice(0, maxChars) : `${cleaned.slice(0, maxChars - 1)}…`;
+	const cleaned = stripUnpairedSurrogates(
+		raw
+			.replace(ANSI_ESCAPE_RE, "")
+			.replace(/\t/g, "  ")
+			.replace(/[\x00-\x08\x0a-\x1f\x7f-\x9f]+/g, "")
+			.replace(FORMAT_CHAR_RE, "")
+			.replace(/[ \t]+$/, ""),
+	);
+	return truncateUtf16Safe(cleaned, maxChars);
 }
 
 export function safeMarkdownFence(content: string): string {
