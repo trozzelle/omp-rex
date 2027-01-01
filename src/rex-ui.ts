@@ -1212,6 +1212,18 @@ type PeekAction =
 	| "close";
 
 const KITTY_CSI_U_RE = /^\x1b\[(\d+)(?::\d+)*(?:;(\d+)(?::(\d+))?)?u$/;
+const KITTY_CSI_ARROW_RE = /^\x1b\[1;(\d+)(?::(\d+))?([AB])$/;
+const KITTY_CSI_TILDE_RE = /^\x1b\[([56]);(\d+)(?::(\d+))?~$/;
+const KITTY_LOCK_BITS = 64 | 128; // CapsLock=64, NumLock=128
+
+function normalizeKittyMods(rawModsStr: string | undefined, eventTypeStr: string | undefined): number | null {
+	const rawMods = rawModsStr !== undefined ? Number.parseInt(rawModsStr, 10) : 1;
+	const eventType = eventTypeStr !== undefined ? Number.parseInt(eventTypeStr, 10) : 1;
+	// Ignore Kitty key-release events (3).
+	if (eventType === 3) return null;
+	// Kitty modifier bitmask is (rawMods - 1); mask out lock bits (CapsLock=64, NumLock=128).
+	return Math.max(0, rawMods - 1) & ~KITTY_LOCK_BITS;
+}
 
 /**
  * Normalizes raw terminal input for the peek overlay across legacy VT sequences,
@@ -1224,28 +1236,16 @@ function normalizePeekAction(data: string): PeekAction | null {
 		case "j":
 		case "\x1b[B":
 		case "\x1bOB":
-		case "\x1b[1;1B":
-		case "\x1b[1;1:1B":
-		case "\x1b[1;1:2B":
 			return "down";
 		case "k":
 		case "\x1b[A":
 		case "\x1bOA":
-		case "\x1b[1;1A":
-		case "\x1b[1;1:1A":
-		case "\x1b[1;1:2A":
 			return "up";
 		case "d":
 		case "\x1b[6~":
-		case "\x1b[6;1~":
-		case "\x1b[6;1:1~":
-		case "\x1b[6;1:2~":
 			return "page_down";
 		case "u":
 		case "\x1b[5~":
-		case "\x1b[5;1~":
-		case "\x1b[5;1:1~":
-		case "\x1b[5;1:2~":
 			return "page_up";
 		case "g":
 			return "top";
@@ -1263,15 +1263,25 @@ function normalizePeekAction(data: string): PeekAction | null {
 			break;
 	}
 
+	const arrow = KITTY_CSI_ARROW_RE.exec(data);
+	if (arrow) {
+		const mods = normalizeKittyMods(arrow[1], arrow[2]);
+		if (mods !== 0) return null;
+		return arrow[3] === "B" ? "down" : "up";
+	}
+
+	const tilde = KITTY_CSI_TILDE_RE.exec(data);
+	if (tilde) {
+		const mods = normalizeKittyMods(tilde[2], tilde[3]);
+		if (mods !== 0) return null;
+		return tilde[1] === "6" ? "page_down" : "page_up";
+	}
+
 	const kitty = KITTY_CSI_U_RE.exec(data);
 	if (!kitty) return null;
 	const codepoint = Number.parseInt(kitty[1]!, 10);
-	const rawMods = kitty[2] !== undefined ? Number.parseInt(kitty[2], 10) : 1;
-	const eventType = kitty[3] !== undefined ? Number.parseInt(kitty[3], 10) : 1;
-	// Ignore Kitty key-release events (3).
-	if (eventType === 3) return null;
-	// Kitty modifier bitmask is (rawMods - 1); mask out lock bits (CapsLock=64, NumLock=128).
-	const mods = Math.max(0, rawMods - 1) & ~(64 | 128);
+	const mods = normalizeKittyMods(kitty[2], kitty[3]);
+	if (mods === null) return null;
 
 	if (codepoint === 27 && mods === 0) return "close"; // Escape
 	if ((codepoint === 99 || codepoint === 67) && mods === 4) return "close"; // Ctrl+C
@@ -1302,17 +1312,19 @@ function computePeekViewportRows(host: RexUiHostLike, chromeRows = 2): number {
 }
 
 function formatPeekHeader(left: string, right: string, width: number): string {
-	const leftWidth = displayCellWidth(left);
-	const rightWidth = displayCellWidth(right);
+	const safeLeft = stripUnpairedSurrogates(left);
+	const safeRight = stripUnpairedSurrogates(right);
+	const leftWidth = displayCellWidth(safeLeft);
+	const rightWidth = displayCellWidth(safeRight);
 	if (leftWidth + 2 + rightWidth <= width) {
-		return `${left}${" ".repeat(width - leftWidth - rightWidth)}${right}`;
+		return `${safeLeft}${" ".repeat(width - leftWidth - rightWidth)}${safeRight}`;
 	}
 	if (rightWidth + 4 <= width) {
-		const clippedLeft = clipCells(left, width - rightWidth - 2);
+		const clippedLeft = clipCells(safeLeft, width - rightWidth - 2);
 		const gap = Math.max(2, width - displayCellWidth(clippedLeft) - rightWidth);
-		return `${clippedLeft}${" ".repeat(gap)}${right}`;
+		return `${clippedLeft}${" ".repeat(gap)}${safeRight}`;
 	}
-	return clipCells(`${left}  ${right}`, width);
+	return clipCells(`${safeLeft}  ${safeRight}`, width);
 }
 
 /** Creates an interactive scrollable inline peek overlay for captured pane output. */

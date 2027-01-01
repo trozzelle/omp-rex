@@ -1830,5 +1830,41 @@ describe("createPeekOverlay", () => {
 		expect(shortWithError.length).toBeLessThanOrEqual(6);
 		expect(shortWithError.join("\n")).toContain("timeout");
 		expect(shortWithError.at(-1)).toContain("close");
+
+		// Round 2 L2: unclipped peek header strips unpaired UTF-16 surrogates
+		const surrOverlay = createPeekOverlay({
+			title: "pane\uD800ok",
+			initialLines: ["x"],
+			host: cjkHost,
+			done: () => {},
+		});
+		const surrHeader = surrOverlay.render(80)[0]!;
+		expect(surrHeader).toContain("paneok");
+		expect(/[\uD800-\uDFFF]/.test(surrHeader)).toBe(false);
+
+		// Round 2 L3: Kitty arrow and PageUp/PageDown sequences work with NumLock/CapsLock active and ignore releases
+		const lockHost: RexUiHostLike = { requestRender: () => {}, size: () => ({ columns: 60, rows: 16 }) };
+		const lockOverlay = createPeekOverlay({
+			title: "lock",
+			initialLines: scrollLines,
+			host: lockHost,
+			done: () => {},
+		});
+		const bottomHeader = lockOverlay.render(60)[0]!;
+		// NumLock (128) -> rawMods = 129; CapsLock+NumLock (192) -> rawMods = 193
+		lockOverlay.handleInput("\x1b[1;129A"); // Up + NumLock
+		const afterNumLockUp = lockOverlay.render(60)[0]!;
+		expect(afterNumLockUp).not.toBe(bottomHeader);
+		lockOverlay.handleInput("\x1b[1;193:3B"); // Release Down + CapsLock+NumLock -> ignored
+		expect(lockOverlay.render(60)[0]!).toBe(afterNumLockUp);
+		lockOverlay.handleInput("\x1b[1;193B"); // Press Down + CapsLock+NumLock
+		expect(lockOverlay.render(60)[0]!).toBe(bottomHeader);
+		lockOverlay.handleInput("\x1b[5;129~"); // PageUp + NumLock
+		expect(lockOverlay.render(60)[0]!).not.toBe(bottomHeader);
+		lockOverlay.handleInput("\x1b[6;129~"); // PageDown + NumLock
+		expect(lockOverlay.render(60)[0]!).toBe(bottomHeader);
+		// Ctrl+Up (rawMods = 5) is ignored
+		lockOverlay.handleInput("\x1b[1;5A");
+		expect(lockOverlay.render(60)[0]!).toBe(bottomHeader);
 	});
 });

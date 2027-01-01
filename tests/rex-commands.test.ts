@@ -4721,5 +4721,41 @@ describe("/rex remote --host and --session commands", () => {
 		expect(remoteComp!.value).toBe("peek gpu-pane");
 		const localComp = completions.find((c) => c.label.includes("local-pane"));
 		expect(localComp?.value).toBe("peek local-pane");
+
+		// Round 2 M1 & L1: rejects control/bidi/surrogate labels as completion values and avoids cross-colliding tokens
+		const trickyReg = createPaneRegistry("block:self");
+		trickyReg.addOwned({
+			blockId: "block:01a2-dup001",
+			label: "bad\x1b[31m\u202e\uD800lbl",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		trickyReg.upsertWatched({
+			blockId: "block:01a2-dup001",
+			label: "clean-remote",
+			host: "gpu-2",
+			sessionId: "session:r2",
+			createdAt: 2,
+		});
+		// Cross-collision: pane A's shortId ("worker") equals pane B's label ("worker")
+		trickyReg.addOwned({
+			blockId: "block:01a2-worker",
+			label: "api-svc",
+			placement: "split-right",
+			createdAt: 3,
+		});
+		trickyReg.addOwned({
+			blockId: "block:01a2-other9",
+			label: "worker",
+			placement: "split-right",
+			createdAt: 4,
+		});
+		const trickyComps = getRexArgumentCompletions("peek ", trickyReg) ?? [];
+		// Evil label with colliding shortId & blockId cannot produce a safe unambiguous token -> omitted safely
+		expect(trickyComps.every((c) => !c.value.includes("\x1b") && !c.value.includes("\u202e") && !/[\uD800-\uDFFF]/.test(c.value))).toBe(true);
+		expect(trickyComps.find((c) => c.label.includes("@gpu-2"))?.value).toBe("peek clean-remote");
+		// Cross-colliding shortId "worker" falls back to unambiguous label "api-svc"
+		expect(trickyComps.find((c) => c.label.includes("api-svc"))?.value).toBe("peek api-svc");
+		expect(trickyComps.find((c) => c.label.includes("other9"))?.value).toBe("peek other9");
 	});
 });

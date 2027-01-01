@@ -287,8 +287,26 @@ function completeExclusiveOptions(
 	return matches.length > 0 ? matches : null;
 }
 
+function hasUnpairedSurrogate(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code >= 0xd800 && code <= 0xdbff) {
+			const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				i++;
+				continue;
+			}
+			return true;
+		}
+		if (code >= 0xdc00 && code <= 0xdfff) return true;
+	}
+	return false;
+}
+
 function isUnambiguousCompletionToken(token: string): boolean {
-	return token.length > 0 && !/\s/.test(token) && !token.startsWith("-");
+	if (token.length === 0 || /\s/.test(token) || token.startsWith("-")) return false;
+	if (hasUnpairedSurrogate(token)) return false;
+	return sanitizeSingleLine(token, token.length + 1) === token;
 }
 
 /** Tracked panes whose label, short ID, or block ID starts with `current`, as completions. */
@@ -297,42 +315,26 @@ function completePanes(
 	current: string,
 	withPrefix: (candidate: string) => string,
 ): Array<{ value: string; label: string }> {
-	const shortIdCounts = new Map<string, number>();
-	const blockIdCounts = new Map<string, number>();
-	const labelCounts = new Map<string, number>();
-	for (const e of entries) {
-		const sid = shortBlockId(e.blockId).toLowerCase();
-		shortIdCounts.set(sid, (shortIdCounts.get(sid) ?? 0) + 1);
-		const bid = e.blockId.toLowerCase();
-		blockIdCounts.set(bid, (blockIdCounts.get(bid) ?? 0) + 1);
-		const lbl = e.label.toLowerCase();
-		labelCounts.set(lbl, (labelCounts.get(lbl) ?? 0) + 1);
-	}
 	const out: Array<{ value: string; label: string }> = [];
 	for (const e of entries) {
+		const shortId = shortBlockId(e.blockId);
 		if (
 			!(
 				e.label.toLowerCase().startsWith(current) ||
-				shortBlockId(e.blockId).toLowerCase().startsWith(current) ||
+				shortId.toLowerCase().startsWith(current) ||
 				e.blockId.toLowerCase().startsWith(current)
 			)
 		) {
 			continue;
 		}
-		const shortId = shortBlockId(e.blockId);
 		let targetToken: string | null = null;
-		if ((shortIdCounts.get(shortId.toLowerCase()) ?? 0) === 1 && isUnambiguousCompletionToken(shortId)) {
-			targetToken = shortId;
-		} else if (
-			(labelCounts.get(e.label.toLowerCase()) ?? 0) === 1 &&
-			isUnambiguousCompletionToken(e.label)
-		) {
-			targetToken = e.label;
-		} else if (
-			(blockIdCounts.get(e.blockId.toLowerCase()) ?? 0) === 1 &&
-			isUnambiguousCompletionToken(e.blockId)
-		) {
-			targetToken = e.blockId;
+		for (const candidate of [shortId, e.label, e.blockId]) {
+			if (!isUnambiguousCompletionToken(candidate)) continue;
+			const resolved = resolveBlockTarget(candidate, entries, () => "");
+			if (resolved.ok && resolved.item.blockId === e.blockId && resolved.item.host === e.host) {
+				targetToken = candidate;
+				break;
+			}
 		}
 		if (targetToken === null) continue;
 		const cleanBlockId = display(e.blockId, 80);
