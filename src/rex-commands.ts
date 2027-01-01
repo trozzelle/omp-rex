@@ -1,3 +1,4 @@
+import { mapBounded, REX_PROBE_CONCURRENCY } from "./concurrency.ts";
 import type { OmpRexConfig, PaneWidgetMode } from "./config.ts";
 import { normalizeCaptureLines } from "./pane-output.ts";
 import {
@@ -20,7 +21,13 @@ import type {
 	SuppressBlockEventsOptions,
 	WatcherStatus,
 } from "./pane-watcher.ts";
-import { formatAgentRadar, listBlocksForSessions, scanAgents } from "./rex-agents.ts";
+import {
+	MAX_AGENT_SCAN_BLOCKS,
+	formatAgentRadar,
+	listBlocksForSessions,
+	scanAgents,
+	type ScanAgentsResult,
+} from "./rex-agents.ts";
 import type { AmbientRadarTransportMode } from "./rex-ambient-radar.ts";
 import type { SessionClientSummary } from "./rex-clients.ts";
 import {
@@ -63,6 +70,7 @@ import {
 } from "./rex-ui.ts";
 import {
 	MAX_PRESET_NAME_CHARS,
+	collectSnapshotTerminalBlockIds,
 	formatLayoutTreePreview,
 	formatPresetsList,
 	launchLayoutPreset,
@@ -564,42 +572,27 @@ export function getRexArgumentCompletions(
 			return out.length > 0 ? out : null;
 		}
 		if (leadingTokens[1]?.toLowerCase() === "save") {
-			if (prevToken === "--description") return null;
-			const afterSave = leadingTokens.slice(2);
-			let hasName = false;
-			let hasForce = false;
-			let hasDescription = false;
-			for (let i = 0; i < afterSave.length; i++) {
-				const token = afterSave[i]!;
-				const lower = token.toLowerCase();
-				if (lower === "--force") {
-					hasForce = true;
-				} else if (lower === "--description") {
-					hasDescription = true;
-					i++;
-				} else if (lower.startsWith("--description=")) {
-					hasDescription = true;
-				} else if (!token.startsWith("-")) {
-					hasName = true;
-				}
-			}
+			const scan = scanLayoutSaveForCompletion(prefix);
+			if (scan === null) return null;
+			const { leadingPrefix: saveLeading, currentLower, hasName, hasForce, hasDescription } = scan;
+			const withSavePrefix = (candidate: string): string => `${saveLeading} ${candidate}`;
 			const out: Array<{ value: string; label: string }> = [];
-			if (!hasName && !current.startsWith("-") && cwd) {
+			if (!hasName && !currentLower.startsWith("-") && cwd) {
 				const loaded = loadProjectPresets(cwd);
 				if (loaded.ok && loaded.found) {
 					for (const preset of loaded.presets) {
-						if (preset.name.toLowerCase().startsWith(current)) {
-							out.push({ value: withPrefix(preset.name), label: preset.name });
+						if (preset.name.toLowerCase().startsWith(currentLower)) {
+							out.push({ value: withSavePrefix(preset.name), label: preset.name });
 						}
 					}
 				}
 			}
-			if (hasName || current.startsWith("-")) {
+			if (hasName || currentLower.startsWith("-")) {
 				for (const flag of LAYOUT_SAVE_FLAGS) {
 					if (flag === "--force" && hasForce) continue;
 					if (flag === "--description" && hasDescription) continue;
-					if (flag.startsWith(current)) {
-						out.push({ value: withPrefix(flag), label: flag });
+					if (flag.startsWith(currentLower)) {
+						out.push({ value: withSavePrefix(flag), label: flag });
 					}
 				}
 			}
@@ -993,12 +986,18 @@ async function handleAgents(
 						title,
 						initialAgents: res.agents,
 						initialFilterBlocked: hasBlocked,
-						initialWarnings: res.warnings,
+						initialWarnings: buildAgentScanNotices(res),
+						initialIncomplete: isAgentScanIncomplete(res),
 						nowMs,
 						onRefresh: async (refreshSignal): Promise<AgentsRefreshResult> => {
 							const refreshed = await runScan("all", refreshSignal);
 							if (!refreshed.ok) return { ok: false, error: refreshed.error };
-							return { ok: true, agents: refreshed.agents, warnings: refreshed.warnings };
+							return {
+								ok: true,
+								agents: refreshed.agents,
+								warnings: buildAgentScanNotices(refreshed),
+								incomplete: isAgentScanIncomplete(refreshed),
+							};
 						},
 						host: hostUi,
 						theme,
@@ -2439,49 +2438,246 @@ function findPreset(presets: readonly LayoutPreset[], arg: string): LayoutPreset
 	};
 }
 
-function tokenizeQuotedArgs(
-	raw: string,
-): { readonly ok: true; readonly args: readonly string[] } | { readonly ok: false; readonly error: string } {
-	const args: string[] = [];
-	let current = "";
-	let inToken = false;
-	let quote: '"' | "'" | null = null;
-	for (let i = 0; i < raw.length; i++) {
-		const ch = raw[i]!;
-		if (quote !== null) {
-			if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
-				current += raw[i + 1]!;
-				i++;
+function buildAgentScanNotices(res: Extract<ScanAgentsResult, { readonly ok: true }>): string[] {
+	const notices: string[] = [...res.warnings];
+	if (res.truncated) {
+		notices.push(
+			`Scanned first ${MAX_AGENT_SCAN_BLOCKS} terminal blocks (${res.skippedBlocks} skipped).`,
+		);
+	}
+	const failedProbes = res.failedProbes ?? 0;
+	if (failedProbes > 0) {
+		notices.push(`${failedProbes} pane ${failedProbes === 1 ? "probe" : "probes"} failed.`);
+	}
+	return notices;
+}
+
+function isAgentScanIncomplete(res: Extract<ScanAgentsResult, { readonly ok: true }>): boolean {
+	return res.truncated || (res.failedProbes ?? 0) > 0 || res.warnings.length > 0;
+}
+
+type LayoutSaveToken =
+	| { readonly kind: "word"; readonly raw: string; readonly start: number; readonly end: number }
+	| {
+			readonly kind: "description";
+			readonly value: string;
+			readonly quoted: boolean;
+			readonly start: number;
+			readonly end: number;
+			readonly open?: boolean;
+	  };
+
+function readQuotedSegment(
+	input: string,
+	start: number,
+):
+	| { readonly ok: true; readonly value: string; readonly nextIndex: number }
+	| { readonly ok: false; readonly unterminated: true } {
+	const quote = input[start]!;
+	let value = "";
+	for (let i = start + 1; i < input.length; i++) {
+		const ch = input[i]!;
+		if (ch === "\\" && quote === '"' && i + 1 < input.length) {
+			value += input[i + 1]!;
+			i++;
+			continue;
+		}
+		if (ch === quote) {
+			return { ok: true, value, nextIndex: i + 1 };
+		}
+		value += ch;
+	}
+	return { ok: false, unterminated: true };
+}
+
+function skipWhitespace(input: string, idx: number): number {
+	let i = idx;
+	while (i < input.length && /\s/.test(input[i]!)) i++;
+	return i;
+}
+
+function readWordEnd(input: string, start: number): number {
+	let i = start;
+	while (i < input.length && !/\s/.test(input[i]!)) i++;
+	return i;
+}
+
+interface ScannedLayoutSave {
+	readonly prefixEnd: number;
+	readonly tokens: readonly LayoutSaveToken[];
+	readonly awaitingDescriptionValue: boolean;
+	readonly unterminatedQuote: boolean;
+	readonly trailingAfterQuote: boolean;
+	readonly trailingSpace: boolean;
+}
+
+/**
+ * Shared scanner for `/rex layout save ...` arguments used by both execution parsing and tab
+ * completion. Preset names stay literal (whitespace-delimited without stripping quotes), while
+ * `--description` values support single/double quoting for spaces and flag-like text.
+ */
+function scanLayoutSaveInput(rawInput: string): ScannedLayoutSave | null {
+	const match = /^\s*layout\s+save(?=$|\s)/i.exec(rawInput);
+	if (!match) return null;
+	const prefixEnd = match[0].length;
+	const tokens: LayoutSaveToken[] = [];
+	const trailingSpace = /\s$/.test(rawInput);
+	let i = skipWhitespace(rawInput, prefixEnd);
+
+	while (i < rawInput.length) {
+		const start = i;
+		// Check for --description=... (quote-aware on RHS)
+		if (/^--description=/i.test(rawInput.slice(start))) {
+			const rhsStart = start + "--description=".length;
+			if (rhsStart >= rawInput.length || /\s/.test(rawInput[rhsStart]!)) {
+				tokens.push({ kind: "description", value: "", quoted: false, start, end: rhsStart });
+				i = skipWhitespace(rawInput, rhsStart);
 				continue;
 			}
-			if (ch === quote) {
-				quote = null;
+			const firstRhs = rawInput[rhsStart]!;
+			if (firstRhs === '"' || firstRhs === "'") {
+				const q = readQuotedSegment(rawInput, rhsStart);
+				if (!q.ok) {
+					tokens.push({ kind: "description", value: "", quoted: true, start, end: rawInput.length, open: true });
+					return {
+						prefixEnd,
+						tokens,
+						awaitingDescriptionValue: false,
+						unterminatedQuote: true,
+						trailingAfterQuote: false,
+						trailingSpace,
+					};
+				}
+				if (q.nextIndex < rawInput.length && !/\s/.test(rawInput[q.nextIndex]!)) {
+					return {
+						prefixEnd,
+						tokens,
+						awaitingDescriptionValue: false,
+						unterminatedQuote: false,
+						trailingAfterQuote: true,
+						trailingSpace,
+					};
+				}
+				tokens.push({ kind: "description", value: q.value, quoted: true, start, end: q.nextIndex });
+				i = skipWhitespace(rawInput, q.nextIndex);
 				continue;
 			}
-			current += ch;
+			const wordEnd = readWordEnd(rawInput, rhsStart);
+			tokens.push({
+				kind: "description",
+				value: rawInput.slice(rhsStart, wordEnd),
+				quoted: false,
+				start,
+				end: wordEnd,
+			});
+			i = skipWhitespace(rawInput, wordEnd);
 			continue;
 		}
-		if (ch === '"' || ch === "'") {
-			quote = ch;
-			inToken = true;
-			continue;
-		}
-		if (/\s/.test(ch)) {
-			if (inToken) {
-				args.push(current);
-				current = "";
-				inToken = false;
+
+		const wordEnd = readWordEnd(rawInput, start);
+		const word = rawInput.slice(start, wordEnd);
+		if (word.toLowerCase() === "--description") {
+			const valStart = skipWhitespace(rawInput, wordEnd);
+			if (valStart >= rawInput.length) {
+				return {
+					prefixEnd,
+					tokens,
+					awaitingDescriptionValue: true,
+					unterminatedQuote: false,
+					trailingAfterQuote: false,
+					trailingSpace,
+				};
 			}
+			const firstVal = rawInput[valStart]!;
+			if (firstVal === '"' || firstVal === "'") {
+				const q = readQuotedSegment(rawInput, valStart);
+				if (!q.ok) {
+					tokens.push({ kind: "description", value: "", quoted: true, start, end: rawInput.length, open: true });
+					return {
+						prefixEnd,
+						tokens,
+						awaitingDescriptionValue: false,
+						unterminatedQuote: true,
+						trailingAfterQuote: false,
+						trailingSpace,
+					};
+				}
+				if (q.nextIndex < rawInput.length && !/\s/.test(rawInput[q.nextIndex]!)) {
+					return {
+						prefixEnd,
+						tokens,
+						awaitingDescriptionValue: false,
+						unterminatedQuote: false,
+						trailingAfterQuote: true,
+						trailingSpace,
+					};
+				}
+				tokens.push({ kind: "description", value: q.value, quoted: true, start, end: q.nextIndex });
+				i = skipWhitespace(rawInput, q.nextIndex);
+				continue;
+			}
+			const valEnd = readWordEnd(rawInput, valStart);
+			const valRaw = rawInput.slice(valStart, valEnd);
+			tokens.push({ kind: "description", value: valRaw, quoted: false, start, end: valEnd });
+			i = skipWhitespace(rawInput, valEnd);
 			continue;
 		}
-		current += ch;
-		inToken = true;
+
+		tokens.push({ kind: "word", raw: word, start, end: wordEnd });
+		i = skipWhitespace(rawInput, wordEnd);
 	}
-	if (quote !== null) {
-		return { ok: false, error: `Unterminated quote in arguments. Usage: ${LAYOUT_SAVE_USAGE}` };
+
+	return {
+		prefixEnd,
+		tokens,
+		awaitingDescriptionValue: false,
+		unterminatedQuote: false,
+		trailingAfterQuote: false,
+		trailingSpace,
+	};
+}
+
+function scanLayoutSaveForCompletion(prefix: string): {
+	readonly leadingPrefix: string;
+	readonly currentLower: string;
+	readonly hasName: boolean;
+	readonly hasForce: boolean;
+	readonly hasDescription: boolean;
+} | null {
+	const scanned = scanLayoutSaveInput(prefix);
+	if (!scanned) return null;
+	if (scanned.unterminatedQuote || scanned.trailingAfterQuote) return null;
+	// If user typed `--description ` or is mid-way through a `--description ...` token, suppress completions.
+	if (scanned.awaitingDescriptionValue && scanned.trailingSpace) return null;
+
+	let completedTokens = scanned.tokens;
+	let currentLower = "";
+	let leadingPrefix = prefix.trimEnd();
+	if (!scanned.trailingSpace && scanned.awaitingDescriptionValue) {
+		// User is finishing the `--description` flag itself; nothing to complete for it.
+		return null;
 	}
-	if (inToken) args.push(current);
-	return { ok: true, args };
+	if (!scanned.trailingSpace && scanned.tokens.length > 0) {
+		const last = scanned.tokens[scanned.tokens.length - 1]!;
+		if (last.kind === "description") return null;
+		completedTokens = scanned.tokens.slice(0, -1);
+		currentLower = last.raw.toLowerCase();
+		leadingPrefix = prefix.slice(0, last.start).trimEnd();
+	}
+
+	let hasName = false;
+	let hasForce = false;
+	let hasDescription = false;
+	for (const tok of completedTokens) {
+		if (tok.kind === "description") {
+			hasDescription = true;
+		} else if (tok.raw.toLowerCase() === "--force") {
+			hasForce = true;
+		} else if (!tok.raw.startsWith("-")) {
+			hasName = true;
+		}
+	}
+	return { leadingPrefix, currentLower, hasName, hasForce, hasDescription };
 }
 
 type ParsedLayoutSaveArgs =
@@ -2494,34 +2690,51 @@ type ParsedLayoutSaveArgs =
 	| { readonly ok: false; readonly error: string };
 
 function parseLayoutSaveArgs(rawArgs: string): ParsedLayoutSaveArgs {
-	const tokenized = tokenizeQuotedArgs(rawArgs);
-	if (!tokenized.ok) return tokenized;
-	const rest = tokenized.args.slice(2); // after "layout", "save"
+	const scanned = scanLayoutSaveInput(rawArgs);
+	if (!scanned) {
+		return { ok: false, error: `Usage: ${LAYOUT_SAVE_USAGE}` };
+	}
+	if (scanned.unterminatedQuote) {
+		return { ok: false, error: `Unterminated quote in --description. Usage: ${LAYOUT_SAVE_USAGE}` };
+	}
+	if (scanned.trailingAfterQuote) {
+		return {
+			ok: false,
+			error: `Unexpected characters after closing quote in --description. Usage: ${LAYOUT_SAVE_USAGE}`,
+		};
+	}
+	if (scanned.awaitingDescriptionValue) {
+		return { ok: false, error: `Missing value for --description. Usage: ${LAYOUT_SAVE_USAGE}` };
+	}
+
 	let name: string | undefined;
 	let force = false;
 	let description: string | undefined;
-	for (let i = 0; i < rest.length; i++) {
-		const token = rest[i]!;
+	for (const tok of scanned.tokens) {
+		if (tok.kind === "description") {
+			if (description !== undefined) {
+				return { ok: false, error: `Duplicate --description option. Usage: ${LAYOUT_SAVE_USAGE}` };
+			}
+			if (tok.value.trim().length === 0) {
+				return { ok: false, error: `Empty value for --description. Usage: ${LAYOUT_SAVE_USAGE}` };
+			}
+			// Reject unquoted flag-like values after `--description` (e.g. `--description --force`),
+			// unless passed with explicit `=` or quotes.
+			const isEqualsForm = /^--description=/i.test(rawArgs.slice(tok.start, tok.end));
+			if (!tok.quoted && !isEqualsForm && tok.value.startsWith("-")) {
+				return {
+					ok: false,
+					error: `Missing value for --description (quote flag-like descriptions, e.g. --description "--text"). Usage: ${LAYOUT_SAVE_USAGE}`,
+				};
+			}
+			description = tok.value;
+			continue;
+		}
+		const token = tok.raw;
 		const lower = token.toLowerCase();
 		if (lower === "--force") {
 			if (force) return { ok: false, error: `Duplicate --force option. Usage: ${LAYOUT_SAVE_USAGE}` };
 			force = true;
-			continue;
-		}
-		if (lower === "--description" || lower.startsWith("--description=")) {
-			if (description !== undefined) {
-				return { ok: false, error: `Duplicate --description option. Usage: ${LAYOUT_SAVE_USAGE}` };
-			}
-			if (lower === "--description") {
-				const value = rest[i + 1];
-				if (value === undefined) {
-					return { ok: false, error: `Missing value for --description. Usage: ${LAYOUT_SAVE_USAGE}` };
-				}
-				description = value;
-				i++;
-			} else {
-				description = token.slice("--description=".length);
-			}
 			continue;
 		}
 		if (token.startsWith("-")) {
@@ -2559,23 +2772,17 @@ function collectWindowLayoutBlockIds(node: RexSessionWindowLayoutNode | undefine
 	collectWindowLayoutBlockIds(node.after, out);
 }
 
+/** Matches ONLY a window positively containing `rexBlock`; never falls back to an unrelated window. */
 function selectWindowForSnapshot(
 	windows: readonly RexSessionWindowView[],
 	rexBlock: string,
-	activeWindowId: string | undefined,
 ): RexSessionWindowView | undefined {
-	const containing = windows.find((win) => {
+	return windows.find((win) => {
 		if (win.blocks.some((b) => b.blockId === rexBlock)) return true;
 		const ids = new Set<string>();
 		collectWindowLayoutBlockIds(win.tiledLayout, ids);
 		return ids.has(rexBlock);
 	});
-	if (containing) return containing;
-	if (activeWindowId) {
-		const active = windows.find((win) => win.windowId === activeWindowId);
-		if (active) return active;
-	}
-	return windows[0];
 }
 
 async function handleLayoutSave(rawArgs: string, deps: RexCommandDeps): Promise<RexCommandResult> {
@@ -2601,32 +2808,39 @@ async function handleLayoutSave(rawArgs: string, deps: RexCommandDeps): Promise<
 		};
 	}
 	const windows = inspected.windows ?? [];
-	const targetWindow = selectWindowForSnapshot(windows, deps.rexBlock, inspected.activeWindowId);
+	const targetWindow = selectWindowForSnapshot(windows, deps.rexBlock);
 	if (!targetWindow) {
 		return {
 			level: "error",
-			message: "Could not read tiled window layout from Rex session inspect output.",
+			message:
+				"Could not locate the current Rex pane in session inspect output; refusing to snapshot an unrelated window.",
 		};
 	}
 
-	const blockIds = new Set<string>();
-	collectWindowLayoutBlockIds(targetWindow.tiledLayout, blockIds);
-	const terminalIds = [...blockIds].filter((id) =>
-		targetWindow.blocks.some((b) => b.blockId === id && b.creatorName === REX_TERMINAL_CREATOR),
-	);
+	// Validate and prune the tiled tree BEFORE probing pane processes so oversized/invalid windows
+	// fail fast without unbounded subprocess fan-out.
+	const validatedIds = collectSnapshotTerminalBlockIds(targetWindow);
+	if (!validatedIds.ok) {
+		return { level: "error", message: display(validatedIds.error, MAX_ERROR_CHARS) };
+	}
+
 	const cwdsByBlockId = new Map<string, string>();
-	await Promise.all(
-		terminalIds.map(async (blockId) => {
-			const trackedCwd = deps.registry.get(blockId)?.cwd;
-			if (trackedCwd) {
-				cwdsByBlockId.set(blockId, trackedCwd);
-				return;
-			}
+	await mapBounded(
+		validatedIds.blockIds,
+		REX_PROBE_CONCURRENCY,
+		async (blockId) => {
+			// Prefer live process cwd; fall back only to a locally-scoped tracked pane cwd (never a remote host's).
 			const proc = await deps.rex.queryBlockProcess(blockId, deps.signal);
 			if (proc.ok && proc.foreground?.cwd) {
 				cwdsByBlockId.set(blockId, proc.foreground.cwd);
+				return;
 			}
-		}),
+			const localTrackedCwd = deps.registry.get(blockId, { host: undefined })?.cwd;
+			if (localTrackedCwd) {
+				cwdsByBlockId.set(blockId, localTrackedCwd);
+			}
+		},
+		() => Boolean(deps.signal?.aborted),
 	);
 	if (deps.signal?.aborted) return CANCELLED;
 

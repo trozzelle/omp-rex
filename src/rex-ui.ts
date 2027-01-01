@@ -1574,7 +1574,12 @@ export type AgentsOverlayResult =
 	| { readonly action: "peek"; readonly agent: AgentRadarEntry };
 
 export type AgentsRefreshResult =
-	| { readonly ok: true; readonly agents: readonly AgentRadarEntry[]; readonly warnings?: readonly string[] }
+	| {
+			readonly ok: true;
+			readonly agents: readonly AgentRadarEntry[];
+			readonly warnings?: readonly string[];
+			readonly incomplete?: boolean;
+	  }
 	| { readonly ok: false; readonly error: string };
 
 export interface AgentsOverlayOptions {
@@ -1582,6 +1587,7 @@ export interface AgentsOverlayOptions {
 	readonly initialAgents: readonly AgentRadarEntry[];
 	readonly initialFilterBlocked?: boolean;
 	readonly initialWarnings?: readonly string[];
+	readonly initialIncomplete?: boolean;
 	readonly nowMs?: () => number;
 	readonly onRefresh?: (signal: AbortSignal) => Promise<AgentsRefreshResult>;
 	readonly host: RexUiHostLike;
@@ -1674,6 +1680,7 @@ export function createAgentsOverlay(options: AgentsOverlayOptions): InteractiveR
 	let agents: readonly AgentRadarEntry[] = [...options.initialAgents];
 	let filterBlocked = options.initialFilterBlocked === true;
 	let warnings: string[] = sanitizeOverlayWarnings(options.initialWarnings);
+	let incomplete = options.initialIncomplete === true;
 	let errorMessage: string | undefined;
 	let refreshing = false;
 	let closed = false;
@@ -1744,6 +1751,7 @@ export function createAgentsOverlay(options: AgentsOverlayOptions): InteractiveR
 				const prev = selectedAgent();
 				agents = [...result.agents];
 				warnings = sanitizeOverlayWarnings(result.warnings);
+				incomplete = result.incomplete === true;
 				errorMessage = undefined;
 				const nextList = filteredAgents();
 				if (prev) {
@@ -1797,16 +1805,47 @@ export function createAgentsOverlay(options: AgentsOverlayOptions): InteractiveR
 			if (errorCount > 0) countParts.push(`${errorCount} ${errorCount === 1 ? "error" : "errors"}`);
 			const statusParts = [countParts.join(" · ")];
 			if (filterBlocked) statusParts.push("[blocked only]");
+			if (incomplete) statusParts.push("(incomplete)");
 			if (refreshing) statusParts.push("refreshing…");
 
 			const headerLine = paint(theme, "accent", formatOverlayHeader(title, statusParts.join(" "), w));
 			if (hostRows <= 1) return [headerLine];
 			const banner = bannerInfo();
 			const footerLine = paint(theme, "dim", clipCells(footerText, w));
+			const list = filteredAgents();
+			const multiSession = hasMultipleSessions();
+			const nowMs = nowMsFn();
+			const renderSelectedRow = (): string =>
+				renderColoredSegments(
+					agentRowSegments(list[selectedIndex]!, true, multiSession, nowMs),
+					w,
+					theme,
+				);
+			const emptyText =
+				filterBlocked && incomplete
+					? "No blocked agents in checked panes (scan incomplete; press b to show all)."
+					: filterBlocked && agents.length > 0
+						? "No blocked agents (press b to show all)."
+						: incomplete
+							? "No active agents in checked panes (scan incomplete)."
+							: "No active agents found.";
+
+			// In 2-row terminals (or 3-row terminals with a banner), prioritize showing the selected agent
+			// over footer chrome so users always see what Enter/f/p will act on.
 			if (hostRows === 2) {
+				if (list.length > 0) return [headerLine, renderSelectedRow()];
 				return [
 					headerLine,
-					banner !== undefined ? paint(theme, banner.color, clipCells(banner.text, w)) : footerLine,
+					banner !== undefined
+						? paint(theme, banner.color, clipCells(banner.text, w))
+						: paint(theme, "dim", clipCells(emptyText, w)),
+				];
+			}
+			if (hostRows === 3 && banner !== undefined) {
+				return [
+					headerLine,
+					paint(theme, banner.color, clipCells(banner.text, w)),
+					list.length > 0 ? renderSelectedRow() : paint(theme, "dim", clipCells(emptyText, w)),
 				];
 			}
 
@@ -1815,16 +1854,9 @@ export function createAgentsOverlay(options: AgentsOverlayOptions): InteractiveR
 				out.push(paint(theme, banner.color, clipCells(banner.text, w)));
 			}
 			if (bodyCapacity > 0 && viewport > 0) {
-				const list = filteredAgents();
 				if (list.length === 0) {
-					const emptyText =
-						agents.length > 0 && filterBlocked
-							? "No blocked agents (press b to show all)."
-							: "No active agents found.";
 					out.push(paint(theme, "dim", clipCells(emptyText, w)));
 				} else {
-					const multiSession = hasMultipleSessions();
-					const nowMs = nowMsFn();
 					const visible = list.slice(scrollOffset, scrollOffset + viewport);
 					for (let i = 0; i < visible.length; i++) {
 						const absIdx = scrollOffset + i;
@@ -1845,12 +1877,15 @@ export function createAgentsOverlay(options: AgentsOverlayOptions): InteractiveR
 			if (closed) return;
 			const key = normalizeOverlayKey(data);
 			if (!key) return;
+			const chromeRows = currentChromeRows();
+			const hostRows = resolveHostRows(options.host, chromeRows);
 			const list = filteredAgents();
-			const viewport = computePeekViewportRows(options.host, currentChromeRows());
+			const selectionVisible = hostRows >= 2 && list.length > 0;
+			const viewport = computePeekViewportRows(options.host, chromeRows);
 			const pageStep = Math.max(1, Math.floor(viewport / 2));
 
 			const moveSelection = (nextIdx: number): void => {
-				if (list.length === 0) return;
+				if (!selectionVisible) return;
 				const clamped = Math.max(0, Math.min(list.length - 1, nextIdx));
 				const nextScroll = syncListScroll(clamped, scrollOffset, list.length, Math.max(1, viewport));
 				if (clamped !== selectedIndex || nextScroll !== scrollOffset) {
@@ -1907,12 +1942,14 @@ export function createAgentsOverlay(options: AgentsOverlayOptions): InteractiveR
 				}
 				case "f":
 				case "enter": {
+					if (!selectionVisible) return;
 					const agent = selectedAgent();
 					if (!agent) return;
 					finish({ action: "focus", agent });
 					return;
 				}
 				case "p": {
+					if (!selectionVisible) return;
 					const agent = selectedAgent();
 					if (!agent) return;
 					finish({ action: "peek", agent });
@@ -2044,7 +2081,15 @@ export function createLayoutOverlay(options: LayoutOverlayOptions): InteractiveR
 			const headerLine = paint(theme, "accent", formatOverlayHeader(headerLeft, rightText, w));
 			if (hostRows <= 1) return [headerLine];
 			const footerLine = paint(theme, "dim", clipCells(footerText, w));
-			if (hostRows === 2) return [headerLine, footerLine];
+			// On a 2-row terminal, prioritize displaying the selected preset over the footer so users
+			// never trigger Enter/l on an invisible preset.
+			if (hostRows === 2) {
+				if (presets.length === 0) return [headerLine, footerLine];
+				return [
+					headerLine,
+					renderColoredSegments(layoutPresetRowSegments(presets[selectedIndex]!, true), w, theme),
+				];
+			}
 
 			const previewLines = getPreviewLines();
 			const plan = computeLayoutViewport(hostRows, presets.length, previewLines.length);
@@ -2108,19 +2153,16 @@ export function createLayoutOverlay(options: LayoutOverlayOptions): InteractiveR
 			const key = normalizeOverlayKey(data);
 			if (!key) return;
 			const hostRows = resolveHostRows(options.host, 2);
+			const selectionVisible = hostRows >= 2 && presets.length > 0;
 			const previewLines = getPreviewLines();
 			const plan = computeLayoutViewport(hostRows, presets.length, previewLines.length);
-			const pageStep = Math.max(1, Math.floor(Math.max(1, plan.listRows) / 2));
+			const visibleListRows = hostRows === 2 ? 1 : Math.max(1, plan.listRows);
+			const pageStep = Math.max(1, Math.floor(visibleListRows / 2));
 
 			const moveSelection = (nextIdx: number): void => {
-				if (presets.length === 0) return;
+				if (!selectionVisible) return;
 				const clamped = Math.max(0, Math.min(presets.length - 1, nextIdx));
-				const nextScroll = syncListScroll(
-					clamped,
-					listScrollOffset,
-					presets.length,
-					Math.max(1, plan.listRows),
-				);
+				const nextScroll = syncListScroll(clamped, listScrollOffset, presets.length, visibleListRows);
 				if (clamped !== selectedIndex || nextScroll !== listScrollOffset) {
 					selectedIndex = clamped;
 					listScrollOffset = nextScroll;
@@ -2149,7 +2191,7 @@ export function createLayoutOverlay(options: LayoutOverlayOptions): InteractiveR
 					return;
 				case "enter":
 				case "l":
-					if (presets.length === 0) return;
+					if (!selectionVisible) return;
 					finish({ action: "launch", presetName: presets[selectedIndex]!.name });
 					return;
 				case "close":

@@ -2451,16 +2451,97 @@ describe("createLayoutOverlay", () => {
 		guardOverlay.handleInput("\x1b[13;5u");
 		expect(guardResults).toEqual([]);
 
-		// Ultra-short 1-3 row terminals never exceed hostRows
-		for (const rows of [1, 2, 3]) {
+		// M7: Ultra-short 1-3 row terminals never exceed hostRows, never allow invisible launch at 1 row,
+		// and display the selected preset at 2 and 3 rows before permitting launch
+		const oneRowResults: LayoutOverlayResult[] = [];
+		const oneRowLayout = createLayoutOverlay({
+			presets,
+			renderPreview: () => ["line 1"],
+			host: makeHost(1, 60),
+			done: (r) => oneRowResults.push(r),
+		});
+		expect(oneRowLayout.render(60).length).toBe(1);
+		oneRowLayout.handleInput("\r");
+		oneRowLayout.handleInput("l");
+		expect(oneRowResults).toEqual([]);
+
+		for (const rows of [2, 3]) {
+			const tinyResults: LayoutOverlayResult[] = [];
 			const tiny = createLayoutOverlay({
 				presets,
 				renderPreview: () => ["line 1", "line 2", "line 3"],
 				host: makeHost(rows, 60),
-				done: () => {},
+				done: (r) => tinyResults.push(r),
 			});
-			expect(tiny.render(60).length).toBeLessThanOrEqual(rows);
+			const rendered = tiny.render(60);
+			expect(rendered.length).toBeLessThanOrEqual(rows);
+			expect(rendered.join("\n")).toContain("▸ dev");
+			tiny.handleInput("\r");
+			expect(tinyResults).toEqual([{ action: "launch", presetName: presets[0]!.name }]);
 		}
+
+		// M6 & M7: Agents overlay distinguishes incomplete empty scans, disables invisible 1-row actions,
+		// and shows the selected agent at 2 rows and 3 rows with a warning banner
+		const incompleteOverlay = createAgentsOverlay({
+			title: "Rex agents",
+			initialAgents: [],
+			initialFilterBlocked: true,
+			initialIncomplete: true,
+			initialWarnings: ["Scanned first 64 terminal blocks (1 skipped)."],
+			host: makeHost(12, 80),
+			done: () => {},
+		});
+		const incompleteView = incompleteOverlay.render(80).join("\n");
+		expect(incompleteView).toContain("(incomplete)");
+		expect(incompleteView).toContain("scan incomplete");
+
+		const oneRowAgentsRes: AgentsOverlayResult[] = [];
+		const oneRowAgents = createAgentsOverlay({
+			title: "Rex agents",
+			initialAgents: [
+				{
+					sessionId: "session:s1",
+					sessionLabel: "main",
+					blockId: "block:01a2-ag1",
+					label: "reviewer",
+					state: "blocked",
+					isSelf: false,
+					trackedRole: null,
+					status: { state: "blocked", app: "omp", title: "Approve" },
+				},
+			],
+			host: makeHost(1, 60),
+			done: (r) => oneRowAgentsRes.push(r),
+		});
+		expect(oneRowAgents.render(60).length).toBe(1);
+		oneRowAgents.handleInput("\r");
+		oneRowAgents.handleInput("p");
+		expect(oneRowAgentsRes).toEqual([]);
+
+		const threeRowBannerRes: AgentsOverlayResult[] = [];
+		const threeRowBanner = createAgentsOverlay({
+			title: "Rex agents",
+			initialAgents: [
+				{
+					sessionId: "session:s1",
+					sessionLabel: "main",
+					blockId: "block:01a2-ag1",
+					label: "reviewer",
+					state: "blocked",
+					isSelf: false,
+					trackedRole: null,
+					status: { state: "blocked", app: "omp", title: "Approve" },
+				},
+			],
+			initialWarnings: ["1 pane probe failed."],
+			host: makeHost(3, 80),
+			done: (r) => threeRowBannerRes.push(r),
+		});
+		const threeRowView = threeRowBanner.render(80);
+		expect(threeRowView.length).toBe(3);
+		expect(threeRowView[2]).toContain("reviewer");
+		threeRowBanner.handleInput("p");
+		expect(threeRowBannerRes[0]?.action).toBe("peek");
 
 		// dispose() is idempotent and suppresses subsequent handleInput/done
 		const disposeResults: LayoutOverlayResult[] = [];

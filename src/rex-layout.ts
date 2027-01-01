@@ -821,16 +821,23 @@ export async function launchLayoutPreset(
 	};
 }
 
+function isRelativeSubpath(rel: string): boolean {
+	return (
+		rel.length > 0 &&
+		rel !== ".." &&
+		!rel.startsWith(`..${path.sep}`) &&
+		!rel.startsWith("../") &&
+		!path.isAbsolute(rel)
+	);
+}
+
 function formatPreviewCwd(paneCwd: string, projectCwd: string | undefined): string | undefined {
 	if (projectCwd === undefined || projectCwd.length === 0) return undefined;
 	const resolvedProject = path.resolve(projectCwd);
 	const resolvedPane = path.resolve(resolvedProject, paneCwd);
 	if (resolvedPane === resolvedProject) return undefined;
 	const rel = path.relative(resolvedProject, resolvedPane);
-	const display =
-		rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)
-			? rel.split(path.sep).join("/")
-			: resolvedPane;
+	const display = isRelativeSubpath(rel) ? rel.split(path.sep).join("/") : resolvedPane;
 	const safe = sanitizeSingleLine(display, MAX_PREVIEW_CWD_CHARS);
 	return safe.length > 0 ? safe : undefined;
 }
@@ -1010,7 +1017,7 @@ function normalizeSnapshotCwd(rawCwd: string | undefined, resolvedProjectCwd: st
 	if (resolvedCwd.length > MAX_TERMINAL_PWD_CHARS || CONTROL_CHARS_RE.test(resolvedCwd)) return undefined;
 	if (resolvedCwd === resolvedProjectCwd) return undefined;
 	const rel = path.relative(resolvedProjectCwd, resolvedCwd);
-	if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+	if (isRelativeSubpath(rel)) {
 		const posixRel = rel.split(path.sep).join("/");
 		if (posixRel.length <= MAX_TERMINAL_PWD_CHARS && !CONTROL_CHARS_RE.test(posixRel)) {
 			return posixRel;
@@ -1018,6 +1025,57 @@ function normalizeSnapshotCwd(rawCwd: string | undefined, resolvedProjectCwd: st
 		return undefined;
 	}
 	return resolvedCwd;
+}
+
+function collectValidatedPrunedIds(
+	node: PrunedWindowNode,
+	depth: number,
+	out: string[],
+): string | undefined {
+	if (depth > MAX_LAYOUT_DEPTH) {
+		return `Layout is nested deeper than ${MAX_LAYOUT_DEPTH} levels.`;
+	}
+	if (node.kind === "block") {
+		if (out.length >= MAX_PRESET_PANES) {
+			return `Layout has more than ${MAX_PRESET_PANES} panes.`;
+		}
+		out.push(node.block.blockId);
+		return undefined;
+	}
+	return (
+		collectValidatedPrunedIds(node.before, depth + 1, out) ??
+		collectValidatedPrunedIds(node.after, depth + 1, out)
+	);
+}
+
+/**
+ * Validates and prunes a window's tiled layout before probing pane processes, returning at most
+ * `MAX_PRESET_PANES` terminal block IDs so callers never fan out unbounded probes on invalid layouts.
+ */
+export function collectSnapshotTerminalBlockIds(
+	windowView: RexSessionWindowView,
+): { readonly ok: true; readonly blockIds: readonly string[] } | { readonly ok: false; readonly error: string } {
+	if (!windowView.tiledLayout) {
+		return { ok: false, error: "Current Rex window has no tiled layout to snapshot." };
+	}
+	const blocksById = new Map<string, RexBlockInfo>();
+	for (const block of windowView.blocks) {
+		if (!blocksById.has(block.blockId)) blocksById.set(block.blockId, block);
+	}
+	let pruned: PrunedWindowNode | null;
+	try {
+		pruned = pruneWindowLayoutNode(windowView.tiledLayout, blocksById, { skippedNonTerminal: 0 }, 1);
+	} catch (err) {
+		if (err instanceof PresetError) return { ok: false, error: err.message };
+		throw err;
+	}
+	if (!pruned) {
+		return { ok: false, error: "Current Rex window has no terminal panes to snapshot." };
+	}
+	const blockIds: string[] = [];
+	const limitError = collectValidatedPrunedIds(pruned, 1, blockIds);
+	if (limitError) return { ok: false, error: limitError };
+	return { ok: true, blockIds };
 }
 
 function serializePrunedWindowNode(
@@ -1162,46 +1220,230 @@ export type SaveProjectPresetResult =
 			readonly error: string;
 	  };
 
-function ensurePresetsDir(dirPath: string): string | undefined {
+interface FileIdentity {
+	readonly dev: number;
+	readonly ino: number;
+}
+
+interface ExistingFileSnapshot extends FileIdentity {
+	readonly size: number;
+	readonly mtimeMs: number;
+	readonly mode: number;
+}
+
+interface PinnedPresetsDir {
+	readonly fd: number;
+	readonly identity: FileIdentity;
+}
+
+const PRESETS_LOCK_FILENAME = ".omp-rex.json.lock";
+const PRESETS_LOCK_BUSY_ERROR = "Another layout preset save is already in progress; retry once it completes.";
+const PRESETS_CONCURRENT_MODIFY_ERROR =
+	"The presets file changed while saving; re-run `/rex layout save` to avoid losing updates.";
+const PRESETS_DIR_CHANGED_ERROR = "The .omp directory changed during save; refusing to write.";
+const PRESETS_TMP_CHANGED_ERROR = "The temporary presets file changed during save; refusing to commit.";
+
+function sameIdentity(a: FileIdentity, b: FileIdentity): boolean {
+	return a.dev === b.dev && a.ino === b.ino;
+}
+
+function pinPresetsDir(
+	projectCwd: string,
+	dirPath: string,
+): { readonly ok: true; readonly dir: PinnedPresetsDir } | { readonly ok: false; readonly error: string } {
+	let needsCreate = false;
 	try {
-		const dirStat = fs.lstatSync(dirPath);
-		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-			return PRESETS_DIR_SYMLINK_ERROR;
+		const stat = fs.lstatSync(dirPath);
+		if (stat.isSymbolicLink() || !stat.isDirectory()) {
+			return { ok: false, error: PRESETS_DIR_SYMLINK_ERROR };
 		}
-		return undefined;
 	} catch (err) {
 		const code = err instanceof Error && "code" in err ? err.code : undefined;
-		if (code !== "ENOENT") {
-			return `Failed to inspect .omp directory: ${describeError(err)}`;
+		if (code === "ENOENT") {
+			needsCreate = true;
+		} else {
+			return { ok: false, error: `Failed to inspect .omp directory: ${describeError(err)}` };
+		}
+	}
+	if (needsCreate) {
+		try {
+			fs.mkdirSync(dirPath, { mode: 0o755 });
+		} catch (err) {
+			const code = err instanceof Error && "code" in err ? err.code : undefined;
+			if (code !== "EEXIST") {
+				return { ok: false, error: `Failed to create .omp directory: ${describeError(err)}` };
+			}
 		}
 	}
 
+	const dirFlags =
+		fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+	let fd: number;
 	try {
-		fs.mkdirSync(dirPath, { mode: 0o755 });
+		fd = fs.openSync(dirPath, dirFlags);
 	} catch (err) {
 		const code = err instanceof Error && "code" in err ? err.code : undefined;
-		if (code !== "EEXIST") {
-			return `Failed to create .omp directory: ${describeError(err)}`;
+		if (code === "ELOOP" || code === "ENOTDIR") {
+			return { ok: false, error: PRESETS_DIR_SYMLINK_ERROR };
 		}
+		return { ok: false, error: `Failed to open .omp directory: ${describeError(err)}` };
 	}
 
 	try {
-		const createdStat = fs.lstatSync(dirPath);
-		if (createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
-			return PRESETS_DIR_SYMLINK_ERROR;
+		const stat = fs.fstatSync(fd);
+		if (!stat.isDirectory()) {
+			fs.closeSync(fd);
+			return { ok: false, error: PRESETS_DIR_SYMLINK_ERROR };
 		}
-		return undefined;
+		const realProject = fs.realpathSync(projectCwd);
+		const realDir = fs.realpathSync(dirPath);
+		if (realDir !== path.join(realProject, ".omp")) {
+			fs.closeSync(fd);
+			return { ok: false, error: PRESETS_DIR_SYMLINK_ERROR };
+		}
+		const lstatAfter = fs.lstatSync(dirPath);
+		if (
+			lstatAfter.isSymbolicLink() ||
+			!lstatAfter.isDirectory() ||
+			!sameIdentity(lstatAfter, stat)
+		) {
+			fs.closeSync(fd);
+			return { ok: false, error: PRESETS_DIR_CHANGED_ERROR };
+		}
+		return { ok: true, dir: { fd, identity: { dev: stat.dev, ino: stat.ino } } };
 	} catch (err) {
-		return `Failed to inspect .omp directory: ${describeError(err)}`;
+		try {
+			fs.closeSync(fd);
+		} catch {
+			// Ignore close error.
+		}
+		return { ok: false, error: `Failed to verify .omp directory: ${describeError(err)}` };
 	}
 }
 
-function readExistingRawPresets(filePath: string): { readonly ok: true; readonly presets: Record<string, unknown> } | { readonly ok: false; readonly error: string } {
-	const existingText = readPresetsText(filePath);
+function verifyPinnedDirUnchanged(dirPath: string, pinned: PinnedPresetsDir): string | undefined {
+	try {
+		const current = fs.lstatSync(dirPath);
+		if (current.isSymbolicLink() || !current.isDirectory()) {
+			return PRESETS_DIR_SYMLINK_ERROR;
+		}
+		if (!sameIdentity(current, pinned.identity)) {
+			return PRESETS_DIR_CHANGED_ERROR;
+		}
+		return undefined;
+	} catch (err) {
+		return `Failed to verify .omp directory: ${describeError(err)}`;
+	}
+}
+
+function acquirePresetsLock(
+	dirPath: string,
+	pinned: PinnedPresetsDir,
+): { readonly ok: true; readonly release: () => void } | { readonly ok: false; readonly error: string } {
+	const dirErr = verifyPinnedDirUnchanged(dirPath, pinned);
+	if (dirErr) return { ok: false, error: dirErr };
+
+	const lockPath = path.join(dirPath, PRESETS_LOCK_FILENAME);
+	const lockFlags =
+		fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+	let lockFd: number;
+	try {
+		lockFd = fs.openSync(lockPath, lockFlags, 0o600);
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code === "EEXIST") return { ok: false, error: PRESETS_LOCK_BUSY_ERROR };
+		if (code === "ELOOP") return { ok: false, error: PRESETS_SYMLINK_ERROR };
+		return { ok: false, error: `Failed to acquire presets lock: ${describeError(err)}` };
+	}
+
+	let lockIdentity: FileIdentity;
+	try {
+		const stat = fs.fstatSync(lockFd);
+		lockIdentity = { dev: stat.dev, ino: stat.ino };
+		fs.writeSync(lockFd, `${process.pid}\n`);
+	} finally {
+		fs.closeSync(lockFd);
+	}
+
+	const afterErr = verifyPinnedDirUnchanged(dirPath, pinned);
+	if (afterErr) {
+		return { ok: false, error: afterErr };
+	}
+
+	return {
+		ok: true,
+		release: () => {
+			if (verifyPinnedDirUnchanged(dirPath, pinned) !== undefined) return;
+			try {
+				const st = fs.lstatSync(lockPath);
+				if (!st.isSymbolicLink() && st.isFile() && sameIdentity(st, lockIdentity)) {
+					fs.unlinkSync(lockPath);
+				}
+			} catch {
+				// Best-effort cleanup of our own lock file only.
+			}
+		},
+	};
+}
+
+function readExistingRawPresetsForSave(
+	filePath: string,
+):
+	| {
+			readonly ok: true;
+			readonly presets: Record<string, unknown>;
+			readonly snapshot: ExistingFileSnapshot | null;
+	  }
+	| { readonly ok: false; readonly error: string } {
 	const out: Record<string, unknown> = Object.create(null);
-	if (typeof existingText !== "string") {
-		if (!existingText.ok) return { ok: false, error: existingText.error };
-		return { ok: true, presets: out };
+
+	try {
+		const file = fs.lstatSync(filePath);
+		if (file.isSymbolicLink()) return { ok: false, error: PRESETS_SYMLINK_ERROR };
+		if (!file.isFile()) return { ok: false, error: PRESETS_NOT_FILE_ERROR };
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code === "ENOENT") return { ok: true, presets: out, snapshot: null };
+		return { ok: false, error: `Failed to read the presets file: ${describeError(err)}` };
+	}
+
+	let fd: number;
+	try {
+		const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+		fd = fs.openSync(filePath, flags);
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code === "ELOOP") return { ok: false, error: PRESETS_SYMLINK_ERROR };
+		if (code === "ENOENT") return { ok: true, presets: out, snapshot: null };
+		return { ok: false, error: `Failed to read the presets file: ${describeError(err)}` };
+	}
+
+	let existingText: string;
+	let snapshot: ExistingFileSnapshot;
+	try {
+		const stat = fs.fstatSync(fd);
+		if (!stat.isFile()) return { ok: false, error: PRESETS_NOT_FILE_ERROR };
+		if (stat.size > MAX_PRESETS_FILE_BYTES) return { ok: false, error: PRESETS_TOO_LARGE_ERROR };
+		snapshot = {
+			dev: stat.dev,
+			ino: stat.ino,
+			size: stat.size,
+			mtimeMs: stat.mtimeMs,
+			mode: stat.mode & 0o777,
+		};
+		const buf = Buffer.allocUnsafe(MAX_PRESETS_FILE_BYTES + 1);
+		let total = 0;
+		while (total <= MAX_PRESETS_FILE_BYTES) {
+			const read = fs.readSync(fd, buf, total, buf.length - total, null);
+			if (read === 0) break;
+			total += read;
+		}
+		if (total > MAX_PRESETS_FILE_BYTES) return { ok: false, error: PRESETS_TOO_LARGE_ERROR };
+		existingText = buf.toString("utf8", 0, total);
+	} catch (err) {
+		return { ok: false, error: `Failed to read the presets file: ${describeError(err)}` };
+	} finally {
+		fs.closeSync(fd);
 	}
 
 	let rawDoc: unknown;
@@ -1229,63 +1471,106 @@ function readExistingRawPresets(filePath: string): { readonly ok: true; readonly
 	for (const [k, v] of Object.entries(rawDoc.presets)) {
 		out[k] = v;
 	}
-	return { ok: true, presets: out };
+	return { ok: true, presets: out, snapshot };
 }
 
-function writePresetsAtomically(dirPath: string, filePath: string, serialized: string): string | undefined {
+function writePresetsAtomically(
+	dirPath: string,
+	pinned: PinnedPresetsDir,
+	filePath: string,
+	serialized: string,
+	existingSnapshot: ExistingFileSnapshot | null,
+): string | undefined {
+	const beforeCreateErr = verifyPinnedDirUnchanged(dirPath, pinned);
+	if (beforeCreateErr) return beforeCreateErr;
+
 	const nonce = crypto.randomBytes(6).toString("hex");
 	const tmpPath = path.join(dirPath, `.omp-rex.json.tmp.${process.pid}.${nonce}`);
 	const openFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
 
+	// Always create the temp file privately (0600) so contents are never exposed during write.
 	let fd: number;
 	try {
-		fd = fs.openSync(tmpPath, openFlags, 0o644);
+		fd = fs.openSync(tmpPath, openFlags, 0o600);
 	} catch (err) {
 		return `Failed to create temporary presets file: ${describeError(err)}`;
 	}
 
+	let tmpIdentity: FileIdentity | null = null;
+	let committed = false;
 	try {
 		const buf = Buffer.from(serialized, "utf8");
-		let written = 0;
 		try {
+			const tmpStat = fs.fstatSync(fd);
+			tmpIdentity = { dev: tmpStat.dev, ino: tmpStat.ino };
+			let written = 0;
 			while (written < buf.length) {
 				written += fs.writeSync(fd, buf, written, buf.length - written);
 			}
+			// Preserve an existing file's restrictive permissions (never widening beyond 0644 or private 0600).
+			if (existingSnapshot !== null) {
+				const targetMode = existingSnapshot.mode & 0o644;
+				if (targetMode !== 0o600) {
+					fs.fchmodSync(fd, targetMode);
+				}
+			}
+			fs.fsyncSync(fd);
 		} finally {
 			fs.closeSync(fd);
 		}
 
-		const dirStat = fs.lstatSync(dirPath);
-		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-			return PRESETS_DIR_SYMLINK_ERROR;
+		const dirErr = verifyPinnedDirUnchanged(dirPath, pinned);
+		if (dirErr) return dirErr;
+
+		const tmpCheck = fs.lstatSync(tmpPath);
+		if (tmpCheck.isSymbolicLink() || !tmpCheck.isFile() || !tmpIdentity || !sameIdentity(tmpCheck, tmpIdentity)) {
+			return PRESETS_TMP_CHANGED_ERROR;
 		}
+
 		try {
 			const targetStat = fs.lstatSync(filePath);
 			if (targetStat.isSymbolicLink()) return PRESETS_SYMLINK_ERROR;
 			if (!targetStat.isFile()) return PRESETS_NOT_FILE_ERROR;
+			if (
+				existingSnapshot === null ||
+				!sameIdentity(targetStat, existingSnapshot) ||
+				targetStat.size !== existingSnapshot.size ||
+				targetStat.mtimeMs !== existingSnapshot.mtimeMs
+			) {
+				return PRESETS_CONCURRENT_MODIFY_ERROR;
+			}
 		} catch (err) {
 			const code = err instanceof Error && "code" in err ? err.code : undefined;
-			if (code !== "ENOENT") {
+			if (code === "ENOENT") {
+				if (existingSnapshot !== null) return PRESETS_CONCURRENT_MODIFY_ERROR;
+			} else {
 				return `Failed to inspect target presets file: ${describeError(err)}`;
 			}
 		}
 
 		fs.renameSync(tmpPath, filePath);
+		committed = true;
 		return undefined;
 	} catch (err) {
 		return `Failed to write presets file: ${describeError(err)}`;
 	} finally {
-		try {
-			fs.unlinkSync(tmpPath);
-		} catch {
-			// Already renamed away or never created.
+		if (!committed && tmpIdentity !== null && verifyPinnedDirUnchanged(dirPath, pinned) === undefined) {
+			try {
+				const st = fs.lstatSync(tmpPath);
+				if (!st.isSymbolicLink() && st.isFile() && sameIdentity(st, tmpIdentity)) {
+					fs.unlinkSync(tmpPath);
+				}
+			} catch {
+				// Best-effort cleanup of our own uncommitted temp file only.
+			}
 		}
 	}
 }
 
 /**
  * Validates and atomically saves `preset` under `name` in `<projectCwd>/.omp/omp-rex.json`.
- * Preserves sibling raw presets verbatim, refuses symlinked `.omp` or target files, and requires
+ * Preserves sibling raw presets verbatim, serializes concurrent saves with an exclusive lock,
+ * pins `.omp` against symlink substitution, preserves private permissions, and requires
  * `options.force` to overwrite an existing preset name.
  */
 export function saveProjectPreset(
@@ -1303,43 +1588,58 @@ export function saveProjectPreset(
 	}
 
 	const dirPath = path.dirname(filePath);
-	const dirError = ensurePresetsDir(dirPath);
-	if (dirError) return fail(dirError);
+	const pinnedRes = pinPresetsDir(projectCwd, dirPath);
+	if (!pinnedRes.ok) return fail(pinnedRes.error);
+	const pinned = pinnedRes.dir;
 
-	const existing = readExistingRawPresets(filePath);
-	if (!existing.ok) return fail(existing.error);
+	try {
+		const lock = acquirePresetsLock(dirPath, pinned);
+		if (!lock.ok) return fail(lock.error);
+		try {
+			const existing = readExistingRawPresetsForSave(filePath);
+			if (!existing.ok) return fail(existing.error);
 
-	const nextPresets = existing.presets;
-	const overwritten = Object.prototype.hasOwnProperty.call(nextPresets, name);
-	if (overwritten && !options?.force) {
-		return fail(`Preset ${quoted(name)} already exists. Re-run with --force to overwrite it.`);
+			const nextPresets = existing.presets;
+			const overwritten = Object.prototype.hasOwnProperty.call(nextPresets, name);
+			if (overwritten && !options?.force) {
+				return fail(`Preset ${quoted(name)} already exists. Re-run with --force to overwrite it.`);
+			}
+
+			nextPresets[name] = preset;
+			const presetCount = Object.keys(nextPresets).length;
+			if (presetCount > MAX_LAYOUT_PRESETS) {
+				return fail(`Too many presets (${presetCount}); the maximum is ${MAX_LAYOUT_PRESETS}.`);
+			}
+
+			const nextDoc = { version: 1, presets: nextPresets };
+			const validated = parseProjectPresets(nextDoc, projectCwd, filePath);
+			if (!validated.ok) return fail(validated.error);
+
+			const serialized = `${JSON.stringify(nextDoc, null, 2)}\n`;
+			const byteLength = Buffer.byteLength(serialized, "utf8");
+			if (byteLength > MAX_PRESETS_FILE_BYTES) {
+				return fail(
+					`The presets file exceeds ${MAX_PRESETS_FILE_BYTES / 1024} KiB (${byteLength} bytes).`,
+				);
+			}
+
+			const writeError = writePresetsAtomically(dirPath, pinned, filePath, serialized, existing.snapshot);
+			if (writeError) return fail(writeError);
+
+			return {
+				ok: true,
+				path: filePath,
+				overwritten,
+				presetCount,
+			};
+		} finally {
+			lock.release();
+		}
+	} finally {
+		try {
+			fs.closeSync(pinned.fd);
+		} catch {
+			// Ignore close error.
+		}
 	}
-
-	nextPresets[name] = preset;
-	const presetCount = Object.keys(nextPresets).length;
-	if (presetCount > MAX_LAYOUT_PRESETS) {
-		return fail(`Too many presets (${presetCount}); the maximum is ${MAX_LAYOUT_PRESETS}.`);
-	}
-
-	const nextDoc = { version: 1, presets: nextPresets };
-	const validated = parseProjectPresets(nextDoc, projectCwd, filePath);
-	if (!validated.ok) return fail(validated.error);
-
-	const serialized = `${JSON.stringify(nextDoc, null, 2)}\n`;
-	const byteLength = Buffer.byteLength(serialized, "utf8");
-	if (byteLength > MAX_PRESETS_FILE_BYTES) {
-		return fail(
-			`The presets file exceeds ${MAX_PRESETS_FILE_BYTES / 1024} KiB (${byteLength} bytes).`,
-		);
-	}
-
-	const writeError = writePresetsAtomically(dirPath, filePath, serialized);
-	if (writeError) return fail(writeError);
-
-	return {
-		ok: true,
-		path: filePath,
-		overwritten,
-		presetCount,
-	};
 }

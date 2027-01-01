@@ -2273,4 +2273,59 @@ describe("saveProjectPreset", () => {
 		expect(overBytes.ok).toBe(false);
 		if (!overBytes.ok) expect(overBytes.error).toContain("256 KiB");
 	});
+
+	test("preserves 0600 permissions, blocks concurrent saves via lockfile, and keeps ..cache subdirs relative", () => {
+		const dir = mkProject();
+		const file = resolveProjectPresetsPath(dir);
+
+		// M1: newly created file has 0600 permissions, and existing 0600 file stays 0600 after update
+		const first = saveProjectPreset(dir, "one", { layout: { pane: { label: "a" } } });
+		expect(first.ok).toBe(true);
+		expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+
+		const second = saveProjectPreset(dir, "two", { layout: { pane: { label: "b" } } });
+		expect(second.ok).toBe(true);
+		expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+
+		// M2: active lock file rejects concurrent save cleanly without touching existing presets
+		const lockPath = path.join(path.dirname(file), ".omp-rex.json.lock");
+		fs.writeFileSync(lockPath, "99999\n", { mode: 0o600 });
+		try {
+			const busy = saveProjectPreset(dir, "three", { layout: { pane: { label: "c" } } });
+			expect(busy.ok).toBe(false);
+			if (!busy.ok) expect(busy.error).toContain("already in progress");
+		} finally {
+			fs.unlinkSync(lockPath);
+		}
+
+		// L3: subdirectories beginning with `..` (e.g., `..cache`) stay clean relative paths in both snapshot and preview
+		const dotDotSub = path.join(dir, "..cache");
+		fs.mkdirSync(dotDotSub, { recursive: true });
+		const snap = snapshotWindowToLayoutPreset(
+			{
+				windowId: "window:w1",
+				label: "Window 123456",
+				tiledLayout: { kind: "block", blockId: "block:b1" },
+				blocks: [
+					{
+						blockId: "block:b1",
+						label: "cache",
+						creatorName: "com.superlogical.terminal",
+						flavor: "com.superlogical.terminal.shell",
+						placement: "placed",
+					},
+				],
+			},
+			{
+				projectCwd: dir,
+				cwdsByBlockId: new Map([["block:b1", dotDotSub]]),
+			},
+		);
+		expect(snap.ok).toBe(true);
+		if (snap.ok) {
+			expect("pane" in snap.preset.layout && snap.preset.layout.pane.cwd).toBe("..cache");
+			expect(formatLayoutTreePreview(snap.parsed.layout, dir).join("\n")).toContain("..cache");
+			expect(formatLayoutTreePreview(snap.parsed.layout, dir).join("\n")).not.toContain(dir);
+		}
+	});
 });

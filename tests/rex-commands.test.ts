@@ -5119,6 +5119,165 @@ describe("/rex remote --host and --session commands", () => {
 			const outsideSave = await runRexCommand("layout save other", { ...baseDeps, rexBlock: null });
 			expect(outsideSave.level).toBe("warning");
 			expect(outsideSave.message).toContain("REX_BLOCK unset");
+
+			// 6. M3: remote pane with colliding blockId never leaks its cwd into local snapshot, and live cwd wins over stale tracked cwd
+			const freshSub = path.join(dir, "fresh-dir");
+			fs.mkdirSync(freshSub, { recursive: true });
+			const collisionReg = createPaneRegistry("block:01a2-self00");
+			collisionReg.upsertWatched({
+				blockId: "block:01a2-api111",
+				label: "remote-api",
+				host: "gpu-remote",
+				sessionId: "session:remote",
+				cwd: "/remote/secret/path",
+				createdAt: 1,
+			});
+			const liveProc = createMemoryRexProcessAdapter({
+				exec: (_bin, args) => {
+					if (args[0] === "session" && args[1] === "inspect") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								session_id: "session:s1",
+								label: "work",
+								windows: [
+									{
+										window_id: "window:w1",
+										label: "Window 123456",
+										layers: [
+											{
+												kind: "tiled",
+												layout: {
+													split: {
+														direction: "horizontal",
+														ratio: 0.5,
+														before: { block_id: "block:01a2-self00" },
+														after: { block_id: "block:01a2-api111" },
+													},
+												},
+												blocks: [
+													{
+														block_id: "block:01a2-self00",
+														label: "omp",
+														creator_name: "com.superlogical.terminal",
+														flavor: "com.superlogical.terminal.shell",
+													},
+													{
+														block_id: "block:01a2-api111",
+														label: "api",
+														creator_name: "com.superlogical.terminal",
+														flavor: "com.superlogical.terminal.shell",
+													},
+												],
+											},
+										],
+									},
+								],
+							}),
+						};
+					}
+					if (args[0] === "block" && args[1] === "call" && args[4] === "process") {
+						if (args[3] === "block:01a2-api111") {
+							return { ok: true, stdout: JSON.stringify({ foreground: { pid: 10, name: "bun", cwd: freshSub } }) };
+						}
+						return { ok: false, error: "probe_failed" };
+					}
+					return { ok: true, stdout: "{}" };
+				},
+			});
+			const liveRes = await runRexCommand("layout save scoped", {
+				...baseDeps,
+				rex: createRexClient({ processPort: liveProc }),
+				registry: collisionReg,
+			});
+			expect(liveRes.level).toBe("info");
+			expect(liveRes.message).toContain("fresh-dir");
+			expect(liveRes.message).not.toContain("/remote/secret/path");
+
+			// 7. M4: refuses to snapshot when current rexBlock is not in any window of inspected session
+			const unrelatedRes = await runRexCommand("layout save wrong", {
+				...baseDeps,
+				rexBlock: "block:01a2-other9",
+			});
+			expect(unrelatedRes.level).toBe("error");
+			expect(unrelatedRes.message).toContain("refusing to snapshot an unrelated window");
+
+			// 8. M5: rejects oversized (>16 panes) window BEFORE probing any block process
+			let probesOnOversized = 0;
+			const bigBlocks = Array.from({ length: 18 }, (_, i) => ({
+				block_id: `block:01a2-big${String(i).padStart(3, "0")}`,
+				label: `p${i}`,
+				creator_name: "com.superlogical.terminal",
+				flavor: "com.superlogical.terminal.shell",
+			}));
+			// Build balanced binary tree of 18 leaves (depth 6 <= 8, panes 18 > 16)
+			const buildTree = (items: typeof bigBlocks): unknown => {
+				if (items.length === 1) return { block_id: items[0]!.block_id };
+				const mid = Math.floor(items.length / 2);
+				return {
+					split: {
+						direction: "horizontal",
+						ratio: 0.5,
+						before: buildTree(items.slice(0, mid)),
+						after: buildTree(items.slice(mid)),
+					},
+				};
+			};
+			const bigProc = createMemoryRexProcessAdapter({
+				exec: (_bin, args) => {
+					if (args[0] === "session" && args[1] === "inspect") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								session_id: "session:s1",
+								label: "big",
+								windows: [
+									{
+										window_id: "window:w1",
+										label: "Big",
+										layers: [{ kind: "tiled", layout: buildTree(bigBlocks), blocks: bigBlocks }],
+									},
+								],
+							}),
+						};
+					}
+					if (args[0] === "block" && args[1] === "call" && args[4] === "process") {
+						probesOnOversized++;
+					}
+					return { ok: true, stdout: "{}" };
+				},
+			});
+			const bigRes = await runRexCommand("layout save too-big", {
+				...baseDeps,
+				rex: createRexClient({ processPort: bigProc }),
+				rexBlock: bigBlocks[0]!.block_id,
+			});
+			expect(bigRes.level).toBe("error");
+			expect(bigRes.message).toContain("16 panes");
+			expect(probesOnOversized).toBe(0);
+
+			// 9. M8, L1, L2: literal quotes in preset names round-trip; missing/empty/unquoted flag-like descriptions rejected; quote-aware completions
+			const quotedNameRes = await runRexCommand('layout save a"b"', baseDeps);
+			expect(quotedNameRes.message).toContain('Saved layout preset "a\\"b\\""');
+			expect(getRexArgumentCompletions("layout save a", undefined, undefined, dir)).toEqual([
+				{ value: 'layout save a"b"', label: 'a"b"' },
+			]);
+
+			const missingDesc = await runRexCommand("layout save dev --description --force", baseDeps);
+			expect(missingDesc.level).toBe("warning");
+			expect(missingDesc.message).toContain("Missing value for --description");
+
+			const emptyDesc = await runRexCommand("layout save dev --description=", baseDeps);
+			expect(emptyDesc.level).toBe("warning");
+			expect(emptyDesc.message).toContain("Empty value for --description");
+
+			// Quote-aware completions: inside quoted description -> null; after quoted description -> preset names!
+			expect(getRexArgumentCompletions('layout save --description "Dev stack', undefined, undefined, dir)).toBeNull();
+			expect(
+				getRexArgumentCompletions('layout save --description "Dev stack" ', undefined, undefined, dir)?.map(
+					(c) => c.label,
+				),
+			).toContain("dev");
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
