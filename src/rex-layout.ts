@@ -1356,13 +1356,43 @@ function acquirePresetsLock(
 		return { ok: false, error: `Failed to acquire presets lock: ${describeError(err)}` };
 	}
 
-	let lockIdentity: FileIdentity;
+	let lockIdentity: FileIdentity | null = null;
+	const releaseLock = (): void => {
+		if (!lockIdentity) return;
+		if (verifyPinnedDirUnchanged(dirPath, pinned) !== undefined) return;
+		try {
+			const st = fs.lstatSync(lockPath);
+			if (!st.isSymbolicLink() && st.isFile() && sameIdentity(st, lockIdentity)) {
+				fs.unlinkSync(lockPath);
+			}
+		} catch {
+			// Best-effort cleanup of our own lock file only.
+		}
+	};
+
+	let initError: unknown;
+	let closed = false;
 	try {
 		const stat = fs.fstatSync(lockFd);
 		lockIdentity = { dev: stat.dev, ino: stat.ino };
 		fs.writeSync(lockFd, `${process.pid}\n`);
-	} finally {
 		fs.closeSync(lockFd);
+		closed = true;
+	} catch (err) {
+		initError = err;
+	} finally {
+		if (!closed) {
+			try {
+				fs.closeSync(lockFd);
+			} catch {
+				// Preserve primary initialization error.
+			}
+		}
+	}
+
+	if (initError !== undefined) {
+		releaseLock();
+		return { ok: false, error: `Failed to initialize presets lock: ${describeError(initError)}` };
 	}
 
 	const afterErr = verifyPinnedDirUnchanged(dirPath, pinned);
@@ -1372,17 +1402,7 @@ function acquirePresetsLock(
 
 	return {
 		ok: true,
-		release: () => {
-			if (verifyPinnedDirUnchanged(dirPath, pinned) !== undefined) return;
-			try {
-				const st = fs.lstatSync(lockPath);
-				if (!st.isSymbolicLink() && st.isFile() && sameIdentity(st, lockIdentity)) {
-					fs.unlinkSync(lockPath);
-				}
-			} catch {
-				// Best-effort cleanup of our own lock file only.
-			}
-		},
+		release: releaseLock,
 	};
 }
 

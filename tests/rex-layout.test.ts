@@ -2327,5 +2327,21 @@ describe("saveProjectPreset", () => {
 			expect(formatLayoutTreePreview(snap.parsed.layout, dir).join("\n")).toContain("..cache");
 			expect(formatLayoutTreePreview(snap.parsed.layout, dir).join("\n")).not.toContain(dir);
 		}
+
+		// Round 2 M1: error during lockfile write returns { ok: false } without throwing and cleans up .omp-rex.json.lock
+		const writeSpy = spyOn(fs, "writeSync").mockImplementationOnce(() => {
+			throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+		});
+		try {
+			const failed = saveProjectPreset(dir, "enospc-test", { layout: { pane: { label: "x" } } });
+			expect(failed.ok).toBe(false);
+			if (!failed.ok) expect(failed.error).toContain("no space left on device");
+			expect(fs.existsSync(lockPath)).toBe(false);
+		} finally {
+			writeSpy.mockRestore();
+		}
+		// Subsequent save succeeds cleanly because the lockfile was removed
+		const recovered = saveProjectPreset(dir, "after-enospc", { layout: { pane: { label: "y" } } });
+		expect(recovered.ok).toBe(true);
 	});
 });
