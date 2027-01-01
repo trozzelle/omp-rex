@@ -2790,6 +2790,11 @@ describe("rex_pane spawn with wait", () => {
 		});
 		expect(watchedNever.isError).toBeFalsy();
 		expect(watchedNever.details).toMatchObject({ outcome: "exited", exitCode: 0, closed: false });
+
+		// Schema uses anyOf (not oneOf) so provider schema normalizers retain constraints
+		const props = h.tool.parameters.properties as Record<string, Record<string, unknown>>;
+		expect(Array.isArray(props.closeOnExit?.anyOf)).toBe(true);
+		expect(props.closeOnExit?.oneOf).toBeUndefined();
 	});
 
 	test("streams progress updates via onUpdate during wait and exposes renderCall/renderResult", async () => {

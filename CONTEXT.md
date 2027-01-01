@@ -59,7 +59,7 @@ A `rex_pane` `wait` (or `spawn`/`worker` with `wait: true`) with `waitFor: "port
 _Avoid_: Readiness probe, health check
 
 **Fan-In Wait**:
-A `rex_pane` `wait` with `targets` (1-16 distinct panes) instead of `target`, run by `runMultiPaneWait` in `src/pane-wait-fanin.ts` with one shared timeout and options. `returnWhen: "all"` (default) waits for every pane to settle or time out and reports each outcome; `returnWhen: "any"` returns once the first pane settles, aborts the other waits, reports every pane that already settled, and lists the rest. Every target is resolved and permission-checked up front, `closeOnExit: true` requires all of them to be owned, output captures run at most six at a time, and eligible panes close in one `rex block close`.
+A `rex_pane` `wait` with `targets` (1-16 distinct panes) instead of `target`, run by `runMultiPaneWait` in `src/pane-wait-fanin.ts` with one shared timeout and options. `returnWhen: "all"` (default) waits for every pane to settle or time out and reports each outcome; `returnWhen: "any"` returns once the first pane settles, aborts the other waits, reports every pane that already settled, and lists the rest. Every target is resolved and permission-checked up front, `closeOnExit: "on_success" | "always" | true` requires all of them to be owned (`"never"` / `false` is permitted on watched panes), output captures run at most six at a time, and eligible panes close in one `rex block close`.
 _Avoid_: Batch wait, parallel wait
 
 **Read Cursor**:

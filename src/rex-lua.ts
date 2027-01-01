@@ -672,7 +672,7 @@ rex.action{
       if cid == nil or cid < 0 or math.floor(cid) ~= cid then
         error("omp_quote_clipboard: clipboard_id must be a non-negative integer", 0)
       end
-      clipboard_id = cid
+      if cid > 0 then clipboard_id = cid end
     end
 
     local chunks, offset, total = {}, 0, 0
@@ -686,16 +686,18 @@ rex.action{
         if i == 1 then return { sent = false, reason = "empty" } end
         error(cerr or "omp_quote_clipboard: could not read the clipboard", 0)
       end
-      if clipboard_id == nil and type(chunk.id) == "number" then
+      if (clipboard_id == nil or clipboard_id == 0) and type(chunk.id) == "number" and chunk.id > 0 then
         clipboard_id = chunk.id
       end
-      local data = type(chunk.data) == "string" and chunk.data or ""
+      local raw_data = type(chunk.data) == "string" and chunk.data or ""
+      if #raw_data == 0 then break end
+      local hit_cap = #raw_data >= remaining
+      local data = #raw_data > remaining and trim_incomplete_utf8(raw_data:sub(1, remaining)) or trim_incomplete_utf8(raw_data)
       if #data == 0 then break end
-      if #data > remaining then data = trim_incomplete_utf8(data:sub(1, remaining)) end
       chunks[#chunks + 1] = data
       offset = offset + #data
       total = total + #data
-      if chunk.eof or total >= MAX_FORMAT_BYTES then break end
+      if chunk.eof or hit_cap or total >= MAX_FORMAT_BYTES then break end
     end
 
     local copied = trim_incomplete_utf8(table.concat(chunks))

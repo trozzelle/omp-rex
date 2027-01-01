@@ -2324,7 +2324,7 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 						"For handoff (5-3600, default 300), spawn/worker with wait=true (1-3600; default 120, or 300 for status waits and workers), or wait (1-3600, default 120 for exit/port/pattern, 300 for status): max seconds to wait. With targets, the timeout is shared by every pane.",
 				},
 				closeOnExit: {
-					oneOf: [
+					anyOf: [
 						{ type: "boolean" },
 						{ type: "string", enum: [...CLOSE_ON_EXIT_MODES] },
 					],

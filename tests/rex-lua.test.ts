@@ -848,6 +848,31 @@ describe("live Rex Lua 5.1", () => {
 			"end",
 			"out.capped_reads = capped_reads",
 
+			// Multi-byte UTF-8 character straddling MAX_FORMAT_BYTES terminates cleanly in 1 read
+			"calls = {}; writes = {}; clipboard_replies = {",
+			'  { id = 11, data = string.rep("a", 32767) .. "\\226\\130\\172", total = 40000, eof = false },',
+			'  { id = 11, data = "\\226\\130\\172rest", total = 40000, eof = true },',
+			"}",
+			'out.utf8_cap = run(ctx, { target_block_id = "b_omp", note = "" })',
+			"local utf8_reads = 0",
+			"for _, c in ipairs(calls) do",
+			'  if c.method == "com.superlogical.terminal.clipboard_read" then utf8_reads = utf8_reads + 1 end',
+			"end",
+			"out.utf8_reads = utf8_reads",
+			"out.utf8_write_len = #writes[1].args.data",
+
+			// clipboard_id = 0 sentinel pins resolved chunk.id on subsequent chunks
+			"calls = {}; writes = {}; clipboard_replies = {",
+			'  { id = 42, data = "part1\\n", total = 12, eof = false },',
+			'  { id = 42, data = "part2", total = 12, eof = true },',
+			"}",
+			'out.zero_id = run(ctx, { target_block_id = "b_omp", note = "", clipboard_id = 0 })',
+			"local zero_clip_calls = {}",
+			"for _, c in ipairs(calls) do",
+			'  if c.method == "com.superlogical.terminal.clipboard_read" then zero_clip_calls[#zero_clip_calls + 1] = c.payload.args end',
+			"end",
+			"out.zero_clip_calls = zero_clip_calls",
+
 			"return out",
 		].join("\n");
 
@@ -889,5 +914,14 @@ describe("live Rex Lua 5.1", () => {
 		expect(out.stale_rejected).toBe(true);
 		expect(out.capped).toEqual({ sent: true, target_block_id: "b_omp" });
 		expect(out.capped_reads).toBe(2);
+		expect(out.utf8_cap).toEqual({ sent: true, target_block_id: "b_omp" });
+		expect(out.utf8_reads).toBe(1);
+		// "\x1b[200~" (6) + "> " (2) + 32767 'a's + "\n\n" (2) + "\x1b[201~" (6) = 32783
+		expect(out.utf8_write_len).toBe(32783);
+		expect(out.zero_id).toEqual({ sent: true, target_block_id: "b_omp" });
+		expect(out.zero_clip_calls).toEqual([
+			{ offset: 0, max_bytes: 32768 },
+			{ id: 42, offset: 6, max_bytes: 32762 },
+		]);
 	});
 });
