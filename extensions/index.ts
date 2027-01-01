@@ -36,6 +36,7 @@ import { createForwardManager } from "../src/rex-forwards.ts";
 import { renderOmpLua, writeOmpLuaFile } from "../src/rex-lua.ts";
 import { createRexPaneTool, type RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
 import { createRexRemoteTool, type RexRemoteToolDefinition } from "../src/rex-remote-tool.ts";
+import { createDefaultGitProcessPort, type GitProcessPort } from "../src/rex-worktrees.ts";
 import {
 	buildServerFocusPickerItems,
 	formatRexStatusBar,
@@ -159,6 +160,7 @@ export interface ExtensionOptions {
 	readonly pid?: number;
 	readonly argv?: readonly string[];
 	readonly rexProcess?: RexProcessPort;
+	readonly gitProcess?: GitProcessPort;
 	readonly nowMs?: () => number;
 	readonly setAmbientTimer?: (fn: () => void, ms: number) => AmbientRadarTimerHandle;
 	readonly clearAmbientTimer?: (handle: AmbientRadarTimerHandle) => void;
@@ -218,6 +220,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 		homeDir: options.homeDir,
 		execPath: options.execPath,
 	});
+	const git = options.gitProcess ?? createDefaultGitProcessPort();
 	const ompBinPath = resolveOmpBinPath(options.execPath ?? process.execPath);
 
 	return function extension(pi: OmpExtensionApi): void {
@@ -828,6 +831,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 				getWidgetMode: effectiveWidgetMode,
 				setWidgetMode,
 				openCustomOverlay,
+				git,
 				env,
 				homeDir: options.homeDir,
 				renderOmpLua: (luaOptions) =>
@@ -955,7 +959,9 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 					watcher.subscribeBlockEvents(blockId, listener, scope),
 				recordProbedStatus: (blockId, status, scope) => watcher.recordProbedStatus(blockId, status, scope),
 				ompBinPath,
+				git,
 				env,
+				homeDir: options.homeDir,
 				nowMs,
 				getSessionClients: (sessionId, clientOptions) =>
 					clientOptions?.force
@@ -1025,7 +1031,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 
 		pi.registerCommand("rex", {
 			description:
-				"Inspect Rex status, run diagnostics and guided setup, manage watched/companion panes, peek pane output, toggle the live pane widget, scan running agents, focus panes, list Rex hosts, open URLs and pane ports on the Rex client, manage port forwards, launch project layout presets, and manage resume trust rules",
+				"Inspect Rex status, run diagnostics and guided setup, manage watched/companion panes, peek pane output, toggle the live pane widget, scan running agents, focus panes, list Rex hosts, open URLs and pane ports on the Rex client, manage port forwards, browse/save/launch project layout presets, manage worker worktrees, and manage resume trust rules",
 			getArgumentCompletions(prefix: string) {
 				return getRexArgumentCompletions(prefix, registry, forwards, latestCwd);
 			},

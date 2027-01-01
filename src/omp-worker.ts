@@ -1,4 +1,5 @@
 import { WORKER_MODES, isValidWorkerMode, type WorkerMode } from "./pane-registry.ts";
+import { validateWorktreeName } from "./rex-worktrees.ts";
 
 export const WORKER_THINKING_LEVELS = [
 	"off",
@@ -27,6 +28,7 @@ export type WorkerApprovalMode = (typeof WORKER_APPROVAL_MODES)[number];
 export const WORKER_ENV_NAMES = ["OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR"] as const;
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WORKTREE_BASE_CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
 const VALID_WORKER_THINKING_LEVELS: ReadonlySet<string> = new Set(WORKER_THINKING_LEVELS);
 const VALID_WORKER_APPROVAL_MODES: ReadonlySet<string> = new Set(WORKER_APPROVAL_MODES);
 
@@ -47,6 +49,8 @@ export interface OmpWorkerOptions {
 	readonly noSession?: boolean;
 	readonly maxTime?: string;
 	readonly maxCost?: number;
+	readonly worktree?: true | string;
+	readonly worktreeBase?: string;
 }
 
 export type ParseOmpWorkerOptionsResult =
@@ -110,6 +114,40 @@ export function parseOmpWorkerOptions(
 		return fail("worker maxCost must be a finite number greater than 0.");
 	}
 
+	let worktree: true | string | undefined;
+	if (raw.worktree !== undefined) {
+		if (typeof raw.worktree === "boolean") {
+			if (raw.worktree) worktree = true;
+		} else if (typeof raw.worktree === "string") {
+			const validated = validateWorktreeName(raw.worktree);
+			if (!validated.ok) return fail(validated.error);
+			worktree = validated.slug;
+		} else {
+			return fail("worker worktree must be a boolean or a non-empty string.");
+		}
+	}
+
+	let worktreeBase: string | undefined;
+	if (raw.worktreeBase !== undefined) {
+		if (worktree === undefined) {
+			return fail("worktreeBase requires worktree to be enabled.");
+		}
+		if (typeof raw.worktreeBase !== "string" || WORKTREE_BASE_CONTROL_CHAR_RE.test(raw.worktreeBase)) {
+			return fail("worktreeBase must be a string without control characters.");
+		}
+		const trimmedBase = raw.worktreeBase.trim();
+		if (trimmedBase.length === 0 || /\s/.test(trimmedBase)) {
+			return fail("worktreeBase must be a non-empty Git ref without whitespace.");
+		}
+		if (trimmedBase.startsWith("-")) {
+			return fail('worktreeBase must not start with "-".');
+		}
+		if (trimmedBase.includes("..")) {
+			return fail('worktreeBase must be a single commit/branch ref, not a range ("..").');
+		}
+		worktreeBase = trimmedBase;
+	}
+
 	return {
 		ok: true,
 		options: {
@@ -121,6 +159,8 @@ export function parseOmpWorkerOptions(
 			...(raw.noSession !== undefined ? { noSession: raw.noSession } : {}),
 			...(maxTime !== undefined ? { maxTime } : {}),
 			...(raw.maxCost !== undefined ? { maxCost: raw.maxCost } : {}),
+			...(worktree !== undefined ? { worktree } : {}),
+			...(worktreeBase !== undefined ? { worktreeBase } : {}),
 		},
 	};
 }

@@ -106,4 +106,56 @@ describe("worker command", () => {
 			}),
 		).toEqual({ OMP_PROFILE: "work", PI_CODING_AGENT_DIR: "/tmp/agent" });
 	});
+
+	test("parses worktree and worktreeBase options and rejects invalid values", () => {
+		expect(parse({ prompt: "hi" }).worktree).toBeUndefined();
+		expect(parse({ prompt: "hi", worktree: false }).worktree).toBeUndefined();
+		expect(parse({ prompt: "hi", worktree: true }).worktree).toBe(true);
+		expect(parse({ prompt: "hi", worktree: "fix-auth" }).worktree).toBe("fix-auth");
+		expect(parse({ prompt: "hi", worktree: " omp-rex/feat/sub " }).worktree).toBe("feat/sub");
+		expect(parse({ prompt: "hi", worktree: true, worktreeBase: " main " })).toMatchObject({
+			worktree: true,
+			worktreeBase: "main",
+		});
+		expect(parse({ prompt: "hi", worktree: "fix-auth", worktreeBase: "HEAD~1" })).toMatchObject({
+			worktree: "fix-auth",
+			worktreeBase: "HEAD~1",
+		});
+
+		const noWorktree = parseOmpWorkerOptions({ prompt: "hi", worktreeBase: "main" });
+		expect(noWorktree).toEqual({
+			ok: false,
+			error: "worktreeBase requires worktree to be enabled.",
+		});
+		const falseWorktree = parseOmpWorkerOptions({
+			prompt: "hi",
+			worktree: false,
+			worktreeBase: "main",
+		});
+		expect(falseWorktree).toEqual({
+			ok: false,
+			error: "worktreeBase requires worktree to be enabled.",
+		});
+
+		const rejects = (raw: Record<string, unknown>) =>
+			expect(parseOmpWorkerOptions(raw).ok).toBe(false);
+
+		rejects({ prompt: "hi", worktree: 42 });
+		rejects({ prompt: "hi", worktree: null });
+		rejects({ prompt: "hi", worktree: "" });
+		rejects({ prompt: "hi", worktree: "   " });
+		rejects({ prompt: "hi", worktree: "-flag" });
+		rejects({ prompt: "hi", worktree: "a..b" });
+		rejects({ prompt: "hi", worktree: "has space" });
+		rejects({ prompt: "hi", worktree: "bad\nname" });
+
+		rejects({ prompt: "hi", worktree: true, worktreeBase: 42 });
+		rejects({ prompt: "hi", worktree: true, worktreeBase: "" });
+		rejects({ prompt: "hi", worktree: true, worktreeBase: "   " });
+		rejects({ prompt: "hi", worktree: true, worktreeBase: "a b" });
+		rejects({ prompt: "hi", worktree: true, worktreeBase: "main\nHEAD" });
+		rejects({ prompt: "hi", worktree: true, worktreeBase: "main\x80HEAD" });
+		rejects({ prompt: "hi", worktree: true, worktreeBase: "-flag" });
+		rejects({ prompt: "hi", worktree: true, worktreeBase: "HEAD~1..HEAD" });
+	});
 });

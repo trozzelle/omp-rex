@@ -1,9 +1,11 @@
+import os from "node:os";
 import type { OmpRexShortcutsConfig, PaneWidgetMode } from "./config.ts";
 import type { AgentRadarEntry } from "./rex-agents.ts";
 import { describeTerminalProgress, paneKey, shortBlockId, type PaneEntry, type PaneRole } from "./pane-registry.ts";
 import type { WatcherStatus } from "./pane-watcher.ts";
 import { formatProgramState, formatStatusDetail, normalizeProgramState } from "./program-status.ts";
 import type { LayoutPreset } from "./rex-layout.ts";
+import type { ManagedWorktreeStatus } from "./rex-worktrees.ts";
 import { asRecord, type RexBlockInfo } from "./rex.ts";
 import { sanitizeBodyLine, sanitizeSingleLine, stripUnpairedSurrogates } from "./text.ts";
 
@@ -613,6 +615,12 @@ export function renderRexPaneCall(
 			const mode = cleanOptional(rec.mode, 24);
 			if (mode) parts.push(`(${mode})`);
 			if (placement) parts.push(`[${placement}]`);
+			if (rec.worktree === true) {
+				parts.push("wt");
+			} else if (typeof rec.worktree === "string") {
+				const wtName = cleanOptional(rec.worktree, MAX_DETAIL_CHARS);
+				if (wtName) parts.push(`wt:${wtName}`);
+			}
 			if (hostTag) parts.push(hostTag);
 			if (rec.wait === true) parts.push("(wait)");
 			break;
@@ -842,8 +850,11 @@ function renderToolResult(
 		start < end
 			? rawLines.slice(start + 1, end + 1).map((line) => sanitizeBodyLine(line, MAX_LINE_CHARS))
 			: [];
+	const wtRecord = toolName === "rex_pane" ? asRecord(details?.worktree) : null;
+	const wtBranch = wtRecord ? cleanOptional(wtRecord.branch, MAX_DETAIL_CHARS) : undefined;
+	const wtSummary = wtBranch ? ` · wt:${wtBranch}` : "";
 	const { glyph, color } = resolveResultStatus(result, details);
-	const header = `${glyph} ${headline}`;
+	const header = `${glyph} ${headline}${wtSummary}`;
 
 	return makeLineComponent((w) => {
 		if (!options?.expanded) {
@@ -1201,6 +1212,7 @@ type OverlayKey =
 	| "p"
 	| "b"
 	| "l"
+	| "x"
 	| "close";
 
 type PeekAction =
@@ -1267,6 +1279,8 @@ function normalizeOverlayKey(data: string): OverlayKey | null {
 			return "b";
 		case "l":
 			return "l";
+		case "x":
+			return "x";
 		case "q":
 		case "\x1b":
 		case "\x03":
@@ -1304,6 +1318,7 @@ function normalizeOverlayKey(data: string): OverlayKey | null {
 	if (codepoint === 112 && mods === 0) return "p"; // p
 	if (codepoint === 98 && mods === 0) return "b"; // b
 	if (codepoint === 108 && mods === 0) return "l"; // l
+	if (codepoint === 120 && mods === 0) return "x"; // unmodified x
 	if (codepoint === 106 && mods === 0) return "down"; // j
 	if (codepoint === 107 && mods === 0) return "up"; // k
 	if (codepoint === 100 && mods === 0) return "page_down"; // d
@@ -2203,6 +2218,330 @@ export function createLayoutOverlay(options: LayoutOverlayOptions): InteractiveR
 		dispose(): void {
 			if (closed) return;
 			closed = true;
+		},
+	};
+}
+
+export type WorktreesOverlayResult =
+	| { readonly action: "close" }
+	| { readonly action: "focus"; readonly blockId: string; readonly label: string }
+	| { readonly action: "remove"; readonly worktree: ManagedWorktreeStatus };
+
+export type WorktreesRefreshResult =
+	| {
+			readonly ok: true;
+			readonly worktrees: readonly ManagedWorktreeStatus[];
+			readonly warnings?: readonly string[];
+	  }
+	| { readonly ok: false; readonly error: string };
+
+export interface WorktreesOverlayOptions {
+	readonly title: string;
+	readonly initialWorktrees: readonly ManagedWorktreeStatus[];
+	readonly initialWarnings?: readonly string[];
+	readonly onRefresh?: (signal: AbortSignal) => Promise<WorktreesRefreshResult>;
+	readonly host: RexUiHostLike;
+	readonly theme?: RexUiTheme;
+	readonly done: (result: WorktreesOverlayResult) => void;
+}
+
+function shortenWorktreePath(rawPath: string): string {
+	const cleaned = sanitizeSingleLine(rawPath, 160);
+	if (!cleaned) return "(unknown path)";
+	const home = sanitizeSingleLine(os.homedir(), 160).replace(/[\\/]+$/, "");
+	if (
+		home.length > 1 &&
+		(cleaned === home || cleaned.startsWith(`${home}/`) || cleaned.startsWith(`${home}\\`))
+	) {
+		return `~${cleaned.slice(home.length)}`;
+	}
+	return cleaned;
+}
+
+function worktreeStateGlyph(entry: ManagedWorktreeStatus): { readonly glyph: string; readonly color: string } {
+	if (entry.activePanes.length > 0) return { glyph: "●", color: "accent" };
+	if (!entry.safeToRemove) return { glyph: "△", color: "warning" };
+	return { glyph: "○", color: "dim" };
+}
+
+function worktreeProtectedSummary(entry: ManagedWorktreeStatus): string {
+	const reasons = entry.protectedReasons
+		.map((r) => sanitizeSingleLine(r, MAX_REASON_CHARS))
+		.filter((r) => r.length > 0)
+		.join("; ");
+	return reasons || "protected";
+}
+
+function worktreeRowSegments(entry: ManagedWorktreeStatus, selected: boolean): readonly ColoredSegment[] {
+	const { glyph, color } = worktreeStateGlyph(entry);
+	const slug = sanitizeSingleLine(entry.slug, MAX_LABEL_CHARS) || "worktree";
+	const branch = entry.branch ? sanitizeSingleLine(entry.branch, MAX_DETAIL_CHARS) || "(detached)" : "(detached)";
+	const statusText = entry.safeToRemove ? "clean" : worktreeProtectedSummary(entry);
+	const shortPath = shortenWorktreePath(entry.path);
+	return selected
+		? [
+				{ text: "▸ ", color: "accent" },
+				{ text: `${glyph} ${slug} [${branch}]`, color },
+				{ text: ` · ${statusText} · ${shortPath}`, color: "dim" },
+			]
+		: [
+				{ text: `  ${glyph} ${slug} [${branch}]`, color },
+				{ text: ` · ${statusText} · ${shortPath}`, color: "dim" },
+			];
+}
+
+/** Creates an interactive scrollable inline overlay for managed worker Git worktrees. */
+export function createWorktreesOverlay(options: WorktreesOverlayOptions): InteractiveRexUiComponent {
+	const title = sanitizeSingleLine(options.title, MAX_LABEL_CHARS) || "Rex worktrees";
+	const theme = options.theme;
+
+	let worktrees: readonly ManagedWorktreeStatus[] = [...options.initialWorktrees];
+	let warnings: string[] = sanitizeOverlayWarnings(options.initialWarnings);
+	let errorMessage: string | undefined;
+	let notice: { readonly text: string; readonly color: string } | undefined;
+	let refreshing = false;
+	let closed = false;
+	let activeRefreshController: AbortController | undefined;
+	let selectedIndex = 0;
+	let scrollOffset = 0;
+
+	const bannerInfo = (): { readonly text: string; readonly color: string } | undefined => {
+		if (notice !== undefined) return notice;
+		if (errorMessage !== undefined) return { text: errorMessage, color: "error" };
+		if (warnings.length > 0) {
+			const text =
+				warnings.length === 1
+					? `Warning: ${warnings[0]}`
+					: `Warning: ${warnings[0]} (+${warnings.length - 1} more)`;
+			return { text, color: "warning" };
+		}
+		return undefined;
+	};
+
+	const currentChromeRows = (): number => 2 + (bannerInfo() !== undefined ? 1 : 0);
+
+	const selectedWorktree = (): ManagedWorktreeStatus | undefined => {
+		if (worktrees.length === 0) return undefined;
+		const idx = Math.max(0, Math.min(worktrees.length - 1, selectedIndex));
+		return worktrees[idx];
+	};
+
+	const clampSelectionAndScroll = (viewport: number): void => {
+		if (worktrees.length === 0) {
+			selectedIndex = 0;
+			scrollOffset = 0;
+			return;
+		}
+		selectedIndex = Math.max(0, Math.min(worktrees.length - 1, selectedIndex));
+		scrollOffset = syncListScroll(selectedIndex, scrollOffset, worktrees.length, Math.max(1, viewport));
+	};
+
+	const finish = (result: WorktreesOverlayResult): void => {
+		if (closed) return;
+		closed = true;
+		activeRefreshController?.abort();
+		activeRefreshController = undefined;
+		refreshing = false;
+		options.done(result);
+	};
+
+	const runRefresh = async (controller: AbortController): Promise<void> => {
+		try {
+			const result = await options.onRefresh!(controller.signal);
+			if (closed || activeRefreshController !== controller) return;
+			if (result.ok) {
+				const prevPath = selectedWorktree()?.path;
+				worktrees = [...result.worktrees];
+				warnings = sanitizeOverlayWarnings(result.warnings);
+				errorMessage = undefined;
+				notice = undefined;
+				if (prevPath !== undefined) {
+					const idx = worktrees.findIndex((wt) => wt.path === prevPath);
+					selectedIndex = idx >= 0 ? idx : Math.max(0, Math.min(selectedIndex, worktrees.length - 1));
+				} else {
+					selectedIndex = 0;
+				}
+				const viewport = computePeekViewportRows(options.host, currentChromeRows());
+				clampSelectionAndScroll(viewport);
+			} else {
+				errorMessage = sanitizeSingleLine(result.error, MAX_REASON_CHARS) || "Refresh failed";
+			}
+		} catch (err) {
+			if (closed || activeRefreshController !== controller) return;
+			const msg = err instanceof Error ? err.message : String(err);
+			errorMessage = sanitizeSingleLine(msg, MAX_REASON_CHARS) || "Refresh failed";
+		} finally {
+			if (!closed && activeRefreshController === controller) {
+				refreshing = false;
+				activeRefreshController = undefined;
+				options.host.requestRender();
+			}
+		}
+	};
+
+	const footerText = options.onRefresh
+		? "j/k ↑/↓ move · Enter/f focus · x remove clean · r refresh · q/Esc close"
+		: "j/k ↑/↓ move · Enter/f focus · x remove clean · q/Esc close";
+
+	return {
+		invalidate() {},
+		render(width: number): string[] {
+			const w = Number.isFinite(width) ? Math.max(1, Math.floor(width)) : DEFAULT_CARD_WIDTH;
+			const chromeRows = currentChromeRows();
+			const hostRows = resolveHostRows(options.host, chromeRows);
+			const bodyCapacity = Math.max(0, hostRows - chromeRows);
+			const viewport = bodyCapacity === 0 ? 0 : computePeekViewportRows(options.host, chromeRows);
+			clampSelectionAndScroll(viewport);
+
+			let cleanCount = 0;
+			let protectedCount = 0;
+			for (const entry of worktrees) {
+				if (entry.safeToRemove) cleanCount++;
+				else protectedCount++;
+			}
+			const noun = worktrees.length === 1 ? "worktree" : "worktrees";
+			const statusParts = [`${worktrees.length} ${noun} · ${cleanCount} clean · ${protectedCount} protected`];
+			if (errorMessage !== undefined) statusParts.push("[refresh failed]");
+			if (refreshing) statusParts.push("refreshing…");
+
+			const headerLine = paint(theme, "accent", formatOverlayHeader(title, statusParts.join(" "), w));
+			if (hostRows <= 1) return [headerLine];
+			const banner = bannerInfo();
+			const footerLine = paint(theme, "dim", clipCells(footerText, w));
+			const renderSelectedRow = (): string =>
+				renderColoredSegments(worktreeRowSegments(worktrees[selectedIndex]!, true), w, theme);
+			const emptyText = "No managed worktrees found.";
+
+			if (hostRows === 2) {
+				if (worktrees.length > 0) return [headerLine, renderSelectedRow()];
+				return [
+					headerLine,
+					banner !== undefined
+						? paint(theme, banner.color, clipCells(banner.text, w))
+						: paint(theme, "dim", clipCells(emptyText, w)),
+				];
+			}
+			if (hostRows === 3 && banner !== undefined) {
+				return [
+					headerLine,
+					paint(theme, banner.color, clipCells(banner.text, w)),
+					worktrees.length > 0 ? renderSelectedRow() : paint(theme, "dim", clipCells(emptyText, w)),
+				];
+			}
+
+			const out: string[] = [headerLine];
+			if (banner !== undefined) {
+				out.push(paint(theme, banner.color, clipCells(banner.text, w)));
+			}
+			if (bodyCapacity > 0 && viewport > 0) {
+				if (worktrees.length === 0) {
+					out.push(paint(theme, "dim", clipCells(emptyText, w)));
+				} else {
+					const visible = worktrees.slice(scrollOffset, scrollOffset + viewport);
+					for (let i = 0; i < visible.length; i++) {
+						const absIdx = scrollOffset + i;
+						out.push(
+							renderColoredSegments(worktreeRowSegments(visible[i]!, absIdx === selectedIndex), w, theme),
+						);
+					}
+				}
+			}
+			out.push(footerLine);
+			return out;
+		},
+		handleInput(data: string): void {
+			if (closed) return;
+			const key = normalizeOverlayKey(data);
+			if (!key) return;
+			const chromeRows = currentChromeRows();
+			const hostRows = resolveHostRows(options.host, chromeRows);
+			const selectionVisible = hostRows >= 2 && worktrees.length > 0;
+			const viewport = computePeekViewportRows(options.host, chromeRows);
+			const pageStep = Math.max(1, Math.floor(viewport / 2));
+
+			const moveSelection = (nextIdx: number): void => {
+				if (!selectionVisible) return;
+				const clamped = Math.max(0, Math.min(worktrees.length - 1, nextIdx));
+				const nextScroll = syncListScroll(clamped, scrollOffset, worktrees.length, Math.max(1, viewport));
+				if (clamped !== selectedIndex || nextScroll !== scrollOffset) {
+					selectedIndex = clamped;
+					scrollOffset = nextScroll;
+					notice = undefined;
+					options.host.requestRender();
+				}
+			};
+
+			switch (key) {
+				case "down":
+					moveSelection(selectedIndex + 1);
+					return;
+				case "up":
+					moveSelection(selectedIndex - 1);
+					return;
+				case "page_down":
+					moveSelection(selectedIndex + pageStep);
+					return;
+				case "page_up":
+					moveSelection(selectedIndex - pageStep);
+					return;
+				case "top":
+					moveSelection(0);
+					return;
+				case "bottom":
+					moveSelection(Math.max(0, worktrees.length - 1));
+					return;
+				case "f":
+				case "enter": {
+					if (!selectionVisible) return;
+					const wt = selectedWorktree();
+					if (!wt) return;
+					const pane = wt.activePanes[0];
+					if (pane) {
+						finish({ action: "focus", blockId: pane.blockId, label: pane.label });
+						return;
+					}
+					const slug = sanitizeSingleLine(wt.slug, MAX_LABEL_CHARS) || "worktree";
+					notice = { text: `No active pane in ${slug}.`, color: "warning" };
+					options.host.requestRender();
+					return;
+				}
+				case "x": {
+					if (!selectionVisible) return;
+					const wt = selectedWorktree();
+					if (!wt) return;
+					if (wt.safeToRemove) {
+						finish({ action: "remove", worktree: wt });
+						return;
+					}
+					const slug = sanitizeSingleLine(wt.slug, MAX_LABEL_CHARS) || "worktree";
+					notice = {
+						text: `Protected: ${worktreeProtectedSummary(wt)}. Use /rex worktrees rm ${slug} --force`,
+						color: "warning",
+					};
+					options.host.requestRender();
+					return;
+				}
+				case "r": {
+					if (!options.onRefresh || refreshing) return;
+					notice = undefined;
+					const controller = new AbortController();
+					activeRefreshController = controller;
+					refreshing = true;
+					options.host.requestRender();
+					void runRefresh(controller);
+					return;
+				}
+				case "close":
+					finish({ action: "close" });
+					return;
+			}
+		},
+		dispose(): void {
+			if (closed) return;
+			closed = true;
+			activeRefreshController?.abort();
+			activeRefreshController = undefined;
+			refreshing = false;
 		},
 	};
 }

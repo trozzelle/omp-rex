@@ -74,7 +74,7 @@ The agent opens panes with `rex_pane` `spawn`, as a split beside your OMP pane, 
 | `layout` | Zoom, resize, float, dock, move, swap or park panes |
 | `close` | Close a pane the agent opened |
 
-`spawn`, `worker` and `agents` take `host` to work on another Rex host. A worker runs through your login shell, so your `PATH` and provider credentials apply.
+`spawn`, `worker` and `agents` take `host` to work on another Rex host. A worker runs through your login shell, so your `PATH` and provider credentials apply. For local workers, pass `worktree: true` (or a branch suffix, plus optional `worktreeBase`) to isolate edits in a managed Git worktree (`omp-rex/<name>`); closing the worker pane keeps its worktree intact until you remove or prune it with `/rex worktrees`.
 
 When every Rex app attached to the session is an iOS app, `spawn` and `worker` open windows instead of splits unless given a `placement`. `handoff` fails at once when no Rex app is attached, since nobody could see the pane; pass `allowDetached: true` to wait for one.
 
@@ -175,6 +175,7 @@ Commands:
 | `/rex open [<target>] [--url-only]` | Open a pane's port, a URL or a file on your Rex client (opens a picker without a target) |
 | `/rex forward [ls\|close <id>\|close --all\|close --orphaned]` | List or close port forwards |
 | `/rex layout [list\|save <name> [--force] [--description <text>]\|<preset>]` | Browse presets with split-tree preview, snapshot the current window (`save`), or launch a preset |
+| `/rex worktrees [ls\|rm <name> [--force]\|prune]` | Inspect and safely remove or prune `omp-rex`-managed Git worktrees (protects dirty, unmerged, and active-pane worktrees by default) |
 | `/rex rule`, `/rex lua` | Print or write (`--write`) the resume rule alone (`rule`) or with the Command Palette actions (`lua`) |
 
 `/rex` commands report to you only; nothing goes into the conversation. Pane names, preset names and forward IDs tab-complete.

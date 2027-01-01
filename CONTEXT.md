@@ -115,7 +115,12 @@ Zero-dependency `ctx.ui.custom(..., { overlay: true })` views in `src/rex-ui.ts`
 - **Inline Peek Overlay** (`/rex peek [<target>] [--lines N]`, `createPeekOverlay`): human-only scrollable pane output inspection with single-flight refresh (`r`) and explicit focus (`f`), never injecting into context or advancing the agent's **Read Cursor**.
 - **Agent Radar Overlay** (`/rex agents`, `createAgentsOverlay`): selectable agent list with blocked-only filter toggle (`b`), single-flight rescan (`r`), inline peek (`p`), and focus (`Enter`/`f`), falling back to `formatAgentRadar` when unmounted.
 - **Layout Browser Overlay** (`/rex layout`, `createLayoutOverlay` + `formatLayoutTreePreview` in `src/rex-layout.ts`): preset list paired with a live ASCII split-tree preview, falling back to the picker or `formatPresetsList` when unmounted.
+- **Managed Worktrees Overlay** (`/rex worktrees`, `createWorktreesOverlay`): lists `omp-rex`-managed Git worktrees with active/dirty/unmerged protection status, active-pane focus (`Enter`/`f`), safe clean-only removal (`x`), and single-flight refresh (`r`), falling back to `formatManagedWorktreesList` when unmounted.
 _Avoid_: Agent read, tail injection, third-party TUI widgets
+
+**Managed Worker Worktrees**:
+Isolated local Git worktrees created by `rex_pane worker` when `worktree: true | "<name>"` is set (`src/rex-worktrees.ts`, using an argv-only `GitProcessPort` boundary). Stored strictly under `<agentDir>/omp-rex/worktrees/<repoKey>/` with `omp-rex/<slug>` branches so the parent checkout stays free of untracked noise and `/.git/` ancestor path issues. Rolled back automatically if pane spawn fails, persisted on `PaneEntry.worktree`, and never deleted when a worker pane closes; user-only cleanup via `/rex worktrees [ls | rm <name> [--force] | prune]` protects active-pane, dirty, and unmerged worktrees by default and never touches worktrees outside the managed root.
+_Avoid_: Auto-deleting worktrees, raw shell git commands
 
 **Tool Cards & Wait Progress**:
 Custom zero-dependency `renderCall` / `renderResult` renderers (`renderRexPaneCall`, `renderRexPaneResult`, `renderRexRemoteCall`, `renderRexRemoteResult` in `src/rex-ui.ts`) attached to `rex_pane` and `rex_remote`, paired with timer-driven streaming progress (`src/pane-wait-progress.ts`, delivered through `onUpdate`) that reports elapsed wait time, live OSC 7501 status or trailing output line for single-pane waits, and settled/total counts for **Fan-In Waits**.

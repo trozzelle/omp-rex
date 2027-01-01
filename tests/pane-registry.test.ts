@@ -1871,4 +1871,45 @@ describe("PaneRegistry parked state", () => {
 		expect(reg.get("block:o1", { host: undefined })?.readCursor).toBeUndefined();
 		expect(reg.get("block:o1", { host: "studio" })?.readCursor).toEqual(cursor);
 	});
+
+	test("persists, reconciles, and summarizes local worker worktree metadata safely", () => {
+		const reg = createPaneRegistry("block:self");
+		const wt = {
+			path: "/home/u/.omp/agent/omp-rex/worktrees/repo-123/fix-auth",
+			branch: "omp-rex/fix-auth",
+			repoRoot: "/repo",
+		};
+		const entry = reg.addOwned({
+			blockId: "block:01a2-wt001",
+			label: "auth-worker",
+			placement: "split-right",
+			workerMode: "interactive",
+			cwd: wt.path,
+			worktree: wt,
+			createdAt: 10,
+		});
+		expect(entry.worktree).toEqual(wt);
+		expect(formatPaneSummary(entry)).toContain(", wt=omp-rex/fix-auth");
+
+		const persisted = reg.toPersistedEntry("session:s1");
+		expect(persisted.panes[0]?.worktree).toEqual(wt);
+
+		const extracted = extractLatestPersistedPanes(
+			[{ customType: PANES_ENTRY_TYPE, data: persisted }],
+			"session:s1",
+		);
+		expect(extracted?.panes[0]?.worktree).toEqual(wt);
+
+		const restored = createPaneRegistry("block:self");
+		restored.reconcileFromPersisted(extracted!, [
+			{
+				blockId: "block:01a2-wt001",
+				label: "auth-worker",
+				creatorName: "com.superlogical.terminal",
+				flavor: "shell",
+				placement: "placed",
+			},
+		]);
+		expect(restored.get("block:01a2-wt001")?.worktree).toEqual(wt);
+	});
 });

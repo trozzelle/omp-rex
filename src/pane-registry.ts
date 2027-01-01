@@ -88,6 +88,12 @@ export interface DrainedPaneEvent {
 	readonly event: PaneEventRecord;
 }
 
+export interface PaneWorktreeInfo {
+	readonly path: string;
+	readonly branch: string;
+	readonly repoRoot: string;
+}
+
 export interface PaneEntry {
 	readonly blockId: string;
 	readonly label: string;
@@ -98,6 +104,8 @@ export interface PaneEntry {
 	readonly placement: PanePlacement;
 	readonly command?: readonly string[];
 	readonly cwd?: string;
+	/** Managed Git worktree created for this local worker pane; absent for regular panes. */
+	readonly worktree?: PaneWorktreeInfo;
 	/** Rex host the pane runs on; absent for panes in the local OMP session. */
 	readonly host?: string;
 	/** Session on `host` that holds the pane; only ever set together with `host`. */
@@ -131,6 +139,7 @@ export interface PersistedPaneItemV1 {
 	readonly placement: PanePlacement;
 	readonly command?: readonly string[];
 	readonly cwd?: string;
+	readonly worktree?: PaneWorktreeInfo;
 	/** Remote panes only; local panes omit both so their persisted shape never changes. */
 	readonly host?: string;
 	readonly sessionId?: string;
@@ -156,6 +165,7 @@ export interface AddOwnedPaneInput {
 	readonly workerMode?: WorkerMode;
 	readonly command?: readonly string[];
 	readonly cwd?: string;
+	readonly worktree?: PaneWorktreeInfo;
 	/** Where a remote pane lives; `sessionId` only counts together with `host`. */
 	readonly host?: string;
 	readonly sessionId?: string;
@@ -325,9 +335,12 @@ export function formatPaneSummary(entry: PaneEntry, indent = ""): string {
 			: "";
 	const progressTag = entry.progress ? `, progress=${describeTerminalProgress(entry.progress)}` : "";
 	const parkedTag = entry.parked === true ? ", parked" : "";
+	const worktreeTag = entry.worktree
+		? `, wt=${sanitizeSingleLine(entry.worktree.branch, 64)}`
+		: "";
 	const hostTag =
 		entry.host !== undefined ? `, host=${sanitizeSingleLine(entry.host, MAX_HOST_DISPLAY_CHARS)}` : "";
-	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${roleTag}, ${mode}${wake}, ${state}${statusTag}${titleTag}${progressTag}${parkedTag}${ports}${hostTag})`;
+	return `${indent}- ${entry.label} [${shortBlockId(entry.blockId)}] (${roleTag}, ${mode}${wake}, ${state}${statusTag}${titleTag}${progressTag}${parkedTag}${worktreeTag}${ports}${hostTag})`;
 }
 
 export function getUntrackedSiblingTerminals(
@@ -478,6 +491,7 @@ function restoredEntry(item: PersistedPaneItemV1, live: RexBlockInfo): PaneEntry
 		placement: item.placement,
 		...(item.command ? { command: [...item.command] } : {}),
 		...(item.cwd ? { cwd: item.cwd } : {}),
+		...(item.host === undefined && item.worktree ? { worktree: { ...item.worktree } } : {}),
 		...remoteLocation(item.host, item.sessionId),
 		createdAt: item.createdAt,
 		state: "running",
@@ -591,6 +605,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 				placement: input.placement,
 				...(input.command ? { command: [...input.command] } : {}),
 				...(input.cwd ? { cwd: input.cwd } : {}),
+				...(input.host === undefined && input.worktree ? { worktree: { ...input.worktree } } : {}),
 				...remoteLocation(input.host, input.sessionId),
 				createdAt: input.createdAt,
 				state: "running",
@@ -943,6 +958,7 @@ export function createPaneRegistry(selfBlockId?: string): PaneRegistry {
 					placement: entry.placement,
 					...(entry.command ? { command: [...entry.command] } : {}),
 					...(entry.cwd ? { cwd: entry.cwd } : {}),
+					...(entry.host === undefined && entry.worktree ? { worktree: { ...entry.worktree } } : {}),
 					...remoteLocation(entry.host, entry.sessionId),
 					createdAt: entry.createdAt,
 				});
@@ -999,6 +1015,36 @@ function parsePersistedLocation(
 	return null;
 }
 
+function parsePersistedWorktree(raw: unknown): PaneWorktreeInfo | undefined {
+	const rec = asRecord(raw);
+	if (!rec) return undefined;
+	if (
+		typeof rec.path !== "string" ||
+		rec.path.length === 0 ||
+		rec.path.length > MAX_TERMINAL_PWD_CHARS ||
+		PWD_CONTROL_CHARS_RE.test(rec.path)
+	) {
+		return undefined;
+	}
+	if (
+		typeof rec.branch !== "string" ||
+		rec.branch.length === 0 ||
+		rec.branch.length > 128 ||
+		PWD_CONTROL_CHARS_RE.test(rec.branch)
+	) {
+		return undefined;
+	}
+	if (
+		typeof rec.repoRoot !== "string" ||
+		rec.repoRoot.length === 0 ||
+		rec.repoRoot.length > MAX_TERMINAL_PWD_CHARS ||
+		PWD_CONTROL_CHARS_RE.test(rec.repoRoot)
+	) {
+		return undefined;
+	}
+	return { path: rec.path, branch: rec.branch, repoRoot: rec.repoRoot };
+}
+
 function parsePersistedPaneItem(raw: unknown): PersistedPaneItemV1 | null {
 	const rec = asRecord(raw);
 	if (!rec) return null;
@@ -1010,6 +1056,10 @@ function parsePersistedPaneItem(raw: unknown): PersistedPaneItemV1 | null {
 		rec.placement === "existing" || isValidPaneSpawnPlacement(rec.placement)
 			? rec.placement
 			: "existing";
+	const worktree =
+		location.host === undefined && rec.role === "owned"
+			? parsePersistedWorktree(rec.worktree)
+			: undefined;
 	return {
 		blockId: rec.blockId,
 		label: typeof rec.label === "string" ? rec.label : shortBlockId(rec.blockId),
@@ -1022,6 +1072,7 @@ function parsePersistedPaneItem(raw: unknown): PersistedPaneItemV1 | null {
 		placement,
 		...(Array.isArray(rec.command) ? { command: rec.command.map(String) } : {}),
 		...(typeof rec.cwd === "string" ? { cwd: rec.cwd } : {}),
+		...(worktree ? { worktree } : {}),
 		...location,
 		createdAt: typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0,
 	};
