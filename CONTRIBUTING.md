@@ -17,7 +17,7 @@ Please read these project documents to understand `omp-rex`'s terminology, invar
 
 - [Bun](https://bun.sh) (`>= 1.4`) for running tests and TypeScript typechecking.
 - Optional: [OMP (`oh-my-pi >= 19.3.0`)](https://github.com/can1357/oh-my-pi) on `PATH` to run `bun run smoke:omp`.
-- Optional: [Rex](https://www.superlogical.com/rex) CLI on `PATH` with a reachable Rex server (`rex --autostart=false do -e "return 1" --json` succeeds) to run the live Rex Lua 5.1 execution tests in `tests/rex-lua.test.ts` (skipped automatically when the probe fails).
+- Optional: [Rex](https://www.superlogical.com/rex) CLI on `PATH` with a reachable Rex server (`rex do -e "return 1" --autostart=false --timeout 3s` succeeds) to run the live Rex Lua 5.1 execution tests in `tests/rex-lua.test.ts` (skipped automatically when the probe fails).
 - Optional: `shellcheck` and `actionlint` for script and workflow linting.
 
 ```bash
