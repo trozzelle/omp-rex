@@ -1,8 +1,9 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { mapBounded, REX_PROBE_CONCURRENCY } from "./concurrency.ts";
 import type { PaneEntry } from "./pane-registry.ts";
 import { sanitizeSingleLine } from "./text.ts";
@@ -60,6 +61,14 @@ export interface GitProcessPort {
 		timeoutMs?: number,
 		signal?: AbortSignal,
 	): Promise<GitExecResult>;
+	/** Optional streaming NUL-delimited stdout reader so large indexes never hit execFile maxBuffer. */
+	streamNullRecords?(
+		args: readonly string[],
+		cwd: string,
+		onRecord: (record: string) => void,
+		timeoutMs?: number,
+		signal?: AbortSignal,
+	): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }>;
 }
 
 /** Builds a clean environment for internal Git subprocesses without repo-local `GIT_*` overrides. */
@@ -121,6 +130,132 @@ export function createDefaultGitProcessPort(
 						});
 					},
 				);
+			});
+		},
+		streamNullRecords(
+			args: readonly string[],
+			cwd: string,
+			onRecord: (record: string) => void,
+			timeoutMs = DEFAULT_GIT_TIMEOUT_MS,
+			signal?: AbortSignal,
+		): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> {
+			if (signal?.aborted) {
+				return Promise.resolve({ ok: false, error: "aborted" });
+			}
+			return new Promise((resolve) => {
+				let settled = false;
+				let timedOut = false;
+				let stderrBuf = "";
+				let remainder = "";
+				const decoder = new StringDecoder("utf8");
+
+				const child = spawn("git", [...SAFE_GIT_CONFIG_ARGS, ...args], {
+					cwd,
+					env,
+					stdio: ["ignore", "pipe", "pipe"],
+					windowsHide: true,
+				});
+
+				let timer: ReturnType<typeof setTimeout> | null = null;
+				const cleanup = (): void => {
+					if (timer !== null) {
+						clearTimeout(timer);
+						timer = null;
+					}
+					signal?.removeEventListener("abort", onAbort);
+				};
+				const finish = (res: { readonly ok: true } | { readonly ok: false; readonly error: string }): void => {
+					if (settled) return;
+					settled = true;
+					cleanup();
+					resolve(res);
+				};
+				const terminate = (): void => {
+					try {
+						child.kill("SIGTERM");
+					} catch {
+						// Ignore if already exited.
+					}
+				};
+				const onAbort = (): void => {
+					terminate();
+					finish({ ok: false, error: "aborted" });
+				};
+
+				if (signal) {
+					signal.addEventListener("abort", onAbort, { once: true });
+				}
+				if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+					timer = setTimeout(() => {
+						timedOut = true;
+						terminate();
+						finish({ ok: false, error: "git command timed out" });
+					}, timeoutMs);
+					timer.unref?.();
+				}
+
+				const emitChunk = (text: string): void => {
+					if (!text) return;
+					const combined = remainder + text;
+					let start = 0;
+					let nul = combined.indexOf("\0", start);
+					while (nul !== -1) {
+						onRecord(combined.slice(start, nul));
+						start = nul + 1;
+						nul = combined.indexOf("\0", start);
+					}
+					remainder = combined.slice(start);
+				};
+
+				child.stdout?.on("error", () => {});
+				child.stdout?.on("data", (chunk: Buffer | string) => {
+					if (settled) return;
+					const text = Buffer.isBuffer(chunk) ? decoder.write(chunk) : chunk;
+					emitChunk(text);
+				});
+
+				child.stderr?.setEncoding("utf8");
+				child.stderr?.on("error", () => {});
+				child.stderr?.on("data", (chunk: string) => {
+					if (stderrBuf.length < 4096) {
+						stderrBuf = (stderrBuf + chunk).slice(0, 4096);
+					}
+				});
+
+				child.on("error", (err) => {
+					finish({
+						ok: false,
+						error: sanitizeSingleLine(err.message, MAX_ERROR_CHARS) || "git command failed",
+					});
+				});
+
+				child.on("close", (code, sig) => {
+					if (settled) return;
+					if (signal?.aborted) {
+						finish({ ok: false, error: "aborted" });
+						return;
+					}
+					if (timedOut) {
+						finish({ ok: false, error: "git command timed out" });
+						return;
+					}
+					const tail = decoder.end();
+					if (tail) emitChunk(tail);
+					if (remainder.length > 0) {
+						onRecord(remainder);
+						remainder = "";
+					}
+					if (code === 0) {
+						finish({ ok: true });
+						return;
+					}
+					const detail =
+						sanitizeSingleLine(
+							stderrBuf.trim() || `git exited with ${code !== null ? `code ${code}` : `signal ${sig ?? "unknown"}`}`,
+							MAX_ERROR_CHARS,
+						) || "git command failed";
+					finish({ ok: false, error: detail });
+				});
 			});
 		},
 	};
@@ -496,21 +631,84 @@ function tryReclaimStaleCreateLock(
 
 	if (!stale) return { action: "wait" };
 
-	if (verifyManagedRootIdentity(managedRoot, expectedRoot, opts) !== undefined) {
-		return { action: "error", error: "Managed worktrees directory changed while inspecting creation lock." };
-	}
+	// Serialize stale-lock reclamation per (dev, ino) with an exclusive sentinel so two reclaimers
+	// can never both pass the inode check and have the second unlink the first's newly acquired lock.
+	const reclaimPath = path.join(expectedRoot.realPath, `${CREATE_LOCK_FILENAME}.reclaim.${st.dev}-${st.ino}`);
+	const reclaimFlags =
+		fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+	let reclaimFd: number;
 	try {
-		const recheck = fs.lstatSync(lockPath);
-		if (
-			!recheck.isSymbolicLink() &&
-			recheck.isFile() &&
-			recheck.dev === st.dev &&
-			recheck.ino === st.ino
-		) {
-			fs.unlinkSync(lockPath);
+		reclaimFd = fs.openSync(reclaimPath, reclaimFlags, 0o600);
+	} catch (err) {
+		const code = err instanceof Error && "code" in err ? err.code : undefined;
+		if (code === "EEXIST") {
+			// Another reclaimer owns this (dev, ino) sentinel; if it crashed, atomically rename it away.
+			try {
+				const rst = fs.lstatSync(reclaimPath);
+				if (!rst.isSymbolicLink() && rst.isFile()) {
+					let sentinelDead = false;
+					if (rst.size > 0 && rst.size <= 64) {
+						const rawPid = fs.readFileSync(reclaimPath, "utf8").trim();
+						const rpid = /^\d+$/.test(rawPid) ? Number.parseInt(rawPid, 10) : NaN;
+						if (Number.isInteger(rpid) && rpid > 0 && !isProcessAlive(rpid)) {
+							sentinelDead = true;
+						}
+					}
+					if (sentinelDead || Date.now() - rst.mtimeMs > STALE_EMPTY_LOCK_MS) {
+						const deadTmp = `${reclaimPath}.dead.${process.pid}.${crypto.randomBytes(3).toString("hex")}`;
+						try {
+							fs.renameSync(reclaimPath, deadTmp);
+							try {
+								fs.unlinkSync(deadTmp);
+							} catch {
+								// Best-effort cleanup.
+							}
+						} catch {
+							// Lost race to another process cleaning up the dead sentinel.
+						}
+					}
+				}
+			} catch {
+				// Ignore transient ENOENT.
+			}
+			return { action: "wait" };
 		}
-	} catch {
-		// Another process may have already removed or replaced it; re-try O_EXCL next.
+		return { action: "wait" };
+	}
+
+	try {
+		try {
+			fs.writeSync(reclaimFd, `${process.pid}\n`);
+		} finally {
+			try {
+				fs.closeSync(reclaimFd);
+			} catch {
+				// Ignore close error.
+			}
+		}
+
+		if (verifyManagedRootIdentity(managedRoot, expectedRoot, opts) !== undefined) {
+			return { action: "error", error: "Managed worktrees directory changed while inspecting creation lock." };
+		}
+		try {
+			const recheck = fs.lstatSync(lockPath);
+			if (
+				!recheck.isSymbolicLink() &&
+				recheck.isFile() &&
+				recheck.dev === st.dev &&
+				recheck.ino === st.ino
+			) {
+				fs.unlinkSync(lockPath);
+			}
+		} catch {
+			// Already removed concurrently.
+		}
+	} finally {
+		try {
+			fs.unlinkSync(reclaimPath);
+		} catch {
+			// Best-effort sentinel cleanup.
+		}
 	}
 	return { action: "retry" };
 }
@@ -618,10 +816,13 @@ function isProcessAlive(pid: number): boolean {
 	}
 }
 
+export type WorktreeLeaseState = "pending" | "registered" | "ambiguous";
+
 function writeWorktreeLease(
 	managedRoot: string,
 	expectedRoot: DirIdentity,
 	dirName: string,
+	state: WorktreeLeaseState,
 	opts?: ManagedWorktreePaths,
 ): void {
 	if (verifyManagedRootIdentity(managedRoot, expectedRoot, opts) !== undefined) return;
@@ -640,7 +841,7 @@ function writeWorktreeLease(
 			fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0);
 		const fd = fs.openSync(leasePath, flags, 0o600);
 		try {
-			fs.writeSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+			fs.writeSync(fd, JSON.stringify({ pid: process.pid, state, createdAt: Date.now() }));
 		} finally {
 			try {
 				fs.closeSync(fd);
@@ -649,14 +850,28 @@ function writeWorktreeLease(
 			}
 		}
 	} catch {
-		// Lease is defense-in-depth for cross-session protection.
+		// Lease is defense-in-depth for cross-session and in-flight/ambiguous spawn protection.
 	}
 }
 
-function readForeignActiveLeasePid(
+/** Updates a managed worktree's lease state after spawn succeeds (`registered`) or ends ambiguously (`ambiguous`). */
+export function updateWorkerWorktreeLeaseState(
+	worktree: Pick<CreatedWorkerWorktree, "path" | "repoRoot">,
+	state: WorktreeLeaseState,
+	opts?: ManagedWorktreePaths,
+): void {
+	const managedRoot = resolveManagedWorktreesRoot(worktree.repoRoot, opts);
+	const rootCheck = validateManagedRootReadOnly(managedRoot, opts);
+	if (!rootCheck.ok || !rootCheck.exists) return;
+	const wtReal = tryRealpath(worktree.path);
+	if (!wtReal || !isDirectManagedChild(rootCheck.identity.realPath, wtReal)) return;
+	writeWorktreeLease(managedRoot, rootCheck.identity, path.basename(wtReal), state, opts);
+}
+
+function readActiveLeaseProtection(
 	managedRootReal: string,
 	dirName: string,
-): number | null {
+): string | null {
 	const leasesDir = path.join(managedRootReal, LEASES_DIR_NAME);
 	const leasePath = path.join(leasesDir, `${dirName}.json`);
 	try {
@@ -666,10 +881,15 @@ function readForeignActiveLeasePid(
 		if (st.isSymbolicLink() || !st.isFile() || st.size > 4096) return null;
 		const raw = JSON.parse(fs.readFileSync(leasePath, "utf8")) as unknown;
 		if (typeof raw !== "object" || raw === null) return null;
-		const pid = (raw as { pid?: unknown }).pid;
+		const rec = raw as { pid?: unknown; state?: unknown };
+		const pid = rec.pid;
 		if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
-		if (pid === process.pid) return null;
-		return isProcessAlive(pid) ? pid : null;
+		if (pid !== process.pid) {
+			return isProcessAlive(pid) ? `active in another OMP session (pid ${pid})` : null;
+		}
+		if (rec.state === "pending") return "worker spawn in progress";
+		if (rec.state === "ambiguous") return "spawn outcome ambiguous";
+		return null;
 	} catch {
 		return null;
 	}
@@ -731,6 +951,8 @@ export interface CreateWorkerWorktreeOptions extends ManagedWorktreePaths {
 	readonly worktree: true | string;
 	readonly label?: string;
 	readonly baseRef?: string;
+	/** Initial lease state; pass `"pending"` before spawning a worker and transition to `"registered"` or `"ambiguous"`. */
+	readonly initialLeaseState?: "pending" | "registered";
 	readonly signal?: AbortSignal;
 }
 
@@ -816,6 +1038,15 @@ export async function createWorkerWorktree(
 				error: `Branch "${validated.branch}" already exists. Choose another worktree name or remove the existing worktree with /rex worktrees rm ${validated.slug}.`,
 			};
 		}
+		if (branchExists.code !== 1) {
+			return {
+				ok: false,
+				error:
+					branchExists.error === "aborted"
+						? "aborted"
+						: `Failed to verify branch "${validated.branch}" availability: ${branchExists.error}`,
+			};
+		}
 
 		const worktreePath = path.join(rootIdentity.realPath, validated.dirName);
 		try {
@@ -841,15 +1072,21 @@ export async function createWorkerWorktree(
 			options.signal,
 		);
 		if (!added.ok) {
-			// Best-effort safe reconciliation of any branch/checkout created during this failed attempt.
-			const candidateWt: CreatedWorkerWorktree = {
-				path: worktreePath,
-				branch: validated.branch,
-				slug: validated.slug,
-				repoRoot: repo.repoRoot,
-				baseCommit,
-			};
-			await rollbackWorkerWorktree(git, candidateWt, options);
+			// Only roll back if we positively created the checkout directory (never delete a concurrently created
+			// external branch when `git worktree add -b` failed with "already exists").
+			const wtDirExists = fs.existsSync(worktreePath);
+			const errText = `${added.error}\n${added.stderr ?? ""}`;
+			const branchCollision = /branch named .* already exists|already exists/i.test(errText);
+			if (wtDirExists && !branchCollision) {
+				const candidateWt: CreatedWorkerWorktree = {
+					path: worktreePath,
+					branch: validated.branch,
+					slug: validated.slug,
+					repoRoot: repo.repoRoot,
+					baseCommit,
+				};
+				await rollbackWorkerWorktree(git, candidateWt, options);
+			}
 			return {
 				ok: false,
 				error:
@@ -864,7 +1101,13 @@ export async function createWorkerWorktree(
 			return { ok: false, error: "Created worktree path failed managed-root verification." };
 		}
 
-		writeWorktreeLease(managedRoot, rootIdentity, validated.dirName, options);
+		writeWorktreeLease(
+			managedRoot,
+			rootIdentity,
+			validated.dirName,
+			options.initialLeaseState ?? "registered",
+			options,
+		);
 
 		return {
 			ok: true,
@@ -954,18 +1197,20 @@ export async function rollbackWorkerWorktree(
 	}
 
 	let branchDeleted = false;
-	if (worktree.branch.startsWith(WORKTREE_BRANCH_PREFIX)) {
-		const branchRef = await git.exec(
-			["rev-parse", "--verify", "--end-of-options", `refs/heads/${worktree.branch}`],
+	if (worktree.branch.startsWith(WORKTREE_BRANCH_PREFIX) && wtRemoved) {
+		// Verify no remaining worktree has this branch checked out, then atomically delete the ref
+		// ONLY if it still points to exact `baseCommit` (via `git update-ref -d <ref> <oldoid>`).
+		const wtList = await git.exec(
+			["worktree", "list", "--porcelain", "-z"],
 			worktree.repoRoot,
 			DEFAULT_GIT_TIMEOUT_MS,
 		);
-		if (branchRef.ok && stripTrailingLineBreak(branchRef.stdout).trim() === worktree.baseCommit) {
-			// `-D` is safe here because we just removed the newly created checkout (or confirmed it never existed)
-			// and verified the branch ref still points to `baseCommit` (which may belong to a linked worktree or
-			// non-HEAD `worktreeBase` not merged into `repoRoot` HEAD). Git still refuses if checked out elsewhere.
+		const stillCheckedOut =
+			!wtList.ok ||
+			parseWorktreeListPorcelainZ(wtList.stdout).some((e) => e.branch === worktree.branch);
+		if (!stillCheckedOut) {
 			const delRes = await git.exec(
-				["branch", "-D", "--", worktree.branch],
+				["update-ref", "-d", `refs/heads/${worktree.branch}`, worktree.baseCommit],
 				worktree.repoRoot,
 				DEFAULT_GIT_TIMEOUT_MS,
 			);
@@ -1110,15 +1355,35 @@ async function detectPopulatedSubmodules(
 	wtPath: string,
 	signal?: AbortSignal,
 ): Promise<"populated" | "none" | "unknown"> {
-	// `git ls-files --stage` lists gitlink entries with mode 160000; fail closed on Git or non-ENOENT fs errors.
-	const staged = await git.exec(["ls-files", "--stage", "-z"], wtPath, DEFAULT_GIT_TIMEOUT_MS, signal);
-	if (!staged.ok) return signal?.aborted ? "none" : "unknown";
-	for (const rec of staged.stdout.split("\0")) {
-		if (!rec.startsWith("160000 ")) continue;
+	// Stream `git ls-files --stage -z` records and retain only gitlink (160000) paths so large repos
+	// never hit execFile maxBuffer, while still failing closed on Git or non-ENOENT fs errors.
+	const submodulePaths: string[] = [];
+	const collectRecord = (rec: string): void => {
+		if (!rec.startsWith("160000 ")) return;
 		const tabIdx = rec.indexOf("\t");
-		if (tabIdx < 0) continue;
+		if (tabIdx < 0) return;
 		const subRel = rec.slice(tabIdx + 1);
-		if (!subRel) continue;
+		if (subRel) submodulePaths.push(subRel);
+	};
+
+	if (git.streamNullRecords) {
+		const streamed = await git.streamNullRecords(
+			["ls-files", "--stage", "-z"],
+			wtPath,
+			collectRecord,
+			DEFAULT_GIT_TIMEOUT_MS,
+			signal,
+		);
+		if (!streamed.ok) return signal?.aborted ? "none" : "unknown";
+	} else {
+		const staged = await git.exec(["ls-files", "--stage", "-z"], wtPath, DEFAULT_GIT_TIMEOUT_MS, signal);
+		if (!staged.ok) return signal?.aborted ? "none" : "unknown";
+		for (const rec of staged.stdout.split("\0")) {
+			collectRecord(rec);
+		}
+	}
+
+	for (const subRel of submodulePaths) {
 		const subPath = path.join(wtPath, subRel);
 		try {
 			const entries = fs.readdirSync(subPath);
@@ -1199,9 +1464,9 @@ async function probeSingleManagedWorktree(
 			.join(", ");
 		protectedReasons.push(`active ${activePanes.length === 1 ? "pane" : "panes"} (${labels})`);
 	}
-	const foreignPid = readForeignActiveLeasePid(managedRootReal, dirName);
-	if (foreignPid !== null) {
-		protectedReasons.push(`active in another OMP session (pid ${foreignPid})`);
+	const leaseReason = readActiveLeaseProtection(managedRootReal, dirName);
+	if (leaseReason !== null) {
+		protectedReasons.push(leaseReason);
 	}
 	if (entry.locked) {
 		protectedReasons.push(entry.lockReason ? `locked (${entry.lockReason})` : "locked");

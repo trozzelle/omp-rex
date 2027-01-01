@@ -5865,6 +5865,56 @@ describe("rex_pane Phase 7 terminal safety and introspection (send guard, inspec
 				encoding: "utf8",
 			});
 			expect(keptWtList).toContain("keep-on-ambiguous");
+
+			// Retained ambiguous worktree MUST be protected against same-session prune, and context deadline / output_too_large also retain
+			const { pruneManagedWorktrees } = await import("../src/rex-worktrees.ts");
+			const pruneAfterAmbiguous = await pruneManagedWorktrees(createDefaultGitProcessPort(), {
+				cwd: repoRoot,
+				trackedPanes: registry.list(),
+				homeDir,
+				env: {},
+			});
+			expect(pruneAfterAmbiguous.ok).toBe(true);
+			if (pruneAfterAmbiguous.ok) {
+				expect(pruneAfterAmbiguous.removed).toEqual([]);
+				expect(pruneAfterAmbiguous.skippedProtected.some((w) => w.slug === "keep-on-ambiguous")).toBe(true);
+			}
+
+			for (const [slug, errStr] of [
+				["keep-deadline", "rpc error: context deadline exceeded"],
+				["keep-large", "rex_output_too_large"],
+			] as const) {
+				const errProc = createMemoryRexProcessAdapter({
+					exec: (_bin, args) => (args[0] === "split" ? { ok: false, error: errStr } : { ok: true, stdout: "" }),
+				});
+				const errTool = createRexPaneTool({
+					rex: createRexClient({ processPort: errProc }),
+					registry,
+					config: DEFAULT_CONFIG,
+					rexBlock: "block:self",
+					subscribeBlockEvents: noEventTap,
+					recordProbedStatus: noProbeSink,
+					env: {},
+					git: createDefaultGitProcessPort(),
+					homeDir,
+					resolveSessionId: async () => "session:s1",
+					onRegistryChanged: () => {},
+				});
+				const errRes = await errTool.execute(
+					`wt-${slug}`,
+					{ action: "worker", prompt: "Ambiguous", worktree: slug },
+					undefined,
+					undefined,
+					{ cwd: repoRoot },
+				);
+				expect(errRes.isError).toBe(true);
+				expect(errRes.content[0]!.text).toContain("Retained worktree");
+				const br = execFileSync("git", ["branch", "--list", `omp-rex/${slug}`], {
+					cwd: repoRoot,
+					encoding: "utf8",
+				}).trim();
+				expect(br).toContain(`omp-rex/${slug}`);
+			}
 		});
 
 		test("returns error without spawning when worktree creation fails or signal aborts before spawn", async () => {

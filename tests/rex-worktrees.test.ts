@@ -16,6 +16,7 @@ import {
 	removeManagedWorktree,
 	resolveManagedWorktreesRoot,
 	rollbackWorkerWorktree,
+	updateWorkerWorktreeLeaseState,
 	validateWorktreeName,
 	type GitProcessPort,
 } from "../src/rex-worktrees.ts";
@@ -643,5 +644,118 @@ describe("rex-worktrees real Git integration", () => {
 		const wtA = listed.worktrees.find((w) => w.slug === "parallel-a")!;
 		expect(wtA.safeToRemove).toBe(false);
 		expect(wtA.protectedReasons).toContain("submodule check failed");
+
+		// 4. Simultaneous stale-lock recovery across concurrent callers succeeds without unlinking a live lock
+		fs.writeFileSync(path.join(managedRoot, ".create.lock"), "99999998\n", { mode: 0o600 });
+		const [r1, r2, r3] = await Promise.all([
+			createWorkerWorktree(git, { sourceCwd: repo, worktree: "race-1", homeDir, env }),
+			createWorkerWorktree(git, { sourceCwd: repo, worktree: "race-2", homeDir, env }),
+			createWorkerWorktree(git, { sourceCwd: repo, worktree: "race-3", homeDir, env }),
+		]);
+		expect(r1.ok).toBe(true);
+		expect(r2.ok).toBe(true);
+		expect(r3.ok).toBe(true);
+
+		// 5. Large streamed index (> 2 MiB of non-submodule records) succeeds without maxBuffer overflow
+		const bigStreamGit: GitProcessPort = {
+			exec: (args, cwd, timeoutMs, signal) => git.exec(args, cwd, timeoutMs, signal),
+			async streamNullRecords(_args, _cwd, onRecord) {
+				const filler = "100644 1111111111111111111111111111111111111111 0\tsrc/very/long/path/file-";
+				for (let i = 0; i < 40_000; i++) {
+					onRecord(`${filler}${i}.ts`);
+				}
+				return { ok: true };
+			},
+		};
+		const bigListed = await listManagedWorktrees(bigStreamGit, { cwd: repo, homeDir, env });
+		expect(bigListed.ok).toBe(true);
+		if (!bigListed.ok) return;
+		expect(bigListed.worktrees.find((w) => w.slug === "race-1")?.safeToRemove).toBe(true);
+	});
+
+	test("protects pending/ambiguous same-process leases and refuses deleting concurrently created external branches", async () => {
+		const repo = initGitRepo();
+		const homeDir = mkTmpDir("omp-rex-home-own-");
+		const env: NodeJS.ProcessEnv = {};
+		const git = createDefaultGitProcessPort();
+
+		// 1. Same-process pending & ambiguous leases protect against prune and non-force rm
+		const pending = await createWorkerWorktree(git, {
+			sourceCwd: repo,
+			worktree: "pending-wt",
+			initialLeaseState: "pending",
+			homeDir,
+			env,
+		});
+		expect(pending.ok).toBe(true);
+		if (!pending.ok) return;
+
+		const listedPending = await listManagedWorktrees(git, { cwd: repo, homeDir, env });
+		expect(listedPending.ok).toBe(true);
+		if (!listedPending.ok) return;
+		expect(listedPending.worktrees[0]?.safeToRemove).toBe(false);
+		expect(listedPending.worktrees[0]?.protectedReasons).toContain("worker spawn in progress");
+
+		const prunedPending = await pruneManagedWorktrees(git, { cwd: repo, homeDir, env });
+		expect(prunedPending.ok).toBe(true);
+		if (prunedPending.ok) expect(prunedPending.removed).toEqual([]);
+
+		// Transition to ambiguous -> still protected
+		updateWorkerWorktreeLeaseState(pending.worktree, "ambiguous", { homeDir, env });
+		const listedAmbiguous = await listManagedWorktrees(git, { cwd: repo, homeDir, env });
+		expect(listedAmbiguous.ok).toBe(true);
+		if (!listedAmbiguous.ok) return;
+		expect(listedAmbiguous.worktrees[0]?.safeToRemove).toBe(false);
+		expect(listedAmbiguous.worktrees[0]?.protectedReasons).toContain("spawn outcome ambiguous");
+
+		// Transition to registered (with no active pane) -> clean and removable
+		updateWorkerWorktreeLeaseState(pending.worktree, "registered", { homeDir, env });
+		const listedRegistered = await listManagedWorktrees(git, { cwd: repo, homeDir, env });
+		expect(listedRegistered.ok).toBe(true);
+		if (!listedRegistered.ok) return;
+		expect(listedRegistered.worktrees[0]?.safeToRemove).toBe(true);
+
+		// 2. Non-1 show-ref failure fails closed without invoking worktree add
+		let worktreeAddCalled = false;
+		const badShowRefGit: GitProcessPort = {
+			async exec(args, cwd, timeoutMs, signal) {
+				if (args[0] === "show-ref") {
+					return { ok: false, error: "corrupt packed-refs", code: 128 };
+				}
+				if (args[0] === "worktree" && args[1] === "add") {
+					worktreeAddCalled = true;
+				}
+				return git.exec(args, cwd, timeoutMs, signal);
+			},
+		};
+		const badShowRefRes = await createWorkerWorktree(badShowRefGit, {
+			sourceCwd: repo,
+			worktree: "bad-showref",
+			homeDir,
+			env,
+		});
+		expect(badShowRefRes.ok).toBe(false);
+		expect(worktreeAddCalled).toBe(false);
+
+		// 3. Concurrent external branch creation at baseCommit before worktree add MUST NOT be deleted on failure
+		const racingGit: GitProcessPort = {
+			async exec(args, cwd, timeoutMs, signal) {
+				if (args[0] === "worktree" && args[1] === "add") {
+					// Simulate an external process creating the branch at HEAD right before git worktree add runs
+					execFileSync("git", ["branch", "omp-rex/ext-raced", "HEAD"], { cwd: repo, stdio: "ignore" });
+				}
+				return git.exec(args, cwd, timeoutMs, signal);
+			},
+		};
+		const racedRes = await createWorkerWorktree(racingGit, {
+			sourceCwd: repo,
+			worktree: "ext-raced",
+			homeDir,
+			env,
+		});
+		expect(racedRes.ok).toBe(false);
+		expect(
+			execFileSync("git", ["branch", "--list", "omp-rex/ext-raced"], { cwd: repo, encoding: "utf8" }).trim(),
+		).toContain("omp-rex/ext-raced");
 	});
 });

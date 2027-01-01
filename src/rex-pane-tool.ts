@@ -117,6 +117,7 @@ import {
 	createDefaultGitProcessPort,
 	createWorkerWorktree,
 	rollbackWorkerWorktree,
+	updateWorkerWorktreeLeaseState,
 	type CreatedWorkerWorktree,
 	type GitProcessPort,
 } from "./rex-worktrees.ts";
@@ -2107,6 +2108,21 @@ async function handleAgents(
 	});
 }
 
+function isAmbiguousSpawnFailure(error: string, signal?: AbortSignal): boolean {
+	if (signal?.aborted === true) return true;
+	if (
+		error === "aborted" ||
+		error === "rex_timeout" ||
+		error === "rex_output_too_large" ||
+		error === "invalid_rex_json"
+	) {
+		return true;
+	}
+	return /timed?\s*out|context deadline exceeded|context canceled|broken pipe|connection reset|\bEOF\b|exited with signal/i.test(
+		error,
+	);
+}
+
 async function handleWorker(
 	raw: Record<string, unknown>,
 	deps: RexPaneToolDeps,
@@ -2169,6 +2185,7 @@ async function handleWorker(
 			worktree: worker.options.worktree,
 			label,
 			baseRef: worker.options.worktreeBase,
+			initialLeaseState: "pending",
 			env: deps.env,
 			homeDir: deps.homeDir,
 			signal,
@@ -2211,14 +2228,13 @@ async function handleWorker(
 	if (!spawned.ok) {
 		let worktreeNote = "";
 		if (createdWorktree && git) {
-			// Ambiguous outcomes (aborted, timeout, unparseable response) may have already created the pane
-			// on the Rex server; retain the checkout rather than risking deleting a live worker's files.
-			const ambiguous =
-				signal?.aborted === true ||
-				spawned.error === "aborted" ||
-				spawned.error === "invalid_rex_json" ||
-				/timed?\s*out/i.test(spawned.error);
+			// Retain the checkout whenever server-side pane creation cannot be ruled out.
+			const ambiguous = isAmbiguousSpawnFailure(spawned.error, signal);
 			if (ambiguous) {
+				updateWorkerWorktreeLeaseState(createdWorktree, "ambiguous", {
+					env: deps.env,
+					homeDir: deps.homeDir,
+				});
 				worktreeNote = ` Retained worktree ${display(createdWorktree.path, MAX_CWD_DISPLAY_CHARS)} (branch ${createdWorktree.branch}) because spawn outcome was ambiguous; clean up via /rex worktrees if unused.`;
 			} else {
 				try {
@@ -2227,11 +2243,19 @@ async function handleWorker(
 						homeDir: deps.homeDir,
 					});
 					if (!rolled.ok) {
+						updateWorkerWorktreeLeaseState(createdWorktree, "ambiguous", {
+							env: deps.env,
+							homeDir: deps.homeDir,
+						});
 						worktreeNote = ` Worktree ${display(createdWorktree.path, MAX_CWD_DISPLAY_CHARS)} (branch ${createdWorktree.branch}) was retained (${display(rolled.error)}).`;
 					} else if (!rolled.branchDeleted) {
 						worktreeNote = ` Worktree was rolled back, but branch ${createdWorktree.branch} could not be deleted.`;
 					}
 				} catch (err) {
+					updateWorkerWorktreeLeaseState(createdWorktree, "ambiguous", {
+						env: deps.env,
+						homeDir: deps.homeDir,
+					});
 					const msg = err instanceof Error ? err.message : String(err);
 					worktreeNote = ` Worktree ${display(createdWorktree.path, MAX_CWD_DISPLAY_CHARS)} (branch ${createdWorktree.branch}) was retained (${display(msg)}).`;
 				}
@@ -2261,6 +2285,12 @@ async function handleWorker(
 		workerMode: mode,
 		createdAt: timers.nowMs(),
 	});
+	if (createdWorktree) {
+		updateWorkerWorktreeLeaseState(createdWorktree, "registered", {
+			env: deps.env,
+			homeDir: deps.homeDir,
+		});
+	}
 	deps.onRegistryChanged();
 
 	const paneRef = formatPaneRef(entry.label, entry.blockId);
