@@ -39,7 +39,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Multi-host remote support (`rex_remote` tool: `hosts`, `open`, supervised `forward`, `cp`; remote `spawn`, `worker`, `agents`) and host-scoped pane registry (#9).
 - Rex Command Palette Lua actions (`omp_agents`, `omp_launch`, `omp_send_tail`), `/rex lua`, interactive OMP pickers, live status bar, and collapsible wake cards (#8).
 - Agent Radar (`/rex agents`, `rex_pane agents`), visible `omp` pane workers (`rex_pane worker`), `/rex focus`, and ready/fan-in waits.
-- Managed companion panes (`rex_pane`), interactive floating handoff, `/rex watch`, session-persisted pane state, and OMP `>= 19.3.0` native resume trust-rule management (#4).
+- Interactive floating handoff (`rex_pane handoff`) and exit waits (#5).
+- Managed companion panes (`rex_pane`), `/rex watch`, session-persisted pane state, and OMP `>= 19.3.0` native resume trust-rule management (#4).
 
 ## [0.1.3] - 2026-11-28
 
