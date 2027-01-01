@@ -48,8 +48,13 @@ import {
 	buildServerFocusPickerItems,
 	buildUnwatchPickerItems,
 	buildWatchPickerItems,
+	createAgentsOverlay,
+	createLayoutOverlay,
 	createPeekOverlay,
+	type AgentsOverlayResult,
+	type AgentsRefreshResult,
 	type InteractiveRexUiComponent,
+	type LayoutOverlayResult,
 	type PeekOverlayResult,
 	type PeekRefreshResult,
 	type PickerItem,
@@ -58,9 +63,12 @@ import {
 } from "./rex-ui.ts";
 import {
 	MAX_PRESET_NAME_CHARS,
+	formatLayoutTreePreview,
 	formatPresetsList,
 	launchLayoutPreset,
 	loadProjectPresets,
+	saveProjectPreset,
+	snapshotWindowToLayoutPreset,
 	type LayoutPreset,
 } from "./rex-layout.ts";
 import {
@@ -75,6 +83,8 @@ import {
 	type RexHostCheckEntry,
 	type RexHostInfo,
 	type RexServerForwardInfo,
+	type RexSessionWindowLayoutNode,
+	type RexSessionWindowView,
 	type RexSimpleResult,
 	type RexProgramStatus,
 	type RuleVariant,
@@ -236,7 +246,9 @@ const LUA_ARG_SET: ReadonlySet<string> = new Set(LUA_ARGS);
 const RULE_USAGE = "/rex rule [full|minimal] [--write] [--env|--no-env]";
 const LUA_USAGE = "/rex lua [full|minimal] [--write] [--env|--no-env] [--no-actions]";
 const FOCUS_USAGE = "Usage: /rex focus <target> | /rex focus [--all]";
-const LAYOUT_USAGE = "Usage: /rex layout [list | <preset>]";
+const LAYOUT_USAGE = "Usage: /rex layout [list | save <name> [--force] [--description <text>] | <preset>]";
+const LAYOUT_SAVE_USAGE = "/rex layout save <name> [--force] [--description <text>]";
+const LAYOUT_SAVE_FLAGS = ["--force", "--description"] as const;
 const WATCH_USAGE =
 	"Usage: /rex watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake]";
 const PANES_USAGE = "/rex panes [--host <host> [--session <session>]]";
@@ -540,16 +552,60 @@ export function getRexArgumentCompletions(
 	}
 
 	if (sub === "layout") {
-		if (leadingTokens.length !== 1) return null;
-		const names = ["list"];
-		if (cwd) {
-			const loaded = loadProjectPresets(cwd);
-			if (loaded.ok && loaded.found) names.push(...loaded.presets.map((preset) => preset.name));
+		if (leadingTokens.length === 1) {
+			const names = ["list", "save"];
+			if (cwd) {
+				const loaded = loadProjectPresets(cwd);
+				if (loaded.ok && loaded.found) names.push(...loaded.presets.map((preset) => preset.name));
+			}
+			const out = names
+				.filter((name) => name.toLowerCase().startsWith(current))
+				.map((name) => ({ value: withPrefix(name), label: name }));
+			return out.length > 0 ? out : null;
 		}
-		const out = names
-			.filter((name) => name.toLowerCase().startsWith(current))
-			.map((name) => ({ value: withPrefix(name), label: name }));
-		return out.length > 0 ? out : null;
+		if (leadingTokens[1]?.toLowerCase() === "save") {
+			if (prevToken === "--description") return null;
+			const afterSave = leadingTokens.slice(2);
+			let hasName = false;
+			let hasForce = false;
+			let hasDescription = false;
+			for (let i = 0; i < afterSave.length; i++) {
+				const token = afterSave[i]!;
+				const lower = token.toLowerCase();
+				if (lower === "--force") {
+					hasForce = true;
+				} else if (lower === "--description") {
+					hasDescription = true;
+					i++;
+				} else if (lower.startsWith("--description=")) {
+					hasDescription = true;
+				} else if (!token.startsWith("-")) {
+					hasName = true;
+				}
+			}
+			const out: Array<{ value: string; label: string }> = [];
+			if (!hasName && !current.startsWith("-") && cwd) {
+				const loaded = loadProjectPresets(cwd);
+				if (loaded.ok && loaded.found) {
+					for (const preset of loaded.presets) {
+						if (preset.name.toLowerCase().startsWith(current)) {
+							out.push({ value: withPrefix(preset.name), label: preset.name });
+						}
+					}
+				}
+			}
+			if (hasName || current.startsWith("-")) {
+				for (const flag of LAYOUT_SAVE_FLAGS) {
+					if (flag === "--force" && hasForce) continue;
+					if (flag === "--description" && hasDescription) continue;
+					if (flag.startsWith(current)) {
+						out.push({ value: withPrefix(flag), label: flag });
+					}
+				}
+			}
+			return out.length > 0 ? out : null;
+		}
+		return null;
 	}
 
 	if (sub === "setup") {
@@ -809,6 +865,7 @@ async function handleAgents(
 	deps: RexCommandDeps,
 	nowMs: () => number,
 ): Promise<RexCommandResult> {
+	if (deps.signal?.aborted) return CANCELLED;
 	const parsed = parseHostSessionFlags(tokens.slice(1));
 	if (!parsed.ok) {
 		return { level: "error", message: `${parsed.error} Usage: ${AGENTS_USAGE}` };
@@ -818,7 +875,7 @@ async function handleAgents(
 	if (unknown !== undefined) {
 		return {
 			level: "error",
-			message: `Unknown /rex agents option "${unknown}". Usage: ${AGENTS_USAGE}`,
+			message: `Unknown /rex agents option "${display(unknown, 40)}". Usage: ${AGENTS_USAGE}`,
 		};
 	}
 
@@ -826,8 +883,12 @@ async function handleAgents(
 	const hasAll = flags.has("--all");
 	const hasBlocked = flags.has("--blocked");
 	const hasSelf = flags.has("--self");
+	const host = parsed.host;
 
-	if (parsed.host !== undefined) {
+	let remoteSessionId: string | undefined;
+	let currentSessionId: string | null = null;
+
+	if (host !== undefined) {
 		if (hasSelf) {
 			return {
 				level: "error",
@@ -840,91 +901,152 @@ async function handleAgents(
 				message: "Cannot combine --all and --session with --host.",
 			};
 		}
-		let remoteSessionId: string | undefined;
 		if (parsed.session !== undefined) {
 			const resolved = await resolveRemoteSessionsForHost(
 				deps.rex,
-				parsed.host,
+				host,
 				parsed.session,
 				deps.signal,
 			);
 			if (deps.signal?.aborted) return CANCELLED;
 			if (!resolved.ok) {
-				return { level: "error", message: resolved.error };
+				return { level: "error", message: display(resolved.error, MAX_ERROR_CHARS) };
 			}
 			remoteSessionId = resolved.sessions[0]?.sessionId;
 		}
-		const res = await scanAgents(
-			{
-				rex: deps.rex,
-				registry: deps.registry,
-				currentSessionId: null,
-				currentBlockId: null,
-			},
-			{
-				host: parsed.host,
-				scope: remoteSessionId ? "session" : "server",
-				...(remoteSessionId ? { sessionId: remoteSessionId } : {}),
-				state: hasBlocked ? "blocked" : "all",
-				includeSelf: false,
-				signal: deps.signal,
-			},
-		);
-		if (deps.signal?.aborted) return CANCELLED;
-		if (!res.ok) {
+	} else {
+		if (!hasAll && !deps.rexBlock) {
 			return {
-				level: "error",
-				message: `Failed to scan Rex agents on ${display(parsed.host, MAX_HOST_CHARS)}: ${res.error}`,
+				level: "warning",
+				message:
+					"Not running inside a Rex pane (REX_BLOCK unset). Use /rex agents --all or --host <host> to scan across Rex sessions.",
 			};
 		}
-		const hasAlert = res.agents.some((agent) => agent.state === "blocked" || agent.state === "error");
-		return {
-			level: hasAlert ? "warning" : "info",
-			message: `Rex host: ${display(parsed.host, MAX_HOST_CHARS)}\n${formatAgentRadar(res, nowMs())}`,
-		};
+		currentSessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
+		if (deps.signal?.aborted) return CANCELLED;
+		if (!hasAll && !currentSessionId) {
+			return {
+				level: "error",
+				message: "Could not resolve current Rex session ID.",
+			};
+		}
 	}
 
-	if (!hasAll && !deps.rexBlock) {
-		return {
-			level: "warning",
-			message:
-				"Not running inside a Rex pane (REX_BLOCK unset). Use /rex agents --all or --host <host> to scan across Rex sessions.",
-		};
-	}
+	const hasOverlay = typeof deps.openCustomOverlay === "function";
+	const runScan = (state: "all" | "blocked", signal?: AbortSignal) =>
+		host !== undefined
+			? scanAgents(
+					{
+						rex: deps.rex,
+						registry: deps.registry,
+						currentSessionId: null,
+						currentBlockId: null,
+					},
+					{
+						host,
+						scope: remoteSessionId ? "session" : "server",
+						...(remoteSessionId ? { sessionId: remoteSessionId } : {}),
+						state,
+						includeSelf: false,
+						signal,
+					},
+				)
+			: scanAgents(
+					{
+						rex: deps.rex,
+						registry: deps.registry,
+						currentSessionId,
+						currentBlockId: deps.rexBlock,
+					},
+					{
+						scope: hasAll ? "server" : "session",
+						state,
+						includeSelf: hasSelf,
+						signal,
+					},
+				);
 
-	const currentSessionId = deps.rexBlock ? await deps.resolveSessionId() : null;
-	if (!hasAll && !currentSessionId) {
-		return {
-			level: "error",
-			message: "Could not resolve current Rex session ID.",
-		};
-	}
-
-	const res = await scanAgents(
-		{
-			rex: deps.rex,
-			registry: deps.registry,
-			currentSessionId,
-			currentBlockId: deps.rexBlock,
-		},
-		{
-			scope: hasAll ? "server" : "session",
-			state: hasBlocked ? "blocked" : "all",
-			includeSelf: hasSelf,
-		},
-	);
+	// In overlay mode scan all states so the user can toggle `b` (blocked-only) in-place.
+	const res = await runScan(hasOverlay ? "all" : hasBlocked ? "blocked" : "all", deps.signal);
+	if (deps.signal?.aborted) return CANCELLED;
 	if (!res.ok) {
+		const hostNote = host !== undefined ? ` on ${display(host, MAX_HOST_CHARS)}` : "";
 		return {
 			level: "error",
-			message: `Failed to scan Rex agents: ${res.error}`,
+			message: `Failed to scan Rex agents${hostNote}: ${display(res.error, MAX_ERROR_CHARS)}`,
 		};
 	}
 
-	const hasAlert = res.agents.some((agent) => agent.state === "blocked" || agent.state === "error");
+	if (deps.openCustomOverlay) {
+		const title =
+			host !== undefined
+				? `Rex agents (@${display(host, MAX_HOST_CHARS)})`
+				: hasAll
+					? "Rex agents (all sessions)"
+					: "Rex agents";
+		let mounted = false;
+		try {
+			const outcome = await deps.openCustomOverlay<AgentsOverlayResult>(
+				(hostUi, theme, done) => {
+					mounted = true;
+					return createAgentsOverlay({
+						title,
+						initialAgents: res.agents,
+						initialFilterBlocked: hasBlocked,
+						initialWarnings: res.warnings,
+						nowMs,
+						onRefresh: async (refreshSignal): Promise<AgentsRefreshResult> => {
+							const refreshed = await runScan("all", refreshSignal);
+							if (!refreshed.ok) return { ok: false, error: refreshed.error };
+							return { ok: true, agents: refreshed.agents, warnings: refreshed.warnings };
+						},
+						host: hostUi,
+						theme,
+						done,
+					});
+				},
+				{ overlay: true, signal: deps.signal },
+			);
+			if (deps.signal?.aborted) return CANCELLED;
+			if (mounted) {
+				if (outcome?.action === "focus") {
+					return focusBlockById(outcome.agent.blockId, outcome.agent.label, deps, host);
+				}
+				if (outcome?.action === "peek") {
+					return peekResolvedPane(
+						outcome.agent.blockId,
+						outcome.agent.label || undefined,
+						host,
+						deps.registry.get(outcome.agent.blockId, { host }),
+						undefined,
+						deps,
+					);
+				}
+				return { level: "info", message: "Closed Agent Radar." };
+			}
+			// Host exposes `custom()` without mounting (e.g. RPC mode): fall through to formatted text.
+		} catch (err) {
+			if (deps.signal?.aborted) return CANCELLED;
+			return {
+				level: "error",
+				message: `Agent Radar overlay failed: ${display(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+			};
+		}
+	}
 
+	const textResult =
+		hasOverlay && hasBlocked
+			? {
+					...res,
+					stateFilter: "blocked" as const,
+					agents: res.agents.filter((agent) => agent.state === "blocked"),
+				}
+			: res;
+	const hasAlert = textResult.agents.some((agent) => agent.state === "blocked" || agent.state === "error");
+	const formatted = formatAgentRadar(textResult, nowMs());
 	return {
 		level: hasAlert ? "warning" : "info",
-		message: formatAgentRadar(res, nowMs()),
+		message: host !== undefined ? `Rex host: ${display(host, MAX_HOST_CHARS)}\n${formatted}` : formatted,
 	};
 }
 
@@ -1290,49 +1412,22 @@ async function resolvePeekViaPicker(
 	return { kind: "picked", blockId: picked.id, label, host: picked.host, entry };
 }
 
-async function handlePeek(
-	tokens: readonly string[],
+async function peekResolvedPane(
+	blockId: string,
+	label: string | undefined,
+	host: string | undefined,
+	entry: PaneEntry | undefined,
+	requestedLines: number | undefined,
 	deps: RexCommandDeps,
 ): Promise<RexCommandResult> {
-	if (deps.signal?.aborted) return CANCELLED;
-	const parsed = parsePeekArgs(tokens.slice(1));
-	if (!parsed.ok) {
-		return { level: "warning", message: parsed.error };
-	}
 	const captureBlock = deps.rex.captureBlock;
 	if (!captureBlock) {
 		return { level: "error", message: "Rex pane capture is unavailable." };
 	}
 
-	let blockId: string;
-	let label: string | undefined;
-	let host: string | undefined;
-	let entry: PaneEntry | undefined;
-
-	if (parsed.target === undefined) {
-		if (!deps.select) {
-			return { level: "warning", message: `Usage: ${PEEK_USAGE}` };
-		}
-		const picked = await resolvePeekViaPicker(deps.select, deps);
-		if (picked.kind === "result") return picked.result;
-		blockId = picked.blockId;
-		label = picked.label;
-		host = picked.host;
-		entry = picked.entry;
-	} else {
-		const resolved = await resolveFocusTarget(parsed.target, deps);
-		if (deps.signal?.aborted) return CANCELLED;
-		if (!resolved.ok) {
-			return { level: "error", message: display(resolved.error, MAX_ERROR_CHARS) };
-		}
-		blockId = resolved.blockId;
-		label = resolved.label;
-		host = resolved.host;
-		entry = deps.registry.get(blockId, { host });
-	}
-
 	const hasOverlay = typeof deps.openCustomOverlay === "function";
-	const maxLines = parsed.lines ?? (hasOverlay ? DEFAULT_PEEK_OVERLAY_LINES : DEFAULT_PEEK_FALLBACK_LINES);
+	const maxLines =
+		requestedLines ?? (hasOverlay ? DEFAULT_PEEK_OVERLAY_LINES : DEFAULT_PEEK_FALLBACK_LINES);
 	const scope = paneServerScope({ host });
 	const ref = displayPaneRef(label, blockId, host);
 
@@ -1399,7 +1494,7 @@ async function handlePeek(
 		}
 	}
 
-	const fallbackLimit = parsed.lines ?? DEFAULT_PEEK_FALLBACK_LINES;
+	const fallbackLimit = requestedLines ?? DEFAULT_PEEK_FALLBACK_LINES;
 	const fallbackTruncated = initial.truncated === true || initial.lines.length > fallbackLimit;
 	const fallbackLines =
 		initial.lines.length > fallbackLimit ? initial.lines.slice(-fallbackLimit) : initial.lines;
@@ -1409,6 +1504,49 @@ async function handlePeek(
 	}
 	const body = fallbackLines.map((line) => `  ${sanitizeBodyLine(line, MAX_PEEK_FALLBACK_LINE_CHARS)}`);
 	return { level: "info", message: [header, ...body].join("\n") };
+}
+
+async function handlePeek(
+	tokens: readonly string[],
+	deps: RexCommandDeps,
+): Promise<RexCommandResult> {
+	if (deps.signal?.aborted) return CANCELLED;
+	const parsed = parsePeekArgs(tokens.slice(1));
+	if (!parsed.ok) {
+		return { level: "warning", message: parsed.error };
+	}
+	if (!deps.rex.captureBlock) {
+		return { level: "error", message: "Rex pane capture is unavailable." };
+	}
+
+	let blockId: string;
+	let label: string | undefined;
+	let host: string | undefined;
+	let entry: PaneEntry | undefined;
+
+	if (parsed.target === undefined) {
+		if (!deps.select) {
+			return { level: "warning", message: `Usage: ${PEEK_USAGE}` };
+		}
+		const picked = await resolvePeekViaPicker(deps.select, deps);
+		if (picked.kind === "result") return picked.result;
+		blockId = picked.blockId;
+		label = picked.label;
+		host = picked.host;
+		entry = picked.entry;
+	} else {
+		const resolved = await resolveFocusTarget(parsed.target, deps);
+		if (deps.signal?.aborted) return CANCELLED;
+		if (!resolved.ok) {
+			return { level: "error", message: display(resolved.error, MAX_ERROR_CHARS) };
+		}
+		blockId = resolved.blockId;
+		label = resolved.label;
+		host = resolved.host;
+		entry = deps.registry.get(blockId, { host });
+	}
+
+	return peekResolvedPane(blockId, label, host, entry, parsed.lines, deps);
 }
 
 async function handleWatch(
@@ -2301,10 +2439,241 @@ function findPreset(presets: readonly LayoutPreset[], arg: string): LayoutPreset
 	};
 }
 
-async function handleLayout(tokens: readonly string[], deps: RexCommandDeps): Promise<RexCommandResult> {
+function tokenizeQuotedArgs(
+	raw: string,
+): { readonly ok: true; readonly args: readonly string[] } | { readonly ok: false; readonly error: string } {
+	const args: string[] = [];
+	let current = "";
+	let inToken = false;
+	let quote: '"' | "'" | null = null;
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i]!;
+		if (quote !== null) {
+			if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
+				current += raw[i + 1]!;
+				i++;
+				continue;
+			}
+			if (ch === quote) {
+				quote = null;
+				continue;
+			}
+			current += ch;
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			inToken = true;
+			continue;
+		}
+		if (/\s/.test(ch)) {
+			if (inToken) {
+				args.push(current);
+				current = "";
+				inToken = false;
+			}
+			continue;
+		}
+		current += ch;
+		inToken = true;
+	}
+	if (quote !== null) {
+		return { ok: false, error: `Unterminated quote in arguments. Usage: ${LAYOUT_SAVE_USAGE}` };
+	}
+	if (inToken) args.push(current);
+	return { ok: true, args };
+}
+
+type ParsedLayoutSaveArgs =
+	| {
+			readonly ok: true;
+			readonly name: string;
+			readonly force: boolean;
+			readonly description?: string;
+	  }
+	| { readonly ok: false; readonly error: string };
+
+function parseLayoutSaveArgs(rawArgs: string): ParsedLayoutSaveArgs {
+	const tokenized = tokenizeQuotedArgs(rawArgs);
+	if (!tokenized.ok) return tokenized;
+	const rest = tokenized.args.slice(2); // after "layout", "save"
+	let name: string | undefined;
+	let force = false;
+	let description: string | undefined;
+	for (let i = 0; i < rest.length; i++) {
+		const token = rest[i]!;
+		const lower = token.toLowerCase();
+		if (lower === "--force") {
+			if (force) return { ok: false, error: `Duplicate --force option. Usage: ${LAYOUT_SAVE_USAGE}` };
+			force = true;
+			continue;
+		}
+		if (lower === "--description" || lower.startsWith("--description=")) {
+			if (description !== undefined) {
+				return { ok: false, error: `Duplicate --description option. Usage: ${LAYOUT_SAVE_USAGE}` };
+			}
+			if (lower === "--description") {
+				const value = rest[i + 1];
+				if (value === undefined) {
+					return { ok: false, error: `Missing value for --description. Usage: ${LAYOUT_SAVE_USAGE}` };
+				}
+				description = value;
+				i++;
+			} else {
+				description = token.slice("--description=".length);
+			}
+			continue;
+		}
+		if (token.startsWith("-")) {
+			return {
+				ok: false,
+				error: `Unknown /rex layout save option "${display(token, 40)}". Usage: ${LAYOUT_SAVE_USAGE}`,
+			};
+		}
+		if (name !== undefined) {
+			return {
+				ok: false,
+				error: `Unexpected argument "${display(token, 40)}". Usage: ${LAYOUT_SAVE_USAGE}`,
+			};
+		}
+		name = token;
+	}
+	if (!name) {
+		return { ok: false, error: `Usage: ${LAYOUT_SAVE_USAGE}` };
+	}
+	return {
+		ok: true,
+		name,
+		force,
+		...(description !== undefined ? { description } : {}),
+	};
+}
+
+function collectWindowLayoutBlockIds(node: RexSessionWindowLayoutNode | undefined, out: Set<string>): void {
+	if (!node) return;
+	if (node.kind === "block") {
+		out.add(node.blockId);
+		return;
+	}
+	collectWindowLayoutBlockIds(node.before, out);
+	collectWindowLayoutBlockIds(node.after, out);
+}
+
+function selectWindowForSnapshot(
+	windows: readonly RexSessionWindowView[],
+	rexBlock: string,
+	activeWindowId: string | undefined,
+): RexSessionWindowView | undefined {
+	const containing = windows.find((win) => {
+		if (win.blocks.some((b) => b.blockId === rexBlock)) return true;
+		const ids = new Set<string>();
+		collectWindowLayoutBlockIds(win.tiledLayout, ids);
+		return ids.has(rexBlock);
+	});
+	if (containing) return containing;
+	if (activeWindowId) {
+		const active = windows.find((win) => win.windowId === activeWindowId);
+		if (active) return active;
+	}
+	return windows[0];
+}
+
+async function handleLayoutSave(rawArgs: string, deps: RexCommandDeps): Promise<RexCommandResult> {
+	if (deps.signal?.aborted) return CANCELLED;
+	const parsed = parseLayoutSaveArgs(rawArgs);
+	if (!parsed.ok) {
+		return { level: "warning", message: parsed.error };
+	}
+	if (!deps.rexBlock) {
+		return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
+	}
+	const sessionId = await deps.resolveSessionId();
+	if (deps.signal?.aborted) return CANCELLED;
+	if (!sessionId) {
+		return { level: "error", message: "Could not resolve current Rex session." };
+	}
+	const inspected = await deps.rex.inspectSession(sessionId, deps.signal);
+	if (deps.signal?.aborted) return CANCELLED;
+	if (!inspected.ok) {
+		return {
+			level: "error",
+			message: `Failed to inspect current Rex session: ${display(inspected.error, MAX_ERROR_CHARS)}`,
+		};
+	}
+	const windows = inspected.windows ?? [];
+	const targetWindow = selectWindowForSnapshot(windows, deps.rexBlock, inspected.activeWindowId);
+	if (!targetWindow) {
+		return {
+			level: "error",
+			message: "Could not read tiled window layout from Rex session inspect output.",
+		};
+	}
+
+	const blockIds = new Set<string>();
+	collectWindowLayoutBlockIds(targetWindow.tiledLayout, blockIds);
+	const terminalIds = [...blockIds].filter((id) =>
+		targetWindow.blocks.some((b) => b.blockId === id && b.creatorName === REX_TERMINAL_CREATOR),
+	);
+	const cwdsByBlockId = new Map<string, string>();
+	await Promise.all(
+		terminalIds.map(async (blockId) => {
+			const trackedCwd = deps.registry.get(blockId)?.cwd;
+			if (trackedCwd) {
+				cwdsByBlockId.set(blockId, trackedCwd);
+				return;
+			}
+			const proc = await deps.rex.queryBlockProcess(blockId, deps.signal);
+			if (proc.ok && proc.foreground?.cwd) {
+				cwdsByBlockId.set(blockId, proc.foreground.cwd);
+			}
+		}),
+	);
+	if (deps.signal?.aborted) return CANCELLED;
+
+	const projectCwd = deps.cwd || process.cwd();
+	const snapshot = snapshotWindowToLayoutPreset(targetWindow, {
+		projectCwd,
+		...(parsed.description !== undefined ? { description: parsed.description } : {}),
+		cwdsByBlockId,
+	});
+	if (!snapshot.ok) {
+		return { level: "error", message: display(snapshot.error, MAX_ERROR_CHARS) };
+	}
+
+	const saved = saveProjectPreset(projectCwd, parsed.name, snapshot.preset, {
+		force: parsed.force,
+	});
+	if (!saved.ok) {
+		const isOverwriteGuard = saved.error.includes("--force");
+		return {
+			level: isOverwriteGuard ? "warning" : "error",
+			message: display(saved.error, MAX_ERROR_CHARS),
+		};
+	}
+
+	const verb = saved.overwritten ? "Updated" : "Saved";
+	const lines = [
+		`${verb} layout preset ${JSON.stringify(display(parsed.name, MAX_PRESET_NAME_CHARS))} (${snapshot.paneCount} ${snapshot.paneCount === 1 ? "pane" : "panes"}) to ${display(saved.path)}.`,
+		...formatLayoutTreePreview(snapshot.parsed.layout, projectCwd).map((line) => `  ${line}`),
+	];
+	for (const warning of snapshot.warnings) {
+		lines.push(`Warning: ${display(warning, MAX_ERROR_CHARS)}`);
+	}
+	return { level: snapshot.warnings.length > 0 ? "warning" : "info", message: lines.join("\n") };
+}
+
+async function handleLayout(
+	tokens: readonly string[],
+	rawArgs: string,
+	deps: RexCommandDeps,
+): Promise<RexCommandResult> {
+	if (tokens[1]?.toLowerCase() === "save") {
+		return handleLayoutSave(rawArgs, deps);
+	}
 	if (tokens.length > 2) return { level: "warning", message: LAYOUT_USAGE };
 
-	const loaded = loadProjectPresets(deps.cwd || process.cwd());
+	const projectCwd = deps.cwd || process.cwd();
+	const loaded = loadProjectPresets(projectCwd);
 	if (!loaded.ok) {
 		return { level: "error", message: `Failed to load ${display(loaded.path)}: ${display(loaded.error)}` };
 	}
@@ -2313,21 +2682,63 @@ async function handleLayout(tokens: readonly string[], deps: RexCommandDeps): Pr
 	}
 
 	const arg = tokens[1];
-	if (arg?.toLowerCase() === "list" || (arg === undefined && !deps.select)) {
+	if (arg?.toLowerCase() === "list" || (arg === undefined && !deps.openCustomOverlay && !deps.select)) {
 		return { level: "info", message: formatPresetsList(loaded.presets, loaded.path) };
 	}
-	// Only a pane of Rex can launch a window, so anyone outside one hears so before a picker is offered.
+	// Only a pane of Rex can launch a window, so anyone outside one hears so before an overlay or picker is offered.
 	if (!deps.rexBlock) {
 		return { level: "warning", message: "Not running inside a Rex pane (REX_BLOCK unset)." };
 	}
 
 	let preset: LayoutPreset | undefined;
 	if (arg === undefined) {
-		const picked = await pickItem(deps.select!, "Launch layout preset", buildLayoutPresetPickerItems(loaded.presets));
-		if (picked.failure) return picked.failure;
-		if (!picked.item) return CANCELLED;
-		preset = loaded.presets.find((candidate) => candidate.name === picked.item?.id);
-		if (!preset) return CANCELLED;
+		if (deps.openCustomOverlay) {
+			let mounted = false;
+			try {
+				const outcome = await deps.openCustomOverlay<LayoutOverlayResult>(
+					(hostUi, theme, done) => {
+						mounted = true;
+						return createLayoutOverlay({
+							presets: loaded.presets,
+							renderPreview: (p) => formatLayoutTreePreview(p.layout, projectCwd),
+							host: hostUi,
+							theme,
+							done,
+						});
+					},
+					{ overlay: true, signal: deps.signal },
+				);
+				if (deps.signal?.aborted) return LAYOUT_CANCELLED;
+				if (mounted) {
+					if (outcome?.action !== "launch") return CANCELLED;
+					preset = loaded.presets.find((candidate) => candidate.name === outcome.presetName);
+					if (!preset) return CANCELLED;
+				}
+				// Host exposes `custom()` without mounting (e.g. RPC mode): fall through to select() or list.
+			} catch (err) {
+				if (deps.signal?.aborted) return LAYOUT_CANCELLED;
+				return {
+					level: "error",
+					message: `Layout overlay failed: ${display(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+				};
+			}
+		}
+		if (preset === undefined) {
+			if (!deps.select) {
+				return { level: "info", message: formatPresetsList(loaded.presets, loaded.path) };
+			}
+			const picked = await pickItem(
+				deps.select,
+				"Launch layout preset",
+				buildLayoutPresetPickerItems(loaded.presets),
+				deps.signal,
+			);
+			if (deps.signal?.aborted) return LAYOUT_CANCELLED;
+			if (picked.failure) return picked.failure;
+			if (!picked.item) return CANCELLED;
+			preset = loaded.presets.find((candidate) => candidate.name === picked.item?.id);
+			if (!preset) return CANCELLED;
+		}
 	} else {
 		const found = findPreset(loaded.presets, arg);
 		if ("level" in found) return found;
@@ -2477,7 +2888,7 @@ export async function runRexCommand(
 		case "forward":
 			return handleForward(tokens, deps);
 		case "layout":
-			return handleLayout(tokens, deps);
+			return handleLayout(tokens, rawArgs, deps);
 		case "doctor":
 			return handleDoctor(tokens, deps);
 		case "setup":
@@ -2487,7 +2898,7 @@ export async function runRexCommand(
 		default:
 			return {
 				level: "warning",
-				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | doctor | setup [--dry-run|--apply] | panes [--host <host> [--session <session>]] | agents [--all] [--blocked] [--self] [--host <host> [--session <session>]] | focus <target> | focus [--all] | peek [<target>] [--lines N] | widget [on|off|auto] | watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | layout [list | <preset>] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
+				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | doctor | setup [--dry-run|--apply] | panes [--host <host> [--session <session>]] | agents [--all] [--blocked] [--self] [--host <host> [--session <session>]] | focus <target> | focus [--all] | peek [<target>] [--lines N] | widget [on|off|auto] | watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | layout [list | save <name> [--force] [--description <text>] | <preset>] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
 			};
 	}
 }

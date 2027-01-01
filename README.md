@@ -82,7 +82,7 @@ Every action and option is described in [docs/TOOLS.md](docs/TOOLS.md).
 
 ### Agent Radar
 
-`/rex agents` lists the agents reporting their status to Rex in this session (`--all` for every session, `--host` for another host), blocked and failing ones first. `/rex focus <pane>` jumps to one. Without a target, `/rex focus` opens a picker.
+`/rex agents` opens an interactive Agent Radar overlay listing agents reporting their status to Rex (`--all` for every session, `--host` for another host), blocked and failing ones first — navigate with `j`/`k`, toggle blocked-only with `b`, refresh with `r`, peek inline with `p`, or focus with `Enter`/`f` (falls back to text when custom overlays are unavailable). `/rex focus <pane>` jumps to one, or opens a picker without a target.
 
 To see blocked agents without asking, set `ambientRadar` to `"session"` or `"server"`. The status bar then shows other agents that are blocked or failing, and you get one notification per agent that becomes blocked.
 
@@ -131,7 +131,7 @@ A preset is a window of panes described in `.omp/omp-rex.json` in your project:
 }
 ```
 
-`/rex layout dev` opens it and reports when each pane is ready; `/rex layout` alone opens a picker. Presets run commands from your repository, so only you can launch one: the agent can list presets but not start them. The full format is in [docs/LAYOUTS.md](docs/LAYOUTS.md).
+`/rex layout dev` opens it and reports when each pane is ready; `/rex layout` alone opens an interactive preset browser with live ASCII split-tree previews. `/rex layout save <name> [--force]` snapshots the current Rex window's tiled split tree and pane directories into `.omp/omp-rex.json`. Presets run commands from your repository, so only you can launch or save one: the agent can list presets but not start them. The full format is in [docs/LAYOUTS.md](docs/LAYOUTS.md).
 
 ### Resuming sessions
 
@@ -165,7 +165,7 @@ Commands:
 | `/rex doctor` | Check the Rex server, config, terminfo, resume rule, Command Palette actions and `.omp/omp-rex.json`, with a fix for each problem |
 | `/rex setup [--dry-run\|--apply]` | Install or repair the Rex config; `--apply` runs without asking |
 | `/rex panes [--host <host> [--session <session>]]` | Tracked panes and untracked terminals; with `--host`, also works outside Rex |
-| `/rex agents [--all] [--blocked] [--self] [--host <host> [--session <session>]]` | Agent Radar; with `--all` or `--host`, also works outside Rex |
+| `/rex agents [--all] [--blocked] [--self] [--host <host> [--session <session>]]` | Interactive Agent Radar overlay (navigate, filter blocked, refresh, peek, focus; text fallback); with `--all` or `--host`, also works outside Rex |
 | `/rex focus [<pane>\|--all]` | Jump to a pane, or pick one |
 | `/rex peek [<pane>] [--lines N]` | Inspect a pane's trailing output in a scrollable inline overlay (press `r` to refresh, `f` to focus, `q`/`Esc` to close; falls back to bounded notification text when custom overlays are unavailable, or requires a UI channel) |
 | `/rex widget [on\|off\|auto]` | Toggle or set the above-editor live pane widget for the current session |
@@ -174,7 +174,7 @@ Commands:
 | `/rex hosts [--check]` | Configured Rex hosts |
 | `/rex open [<target>] [--url-only]` | Open a pane's port, a URL or a file on your Rex client (opens a picker without a target) |
 | `/rex forward [ls\|close <id>\|close --all\|close --orphaned]` | List or close port forwards |
-| `/rex layout [list\|<preset>]` | Open a layout preset |
+| `/rex layout [list\|save <name> [--force] [--description <text>]\|<preset>]` | Browse presets with split-tree preview, snapshot the current window (`save`), or launch a preset |
 | `/rex rule`, `/rex lua` | Print or write (`--write`) the resume rule alone (`rule`) or with the Command Palette actions (`lua`) |
 
 `/rex` commands report to you only; nothing goes into the conversation. Pane names, preset names and forward IDs tab-complete.

@@ -10,6 +10,8 @@ import {
 	buildUnwatchPickerItems,
 	buildWatchPickerItems,
 	clipCells,
+	createAgentsOverlay,
+	createLayoutOverlay,
 	createPeekOverlay,
 	DEFAULT_PEEK_VIEWPORT_ROWS,
 	displayCellWidth,
@@ -21,6 +23,9 @@ import {
 	renderRexPaneWidget,
 	renderRexRemoteCall,
 	renderRexRemoteResult,
+	type AgentsOverlayResult,
+	type AgentsRefreshResult,
+	type LayoutOverlayResult,
 	type PeekOverlayResult,
 	type PeekRefreshResult,
 	type RexUiHostLike,
@@ -1919,5 +1924,559 @@ describe("createPeekOverlay", () => {
 		});
 		emptySubfieldOverlay.handleInput("\x1b[102::102;129u");
 		expect(emptySubfieldResults).toEqual([{ action: "focus" }]);
+	});
+});
+
+describe("createAgentsOverlay", () => {
+	function makeHost(rows = 24, columns = 100): RexUiHostLike & { renderCount: number; rows: number } {
+		return {
+			renderCount: 0,
+			rows,
+			requestRender() {
+				this.renderCount++;
+			},
+			size() {
+				return { columns, rows: this.rows };
+			},
+		};
+	}
+
+	test("renders empty state, warnings, urgency glyphs, relative ages, multi-session labels, and sanitizes untrusted text", () => {
+		const host = makeHost(24);
+		const emptyOverlay = createAgentsOverlay({
+			title: "Rex \x1b[31magents\n\u202e",
+			initialAgents: [],
+			initialWarnings: ["warn \x1b[33mone\x1b[0m\nline", "warn two"],
+			host,
+			theme: markerTheme,
+			done: () => {},
+		});
+		const emptyLines = emptyOverlay.render(100);
+		expect(stripThemeTags(emptyLines[0]!)).toContain("Rex agents");
+		expect(stripThemeTags(emptyLines[0]!)).toContain("0 agents");
+		expect(emptyLines[1]).toBe("<warning>Warning: warn one line (+1 more)</warning>");
+		expect(emptyLines[2]).toBe("<dim>No active agents found.</dim>");
+		expect(emptyLines[3]).toBe("<dim>j/k ↑/↓ move · Enter/f focus · p peek · b blocked · q/Esc close</dim>");
+
+		const now = Date.parse("2027-01-01T12:05:00.000Z");
+		const singleSessionOverlay = createAgentsOverlay({
+			title: "Agents",
+			initialAgents: [
+				agent(
+					"block:blk001",
+					"blocked",
+					{
+						app: "claude",
+						kind: "permission",
+						title: "Approve \x1b[31medit\x1b[0m\u202e",
+						updatedAt: "2027-01-01T12:03:00.000Z",
+					},
+					{ label: "bad\u0007\nlabel" },
+				),
+				agent("block:err001", "error", { app: "codex", updatedAt: "2027-01-01T12:04:58.000Z" }),
+				agent("block:wrk001", "working", { app: "omp", progress: 42 }),
+				agent("block:idl001", "idle", { app: "zsh" }),
+			],
+			nowMs: () => now,
+			host,
+			theme: markerTheme,
+			done: () => {},
+		});
+		const singleLines = singleSessionOverlay.render(120);
+		expect(stripThemeTags(singleLines[0]!)).toContain("4 agents · 1 blocked · 1 error");
+		expect(singleLines[1]).toBe(
+			"<accent>▸ </accent><warning>! bad label [blk001]</warning><dim> · claude · blocked(permission) · 2m ago: Approve edit</dim>",
+		);
+		expect(singleLines[2]).toBe("<error>  ✗ err001 [err001]</error><dim> · codex · error · just now</dim>");
+		expect(singleLines[3]).toBe("<accent>  ● wrk001 [wrk001]</accent><dim> · omp · working 42%</dim>");
+		expect(singleLines[4]).toBe("<dim>  ○ idl001 [idl001] · zsh · idle</dim>");
+		expect(singleLines[1]).not.toContain("session ");
+
+		const multiSessionOverlay = createAgentsOverlay({
+			title: "Agents",
+			initialAgents: [
+				agent("block:a1", "blocked", { app: "claude" }, { sessionId: "session:s1", sessionLabel: "work\x1b[32m" }),
+				agent("block:a2", "working", { app: "omp" }, { sessionId: "session:s2", sessionLabel: "build" }),
+			],
+			host,
+			done: () => {},
+		});
+		const multiLines = multiSessionOverlay.render(120);
+		expect(multiLines[1]).toContain("session work");
+		expect(multiLines[2]).toContain("session build");
+
+		const evilIdOverlay = createAgentsOverlay({
+			title: "Agents",
+			initialAgents: [agent("\x1b[31m\n\x07", "idle", {}, { label: "\uD800\x1b[32m" })],
+			host,
+			done: () => {},
+		});
+		const evilRow = evilIdOverlay.render(80)[1]!;
+		expect(evilRow).toContain("[pane]");
+		expect(evilRow).not.toMatch(/[\x00-\u001f\u007f-\u009f\u202e\uD800-\uDFFF]/);
+	});
+
+	test("navigates and scrolls cleanly across j/k/arrows/u/d/PgUp/PgDn/g/G", () => {
+		const host = makeHost(10, 100); // computePeekViewportRows(10, 2) = 6 body rows
+		const entries = Array.from({ length: 15 }, (_, i) =>
+			agent(`block:ag${String(i + 1).padStart(2, "0")}`, "working", { app: "omp" }, { label: `agent-${i + 1}` }),
+		);
+		const overlay = createAgentsOverlay({
+			title: "Agents",
+			initialAgents: entries,
+			host,
+			done: () => {},
+		});
+
+		const rows = (): string[] => overlay.render(100).slice(1, -1);
+		expect(rows()).toHaveLength(6);
+		expect(rows()[0]).toStartWith("▸ ● agent-1 ");
+		expect(rows()[5]).toStartWith("  ● agent-6 ");
+
+		overlay.handleInput("j");
+		overlay.handleInput("\x1b[B");
+		overlay.handleInput("\x1bOB");
+		expect(rows()[3]).toStartWith("▸ ● agent-4 ");
+
+		// Scroll down past viewport bottom
+		overlay.handleInput("d"); // +3 -> index 6 (agent-7)
+		expect(rows()[5]).toStartWith("▸ ● agent-7 ");
+		expect(rows()[0]).toStartWith("  ● agent-2 ");
+
+		// Page down with Kitty/VT PgDn and jump to end with G
+		overlay.handleInput("\x1b[6~"); // +3 -> index 9 (agent-10)
+		expect(rows().some((r) => r.startsWith("▸ ● agent-10 "))).toBe(true);
+		overlay.handleInput("G");
+		expect(rows()[5]).toStartWith("▸ ● agent-15 ");
+		expect(rows()[0]).toStartWith("  ● agent-10 ");
+
+		// Page up and jump to top with g
+		overlay.handleInput("u");
+		overlay.handleInput("\x1b[5~");
+		overlay.handleInput("k");
+		overlay.handleInput("\x1b[A");
+		overlay.handleInput("\x1bOA");
+		overlay.handleInput("g");
+		expect(rows()[0]).toStartWith("▸ ● agent-1 ");
+	});
+
+	test("toggles blocked-only filter with b, handles empty filtered selection, and supports focus/peek/close", () => {
+		const host = makeHost(20, 100);
+		const aWork = agent("block:w1", "working", { app: "omp" }, { label: "worker" });
+		const aBlock = agent("block:b1", "blocked", { app: "claude" }, { label: "blocked-one" });
+		const results: AgentsOverlayResult[] = [];
+
+		const overlay = createAgentsOverlay({
+			title: "Agents",
+			initialAgents: [aWork, aBlock],
+			host,
+			done: (r) => results.push(r),
+		});
+
+		// Select blocked agent, toggle b -> preserves blocked agent selection
+		overlay.handleInput("j");
+		expect(overlay.render(100)[2]).toStartWith("▸ ! blocked-one");
+		overlay.handleInput("b");
+		const filteredLines = overlay.render(100);
+		expect(filteredLines[0]).toContain("[blocked only]");
+		expect(filteredLines).toHaveLength(3);
+		expect(filteredLines[1]).toStartWith("▸ ! blocked-one");
+
+		// Toggle b back -> still selects blocked-one
+		overlay.handleInput("b");
+		expect(overlay.render(100)[0]).not.toContain("[blocked only]");
+		expect(overlay.render(100)[2]).toStartWith("▸ ! blocked-one");
+
+		// Start with initialFilterBlocked when none are blocked -> Enter/f/p are no-ops
+		const emptyFilterResults: AgentsOverlayResult[] = [];
+		const emptyFilterOverlay = createAgentsOverlay({
+			title: "Agents",
+			initialAgents: [aWork],
+			initialFilterBlocked: true,
+			host,
+			done: (r) => emptyFilterResults.push(r),
+		});
+		expect(emptyFilterOverlay.render(100)[1]).toBe("No blocked agents (press b to show all).");
+		emptyFilterOverlay.handleInput("\r");
+		emptyFilterOverlay.handleInput("f");
+		emptyFilterOverlay.handleInput("p");
+		expect(emptyFilterResults).toEqual([]);
+		emptyFilterOverlay.handleInput("b");
+		emptyFilterOverlay.handleInput("p");
+		expect(emptyFilterResults).toEqual([{ action: "peek", agent: aWork }]);
+
+		// Enter / f / p / q / Esc / Ctrl+C outcomes
+		overlay.handleInput("g");
+		overlay.handleInput("\r");
+		expect(results).toEqual([{ action: "focus", agent: aWork }]);
+
+		for (const [key, expected] of [
+			["\n", { action: "focus", agent: aWork }],
+			["\x1b[13u", { action: "focus", agent: aWork }],
+			["f", { action: "focus", agent: aWork }],
+			["p", { action: "peek", agent: aWork }],
+			["q", { action: "close" }],
+			["\x1b", { action: "close" }],
+			["\x03", { action: "close" }],
+		] as const) {
+			const out: AgentsOverlayResult[] = [];
+			const ov = createAgentsOverlay({
+				title: "Agents",
+				initialAgents: [aWork],
+				host: makeHost(),
+				done: (r) => out.push(r),
+			});
+			ov.handleInput(key);
+			expect(out).toEqual([expected]);
+		}
+	});
+
+	test("runs single-flight refresh preserving selection by (blockId, sessionId) and handles errors", async () => {
+		const host = makeHost(20, 100);
+		const a1 = agent("block:dup1", "working", { app: "omp" }, { sessionId: "session:s1", label: "one" });
+		const a2 = agent("block:dup1", "blocked", { app: "claude" }, { sessionId: "session:s2", label: "two" });
+		let calls = 0;
+		let resolveNext: ((res: AgentsRefreshResult) => void) | undefined;
+
+		const overlay = createAgentsOverlay({
+			title: "Agents",
+			initialAgents: [a1, a2],
+			onRefresh: () => {
+				calls++;
+				return new Promise((resolve) => {
+					resolveNext = resolve;
+				});
+			},
+			host,
+			theme: markerTheme,
+			done: () => {},
+		});
+
+		// Select second agent (same blockId, different sessionId)
+		overlay.handleInput("j");
+		expect(stripThemeTags(overlay.render(100)[2]!)).toContain("two");
+
+		// Single-flight guard
+		overlay.handleInput("r");
+		overlay.handleInput("r");
+		expect(calls).toBe(1);
+		expect(stripThemeTags(overlay.render(100)[0]!)).toContain("refreshing…");
+
+		// Reordered list keeps (blockId, sessionId) selection on "two"
+		const a2Updated = { ...a2, label: "two-reordered" };
+		resolveNext!({ ok: true, agents: [a2Updated, a1], warnings: ["scan partial"] });
+		await Promise.resolve();
+		await Promise.resolve();
+		const afterOk = overlay.render(100);
+		expect(stripThemeTags(afterOk[0]!)).not.toContain("refreshing…");
+		expect(afterOk[1]).toBe("<warning>Warning: scan partial</warning>");
+		expect(stripThemeTags(afterOk[2]!)).toStartWith("▸ ! two-reordered");
+
+		// Failed refresh renders sanitized error banner; subsequent ok clears it
+		overlay.handleInput("r");
+		resolveNext!({ ok: false, error: "daemon \x1b[31mdown\x1b[0m\nnow" });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(overlay.render(100)[1]).toBe("<error>daemon down now</error>");
+
+		overlay.handleInput("r");
+		resolveNext!({ ok: true, agents: [a1] });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(stripThemeTags(overlay.render(100)[1]!)).toStartWith("▸ ● one");
+
+		// Rejected promise also turns into sanitized error banner
+		const rejectOverlay = createAgentsOverlay({
+			title: "Agents",
+			initialAgents: [a1],
+			onRefresh: async () => {
+				throw new Error("boom\u0007\u202e!");
+			},
+			host: makeHost(),
+			theme: markerTheme,
+			done: () => {},
+		});
+		rejectOverlay.handleInput("r");
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(rejectOverlay.render(100)[1]).toBe("<error>boom !</error>");
+	});
+
+	test("handles Kitty CSI-u lock bits, bracketed paste rejection, CJK clipping, short terminals, and dispose", async () => {
+		const lockHost = makeHost(16, 40);
+		const a1 = agent("block:a1", "blocked", { app: "claude" }, { label: "中文代理名称" });
+		const a2 = agent("block:a2", "working", { app: "omp" }, { label: "worker-2" });
+		const results: AgentsOverlayResult[] = [];
+
+		const ansiTheme: RexUiTheme = { fg: (_c, t) => `\x1b[36m${t}\x1b[0m` };
+		const stripAnsi = (s: string): string => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+		const overlay = createAgentsOverlay({
+			title: "中文雷达",
+			initialAgents: [a1, a2],
+			host: lockHost,
+			theme: ansiTheme,
+			done: (r) => results.push(r),
+		});
+
+		for (const width of [1, 10, 25, 40]) {
+			for (const line of overlay.render(width)) {
+				expect(displayCellWidth(stripAnsi(line))).toBeLessThanOrEqual(width);
+			}
+		}
+
+		// Bracketed paste, release events, and modified chords are rejected
+		overlay.handleInput("\x1b[200~fqpb\x1b[201~");
+		overlay.handleInput("\x1b[112;1:3u");
+		overlay.handleInput("\x1b[13;5u");
+		overlay.handleInput("\x1b[98;5u");
+		expect(results).toEqual([]);
+
+		// Lock-bit masked Kitty CSI-u with empty shifted-key subfield works for p, b, Enter
+		overlay.handleInput("\x1b[98::98;129u"); // b + NumLock
+		expect(stripAnsi(overlay.render(40)[0]!)).toContain("[blocked only]");
+		overlay.handleInput("\x1b[112::112;193u"); // p + CapsLock+NumLock
+		expect(results).toEqual([{ action: "peek", agent: a1 }]);
+
+		// Ultra-short 1-3 row terminals never exceed hostRows (even with warning/error)
+		for (const rows of [1, 2, 3]) {
+			const tinyHost = makeHost(rows, 50);
+			const tiny = createAgentsOverlay({
+				title: "Agents",
+				initialAgents: [a1, a2],
+				initialWarnings: ["short warning"],
+				host: tinyHost,
+				done: () => {},
+			});
+			expect(tiny.render(50).length).toBeLessThanOrEqual(rows);
+			const tinyNoWarn = createAgentsOverlay({
+				title: "Agents",
+				initialAgents: [a1, a2],
+				host: tinyHost,
+				done: () => {},
+			});
+			expect(tinyNoWarn.render(50).length).toBeLessThanOrEqual(rows);
+		}
+
+		// dispose() aborts in-flight refresh and suppresses late callbacks
+		const disposeHost = makeHost();
+		const disposeResults: AgentsOverlayResult[] = [];
+		let aborted = false;
+		let rejectRefresh: ((err: unknown) => void) | undefined;
+		const disposable = createAgentsOverlay({
+			title: "Agents",
+			initialAgents: [a1],
+			onRefresh: (signal) => {
+				signal.addEventListener("abort", () => {
+					aborted = true;
+				});
+				return new Promise((_, reject) => {
+					rejectRefresh = reject;
+				});
+			},
+			host: disposeHost,
+			done: (r) => disposeResults.push(r),
+		});
+		disposable.handleInput("r");
+		const rendersBefore = disposeHost.renderCount;
+		disposable.dispose();
+		disposable.dispose(); // idempotent
+		expect(aborted).toBe(true);
+		rejectRefresh!(new Error("aborted"));
+		await Promise.resolve();
+		await Promise.resolve();
+		disposable.handleInput("f");
+		expect(disposeHost.renderCount).toBe(rendersBefore);
+		expect(disposeResults).toEqual([]);
+	});
+});
+
+describe("createLayoutOverlay", () => {
+	function makeHost(rows = 24, columns = 80): RexUiHostLike & { renderCount: number; rows: number } {
+		return {
+			renderCount: 0,
+			rows,
+			requestRender() {
+				this.renderCount++;
+			},
+			size() {
+				return { columns, rows: this.rows };
+			},
+		};
+	}
+
+	function makePreset(name: string, overrides: Partial<LayoutPreset> = {}): LayoutPreset {
+		return {
+			name,
+			focus: true,
+			layout: {
+				kind: "pane",
+				pane: { label: "main", cwd: "/work", shell: "login", keepOpen: true, wakeOnFail: false },
+			},
+			paneCount: 2,
+			paneLabels: ["api", "web"],
+			readyCount: 1,
+			...overrides,
+		};
+	}
+
+	test("handles empty preset list cleanly", () => {
+		const host = makeHost();
+		const results: LayoutOverlayResult[] = [];
+		const overlay = createLayoutOverlay({
+			presets: [],
+			renderPreview: () => [],
+			host,
+			theme: markerTheme,
+			done: (r) => results.push(r),
+		});
+		const lines = overlay.render(80);
+		expect(stripThemeTags(lines[0]!)).toContain("Rex layouts (0)");
+		expect(stripThemeTags(lines[0]!)).toContain("empty");
+		expect(lines[1]).toBe("<dim>No layout presets found.</dim>");
+		expect(lines[2]).toBe("<dim>j/k ↑/↓ select · Enter/l launch · q/Esc cancel</dim>");
+
+		overlay.handleInput("\r");
+		overlay.handleInput("l");
+		expect(results).toEqual([]);
+		overlay.handleInput("q");
+		expect(results).toEqual([{ action: "cancel" }]);
+	});
+
+	test("renders preset list, divider, live preview, scrolls presets, and clips tall previews vertically", () => {
+		const host = makeHost(12, 90);
+		const presets = Array.from({ length: 8 }, (_, i) =>
+			makePreset(`preset-${i + 1}`, {
+				description: `desc ${i + 1}`,
+				paneCount: i + 1,
+				readyCount: i % 2,
+			}),
+		);
+		const overlay = createLayoutOverlay({
+			presets,
+			renderPreview: (p) => Array.from({ length: 10 }, (_, i) => `${p.name} tree line ${i + 1}`),
+			host,
+			theme: markerTheme,
+			done: () => {},
+		});
+
+		const initial = overlay.render(90);
+		expect(initial.length).toBeLessThanOrEqual(12);
+		expect(stripThemeTags(initial[0]!)).toContain("Rex layouts (8)");
+		expect(stripThemeTags(initial[0]!)).toContain("1/8");
+		expect(stripThemeTags(initial[1]!)).toBe("▸ preset-1 (1 pane, 0 ready) — desc 1");
+		expect(initial.some((l) => stripThemeTags(l).includes("preset-1 tree line 1"))).toBe(true);
+		expect(initial.some((l) => stripThemeTags(l).startsWith("… +") && stripThemeTags(l).includes("more lines"))).toBe(
+			true,
+		);
+
+		// Navigate with j / arrows / d / G / g and verify preview switches immediately
+		overlay.handleInput("j");
+		const afterJ = overlay.render(90);
+		expect(stripThemeTags(afterJ[0]!)).toContain("2/8");
+		expect(afterJ.some((l) => stripThemeTags(l).includes("preset-2 tree line 1"))).toBe(true);
+
+		overlay.handleInput("G");
+		const atBottom = overlay.render(90);
+		expect(stripThemeTags(atBottom[0]!)).toContain("8/8");
+		expect(atBottom.some((l) => stripThemeTags(l).startsWith("▸ preset-8 "))).toBe(true);
+		expect(atBottom.some((l) => stripThemeTags(l).includes("preset-8 tree line 1"))).toBe(true);
+
+		overlay.handleInput("u");
+		overlay.handleInput("g");
+		const backTop = overlay.render(90);
+		expect(stripThemeTags(backTop[0]!)).toContain("1/8");
+		expect(backTop.some((l) => stripThemeTags(l).includes("preset-1 tree line 1"))).toBe(true);
+	});
+
+	test("supports launch (Enter/l), cancel (q/Esc/Ctrl+C), Kitty CSI-u, CJK/control sanitization, short terminals, and dispose", () => {
+		const presets = [
+			makePreset("dev\x1b[31m\n", { description: "d\u202ee\u0007sc" }),
+			makePreset("中文布局", { description: "中文描述" }),
+		];
+
+		for (const [key, expected] of [
+			["\r", { action: "launch", presetName: "dev\x1b[31m\n" }],
+			["\n", { action: "launch", presetName: "dev\x1b[31m\n" }],
+			["\x1b[13u", { action: "launch", presetName: "dev\x1b[31m\n" }],
+			["l", { action: "launch", presetName: "dev\x1b[31m\n" }],
+			["\x1b[108::108;129u", { action: "launch", presetName: "dev\x1b[31m\n" }],
+			["q", { action: "cancel" }],
+			["\x1b", { action: "cancel" }],
+			["\x03", { action: "cancel" }],
+			["\x1b[27u", { action: "cancel" }],
+			["\x1b[99;5u", { action: "cancel" }],
+		] as const) {
+			const results: LayoutOverlayResult[] = [];
+			const ov = createLayoutOverlay({
+				presets,
+				renderPreview: () => ["└─ api\x1b[32m\u0007\u202e\uD800"],
+				host: makeHost(),
+				done: (r) => results.push(r),
+			});
+			ov.handleInput(key);
+			expect(results).toEqual([expected]);
+		}
+
+		// Sanitization and CJK width clipping
+		const ansiTheme: RexUiTheme = { fg: (_c, t) => `\x1b[36m${t}\x1b[0m` };
+		const stripAnsi = (s: string): string => s.replace(/\x1b\[[0-9;]*m/g, "");
+		const sanOverlay = createLayoutOverlay({
+			title: "布局\x1b[31m\uD800",
+			presets,
+			renderPreview: () => ["├─ 中文预览\x1b[33m\u202e\u0007\uD800"],
+			host: makeHost(20, 30),
+			theme: ansiTheme,
+			done: () => {},
+		});
+		for (const width of [1, 12, 30]) {
+			for (const line of sanOverlay.render(width)) {
+				const plain = stripAnsi(line);
+				expect(displayCellWidth(plain)).toBeLessThanOrEqual(width);
+				expect(plain).not.toMatch(/[\x00-\u001f\u007f-\u009f\u202e\uD800-\uDFFF]/);
+			}
+		}
+
+		// Rejects bracketed paste, Kitty release, and modified chords
+		const guardResults: LayoutOverlayResult[] = [];
+		const guardHost = makeHost();
+		const guardOverlay = createLayoutOverlay({
+			presets,
+			renderPreview: () => ["└─ api"],
+			host: guardHost,
+			done: (r) => guardResults.push(r),
+		});
+		guardOverlay.handleInput("\x1b[200~lq\x1b[201~");
+		guardOverlay.handleInput("\x1b[108;1:3u");
+		guardOverlay.handleInput("\x1b[13;5u");
+		expect(guardResults).toEqual([]);
+
+		// Ultra-short 1-3 row terminals never exceed hostRows
+		for (const rows of [1, 2, 3]) {
+			const tiny = createLayoutOverlay({
+				presets,
+				renderPreview: () => ["line 1", "line 2", "line 3"],
+				host: makeHost(rows, 60),
+				done: () => {},
+			});
+			expect(tiny.render(60).length).toBeLessThanOrEqual(rows);
+		}
+
+		// dispose() is idempotent and suppresses subsequent handleInput/done
+		const disposeResults: LayoutOverlayResult[] = [];
+		const disposeHost = makeHost();
+		const disposable = createLayoutOverlay({
+			presets,
+			renderPreview: () => ["└─ api"],
+			host: disposeHost,
+			done: (r) => disposeResults.push(r),
+		});
+		disposable.dispose();
+		disposable.dispose();
+		const rendersBefore = disposeHost.renderCount;
+		disposable.handleInput("j");
+		disposable.handleInput("l");
+		expect(disposeHost.renderCount).toBe(rendersBefore);
+		expect(disposeResults).toEqual([]);
 	});
 });

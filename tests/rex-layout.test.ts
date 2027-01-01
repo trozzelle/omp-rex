@@ -8,24 +8,33 @@ import { PATTERN_POLL_MS, PORT_FALLBACK_POLL_MS, type PaneWaitTimers } from "../
 import type { BlockEventListener, BlockStreamEvent, ReleaseBlockSuppression } from "../src/pane-watcher.ts";
 import {
 	compilePresetLayout,
+	formatLayoutTreePreview,
 	formatPresetsList,
 	isValidLayoutDirection,
 	isValidLayoutOp,
 	isValidLayoutSide,
 	launchLayoutPreset,
 	loadProjectPresets,
+	MAX_LAYOUT_PRESETS,
 	parseProjectPresets,
 	resolveProjectPresetsPath,
+	saveProjectPreset,
+	snapshotWindowToLayoutPreset,
 	type LaunchLayoutPresetDeps,
 	type LaunchLayoutPresetResult,
 	type LayoutPreset,
 	type LayoutPresetPaneSpec,
+	type SerializedLayoutPreset,
 } from "../src/rex-layout.ts";
-import type {
-	RexBlockProcessResult,
-	RexCreateWindowLayoutResult,
-	RexLayoutNode,
-	RexListeningPort,
+import {
+	REX_TERMINAL_CREATOR,
+	type RexBlockInfo,
+	type RexBlockProcessResult,
+	type RexCreateWindowLayoutResult,
+	type RexLayoutNode,
+	type RexListeningPort,
+	type RexSessionWindowLayoutNode,
+	type RexSessionWindowView,
 } from "../src/rex.ts";
 import { flushAsync } from "./helpers.ts";
 
@@ -394,12 +403,16 @@ describe("parseProjectPresets: rejected files", () => {
 			"list",
 			"LIST",
 			"List",
+			"save",
+			"SAVE",
+			"Save",
 		];
 		for (const name of names) {
 			expectRejection(fileWith({ [name]: { layout: paneNode("a") } }));
 		}
 		expectRejection(fileWith({ "-dash": { layout: paneNode("a") } }), "-dash");
 		expectRejection(fileWith({ list: { layout: paneNode("a") } }), "list");
+		expectRejection(fileWith({ save: { layout: paneNode("a") } }), "save");
 	});
 
 	test("never echoes control characters from the file into the error", () => {
@@ -1685,5 +1698,579 @@ describe("launchLayoutPreset", () => {
 			expect(line("b2")).toContain("timed_out");
 			expect(line("b3")).toContain("exited");
 		});
+	});
+});
+
+describe("formatLayoutTreePreview", () => {
+	test("renders a single pane without tree connectors", () => {
+		const [preset] = parsedPresets(
+			fileWith({
+				single: {
+					layout: paneNode("shell", {
+						command: ["bun", "run", "dev"],
+						cwd: "apps/web",
+						ready: { port: 3000 },
+						wakeOnFail: true,
+					}),
+				},
+			}),
+		);
+		expect(formatLayoutTreePreview(preset!.layout, PROJECT)).toEqual([
+			"shell  [bun run dev]  (apps/web)  ready :3000  wake",
+		]);
+	});
+
+	test("omits cwd when identical to projectCwd or when projectCwd is omitted", () => {
+		const [preset] = parsedPresets(
+			fileWith({
+				single: { layout: paneNode("api", { cwd: "services/api" }) },
+			}),
+		);
+		expect(formatLayoutTreePreview(preset!.layout)).toEqual(["api"]);
+
+		const [sameCwd] = parsedPresets(fileWith({ same: { layout: paneNode("api") } }));
+		expect(formatLayoutTreePreview(sameCwd!.layout, PROJECT)).toEqual(["api"]);
+	});
+
+	test("renders nested splits with rounded percentages, tree connectors, and sanitized pane badges", () => {
+		const [preset] = parsedPresets(
+			fileWith({
+				dev: {
+					layout: splitNode(
+						paneNode("api", { command: ["bun", "run", "api"], cwd: "services/api", ready: { port: 3000 } }),
+						splitNode(
+							paneNode("web", {
+								command: ["bun", "run", "web"],
+								wakeOnFail: true,
+								ready: { pattern: "ready in", ignoreCase: true },
+							}),
+							paneNode("logs", { cwd: "/var/log" }),
+							{ direction: "vertical", ratio: 0.333 },
+						),
+					),
+				},
+			}),
+		);
+
+		expect(formatLayoutTreePreview(preset!.layout, PROJECT)).toEqual([
+			"split horizontal (50% / 50%)",
+			"├─ api  [bun run api]  (services/api)  ready :3000",
+			"└─ split vertical (33% / 67%)",
+			"   ├─ web  [bun run web]  ready /ready in/i  wake",
+			"   └─ logs  (/var/log)",
+		]);
+	});
+
+	test("sanitizes ANSI and control characters from untrusted pane fields", () => {
+		const lines = formatLayoutTreePreview(
+			{
+				kind: "pane",
+				pane: {
+					label: "api\u001b[31m\n\t1",
+					command: ["bun", "\u001b[32mdev\n"],
+					cwd: "/work/app/sub\u0007dir",
+					shell: "login",
+					keepOpen: true,
+					wakeOnFail: false,
+					ready: { kind: "pattern", pattern: "ok\u001b[0m", ignoreCase: false, timeoutSeconds: 60 },
+				},
+			},
+			PROJECT,
+		);
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+		expect(lines[0]).toContain("api 1");
+		expect(lines[0]).toContain("[bun dev]");
+		expect(lines[0]).toContain("(sub dir)");
+		expect(lines[0]).toContain("ready /ok/");
+	});
+});
+
+describe("snapshotWindowToLayoutPreset", () => {
+	function terminalBlock(blockId: string, label: string): RexBlockInfo {
+		return {
+			blockId,
+			label,
+			creatorName: REX_TERMINAL_CREATOR,
+			flavor: `${REX_TERMINAL_CREATOR}.shell`,
+			placement: "tiled",
+			windowId: "win:1",
+		};
+	}
+
+	function otherBlock(blockId: string, label: string): RexBlockInfo {
+		return {
+			blockId,
+			label,
+			creatorName: "com.superlogical.browser",
+			flavor: "com.superlogical.browser.page",
+			placement: "tiled",
+			windowId: "win:1",
+		};
+	}
+
+	function makeWindowView(overrides: Partial<RexSessionWindowView> = {}): RexSessionWindowView {
+		return {
+			windowId: "win:1",
+			label: "Dev Stack",
+			tiledLayout: { kind: "block", blockId: "block:1" },
+			blocks: [terminalBlock("block:1", "shell")],
+			...overrides,
+		};
+	}
+
+	test("snapshots splits, clamps and rounds ratios, normalizes portable cwds, and never includes command", () => {
+		const view = makeWindowView({
+			label: "  Dev\u001b[31m Stack  ",
+			tiledLayout: {
+				kind: "split",
+				direction: "horizontal",
+				ratio: 0.3333,
+				before: { kind: "block", blockId: "block:1" },
+				after: {
+					kind: "split",
+					direction: "vertical",
+					ratio: 0.99,
+					before: { kind: "block", blockId: "block:2" },
+					after: {
+						kind: "split",
+						direction: "horizontal",
+						ratio: 0.02,
+						before: { kind: "block", blockId: "block:3" },
+						after: { kind: "block", blockId: "block:4" },
+					},
+				},
+			},
+			blocks: [
+				terminalBlock("block:1", "api"),
+				terminalBlock("block:2", "web"),
+				terminalBlock("block:3", "logs"),
+				terminalBlock("block:4", "badcwd"),
+			],
+		});
+		const cwds = new Map<string, string>([
+			["block:1", `${PROJECT}/`],
+			["block:2", `${PROJECT}/services/web`],
+			["block:3", "/var/log"],
+			["block:4", "/tmp/bad\u0007cwd"],
+		]);
+
+		const res = snapshotWindowToLayoutPreset(view, {
+			projectCwd: `${PROJECT}/`,
+			description: "  My\nstack  ",
+			cwdsByBlockId: cwds,
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.paneCount).toBe(4);
+		expect(res.warnings).toEqual([]);
+		expect(res.preset).toStrictEqual({
+			description: "My stack",
+			windowLabel: "Dev Stack",
+			layout: {
+				split: {
+					direction: "horizontal",
+					ratio: 0.33,
+					before: { pane: { label: "api" } },
+					after: {
+						split: {
+							direction: "vertical",
+							ratio: 0.9,
+							before: { pane: { label: "web", cwd: "services/web" } },
+							after: {
+								split: {
+									direction: "horizontal",
+									ratio: 0.1,
+									before: { pane: { label: "logs", cwd: "/var/log" } },
+									after: { pane: { label: "badcwd" } },
+								},
+							},
+						},
+					},
+				},
+			},
+		});
+		expect(JSON.stringify(res.preset)).not.toContain('"command"');
+		expect(res.parsed.paneLabels).toEqual(["api", "web", "logs", "badcwd"]);
+	});
+
+	test("omits auto-generated Window <hex> labels and empty labels", () => {
+		for (const label of ["", "   ", "Window a1b2c3", "window DEADBEEF12"]) {
+			const res = snapshotWindowToLayoutPreset(makeWindowView({ label }), { projectCwd: PROJECT });
+			expect(res.ok).toBe(true);
+			if (!res.ok) return;
+			expect("windowLabel" in res.preset).toBe(false);
+		}
+		const custom = snapshotWindowToLayoutPreset(makeWindowView({ label: "Window 12" }), { projectCwd: PROJECT });
+		expect(custom.ok).toBe(true);
+		if (custom.ok) expect(custom.preset.windowLabel).toBe("Window 12");
+	});
+
+	test("prunes non-terminal and missing-metadata blocks, collapsing splits and recording warnings", () => {
+		const view = makeWindowView({
+			tiledLayout: {
+				kind: "split",
+				direction: "horizontal",
+				ratio: 0.5,
+				before: { kind: "block", blockId: "block:browser" },
+				after: {
+					kind: "split",
+					direction: "vertical",
+					ratio: 0.4,
+					before: { kind: "block", blockId: "block:term" },
+					after: { kind: "block", blockId: "block:missing" },
+				},
+			},
+			blocks: [otherBlock("block:browser", "docs"), terminalBlock("block:term", "api")],
+		});
+		const res = snapshotWindowToLayoutPreset(view, { projectCwd: PROJECT });
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.paneCount).toBe(1);
+		expect(res.warnings).toEqual(["Skipped 2 non-terminal blocks."]);
+		expect(res.preset).toStrictEqual({
+			windowLabel: "Dev Stack",
+			layout: { pane: { label: "api" } },
+		});
+	});
+
+	test("returns an error when tiledLayout is missing or no terminal blocks remain", () => {
+		const noTiled = snapshotWindowToLayoutPreset(makeWindowView({ tiledLayout: undefined }), {
+			projectCwd: PROJECT,
+		});
+		expect(noTiled.ok).toBe(false);
+
+		const onlyBrowser = snapshotWindowToLayoutPreset(
+			makeWindowView({
+				tiledLayout: { kind: "block", blockId: "block:browser" },
+				blocks: [otherBlock("block:browser", "docs")],
+			}),
+			{ projectCwd: PROJECT },
+		);
+		expect(onlyBrowser.ok).toBe(false);
+		if (!onlyBrowser.ok) expect(onlyBrowser.error).toContain("1 non-terminal block");
+	});
+
+	test("sanitizes empty labels to pane and deduplicates duplicate labels case-insensitively", () => {
+		const view = makeWindowView({
+			tiledLayout: {
+				kind: "split",
+				direction: "horizontal",
+				ratio: 0.5,
+				before: {
+					kind: "split",
+					direction: "vertical",
+					ratio: 0.5,
+					before: { kind: "block", blockId: "b1" },
+					after: { kind: "block", blockId: "b2" },
+				},
+				after: {
+					kind: "split",
+					direction: "vertical",
+					ratio: 0.5,
+					before: { kind: "block", blockId: "b3" },
+					after: { kind: "block", blockId: "b4" },
+				},
+			},
+			blocks: [
+				terminalBlock("b1", "   \u001b[31m  "),
+				terminalBlock("b2", "pane"),
+				terminalBlock("b3", "API"),
+				terminalBlock("b4", "api"),
+			],
+		});
+		const res = snapshotWindowToLayoutPreset(view, { projectCwd: PROJECT });
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.parsed.paneLabels).toEqual(["pane", "pane-2", "API", "api-2"]);
+	});
+
+	test("enforces MAX_PRESET_PANES (16) and MAX_LAYOUT_DEPTH (8)", () => {
+		function makeBalancedWindowTree(count: number, offset = 0): {
+			node: RexSessionWindowLayoutNode;
+			blocks: RexBlockInfo[];
+		} {
+			if (count === 1) {
+				const id = `b${offset + 1}`;
+				return { node: { kind: "block", blockId: id }, blocks: [terminalBlock(id, id)] };
+			}
+			const half = Math.ceil(count / 2);
+			const left = makeBalancedWindowTree(half, offset);
+			const right = makeBalancedWindowTree(count - half, offset + half);
+			return {
+				node: { kind: "split", direction: "horizontal", ratio: 0.5, before: left.node, after: right.node },
+				blocks: [...left.blocks, ...right.blocks],
+			};
+		}
+
+		function makeChainWindowTree(depth: number): {
+			node: RexSessionWindowLayoutNode;
+			blocks: RexBlockInfo[];
+		} {
+			if (depth === 1) {
+				return { node: { kind: "block", blockId: "leaf" }, blocks: [terminalBlock("leaf", "leaf")] };
+			}
+			const rest = makeChainWindowTree(depth - 1);
+			const id = `n${depth}`;
+			return {
+				node: {
+					kind: "split",
+					direction: "horizontal",
+					ratio: 0.5,
+					before: { kind: "block", blockId: id },
+					after: rest.node,
+				},
+				blocks: [terminalBlock(id, id), ...rest.blocks],
+			};
+		}
+
+		const ok16 = makeBalancedWindowTree(16);
+		expect(
+			snapshotWindowToLayoutPreset(makeWindowView({ tiledLayout: ok16.node, blocks: ok16.blocks }), {
+				projectCwd: PROJECT,
+			}).ok,
+		).toBe(true);
+
+		const fail17 = makeBalancedWindowTree(17);
+		const res17 = snapshotWindowToLayoutPreset(makeWindowView({ tiledLayout: fail17.node, blocks: fail17.blocks }), {
+			projectCwd: PROJECT,
+		});
+		expect(res17.ok).toBe(false);
+		if (!res17.ok) expect(res17.error).toContain("16");
+
+		const okDepth8 = makeChainWindowTree(8);
+		expect(
+			snapshotWindowToLayoutPreset(makeWindowView({ tiledLayout: okDepth8.node, blocks: okDepth8.blocks }), {
+				projectCwd: PROJECT,
+			}).ok,
+		).toBe(true);
+
+		const failDepth9 = makeChainWindowTree(9);
+		const resDepth9 = snapshotWindowToLayoutPreset(
+			makeWindowView({ tiledLayout: failDepth9.node, blocks: failDepth9.blocks }),
+			{ projectCwd: PROJECT },
+		);
+		expect(resDepth9.ok).toBe(false);
+		if (!resDepth9.ok) expect(resDepth9.error).toContain("8");
+	});
+});
+
+describe("saveProjectPreset", () => {
+	const tmpDirs: string[] = [];
+	afterEach(() => {
+		while (tmpDirs.length > 0) fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+	});
+
+	function mkProject(): string {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-save-"));
+		tmpDirs.push(dir);
+		return dir;
+	}
+
+	const basicPreset: SerializedLayoutPreset = {
+		description: "Saved layout",
+		layout: {
+			split: {
+				direction: "horizontal",
+				ratio: 0.5,
+				before: { pane: { label: "api", cwd: "services/api" } },
+				after: { pane: { label: "web" } },
+			},
+		},
+	};
+
+	test("creates .omp and omp-rex.json when missing and round-trips through loadProjectPresets", () => {
+		const dir = mkProject();
+		const res = saveProjectPreset(dir, "dev", basicPreset);
+		expect(res).toStrictEqual({
+			ok: true,
+			path: resolveProjectPresetsPath(dir),
+			overwritten: false,
+			presetCount: 1,
+		});
+		const loaded = loadProjectPresets(dir);
+		expect(loaded.ok).toBe(true);
+		if (!loaded.ok) return;
+		expect(loaded.presets).toHaveLength(1);
+		expect(loaded.presets[0]!.name).toBe("dev");
+		expect(loaded.presets[0]!.paneLabels).toEqual(["api", "web"]);
+	});
+
+	test("preserves existing sibling presets verbatim including commands and ready checks", () => {
+		const dir = mkProject();
+		const file = resolveProjectPresetsPath(dir);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		const existingPreset = {
+			description: "Hand-crafted",
+			focus: true,
+			layout: {
+				pane: {
+					label: "server",
+					command: ["bun", "run", "server"],
+					cwd: "apps/server",
+					shell: "interactive",
+					keepOpen: false,
+					wakeOnFail: true,
+					ready: { port: 8080, timeoutSeconds: 45 },
+				},
+			},
+		};
+		fs.writeFileSync(file, JSON.stringify({ version: 1, presets: { existing: existingPreset } }, null, 2));
+
+		const res = saveProjectPreset(dir, "snap", basicPreset);
+		expect(res).toStrictEqual({ ok: true, path: file, overwritten: false, presetCount: 2 });
+
+		const raw = JSON.parse(fs.readFileSync(file, "utf8")) as { version: number; presets: Record<string, unknown> };
+		expect(raw.version).toBe(1);
+		expect(raw.presets.existing).toStrictEqual(existingPreset);
+		expect(raw.presets.snap).toStrictEqual(basicPreset);
+	});
+
+	test("refuses overwrite without force and allows overwrite with force: true", () => {
+		const dir = mkProject();
+		expect(saveProjectPreset(dir, "dev", basicPreset).ok).toBe(true);
+
+		const updated: SerializedLayoutPreset = { layout: { pane: { label: "solo" } } };
+		const refused = saveProjectPreset(dir, "dev", updated);
+		expect(refused.ok).toBe(false);
+		if (!refused.ok) expect(refused.error).toContain("--force");
+
+		const loadedBefore = loadProjectPresets(dir);
+		expect(loadedBefore.ok && loadedBefore.presets[0]!.paneLabels).toEqual(["api", "web"]);
+
+		const forced = saveProjectPreset(dir, "dev", updated, { force: true });
+		expect(forced).toStrictEqual({
+			ok: true,
+			path: resolveProjectPresetsPath(dir),
+			overwritten: true,
+			presetCount: 1,
+		});
+		const loadedAfter = loadProjectPresets(dir);
+		expect(loadedAfter.ok && loadedAfter.presets[0]!.paneLabels).toEqual(["solo"]);
+	});
+
+	test("rejects reserved and invalid preset names without creating files", () => {
+		const dir = mkProject();
+		for (const badName of ["save", "SAVE", "list", "-flag", "bad name", ""]) {
+			const res = saveProjectPreset(dir, badName, basicPreset);
+			expect(res.ok).toBe(false);
+		}
+		expect(fs.existsSync(resolveProjectPresetsPath(dir))).toBe(false);
+	});
+
+	test("refuses symlinked .omp directory, non-directory .omp, and symlinked omp-rex.json", () => {
+		const dir1 = mkProject();
+		const elsewhere = mkProject();
+		fs.mkdirSync(path.join(elsewhere, ".omp"), { recursive: true });
+		fs.symlinkSync(path.join(elsewhere, ".omp"), path.join(dir1, ".omp"));
+		expect(saveProjectPreset(dir1, "dev", basicPreset).ok).toBe(false);
+
+		const dir2 = mkProject();
+		fs.writeFileSync(path.join(dir2, ".omp"), "file");
+		expect(saveProjectPreset(dir2, "dev", basicPreset).ok).toBe(false);
+
+		const dir3 = mkProject();
+		const file3 = resolveProjectPresetsPath(dir3);
+		fs.mkdirSync(path.dirname(file3), { recursive: true });
+		const target = path.join(elsewhere, "target.json");
+		fs.writeFileSync(target, JSON.stringify({ version: 1, presets: {} }));
+		fs.symlinkSync(target, file3);
+		const res3 = saveProjectPreset(dir3, "dev", basicPreset);
+		expect(res3.ok).toBe(false);
+		expect(fs.readFileSync(target, "utf8")).toBe(JSON.stringify({ version: 1, presets: {} }));
+		expect(fs.readdirSync(path.dirname(file3))).toEqual(["omp-rex.json"]);
+	});
+
+	test("cleans up temp file and refuses rename if target becomes a symlink before rename", () => {
+		const dir = mkProject();
+		const elsewhere = mkProject();
+		const target = path.join(elsewhere, "target.json");
+		fs.writeFileSync(target, "untouched");
+		const file = resolveProjectPresetsPath(dir);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.symlinkSync(target, file);
+
+		const realLstat = fs.lstatSync as (...args: unknown[]) => fs.Stats;
+		let targetChecks = 0;
+		const spy = spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, ...rest: unknown[]) => {
+			if (String(p) === file) {
+				targetChecks++;
+				if (targetChecks === 1) {
+					const err = new Error("ENOENT") as NodeJS.ErrnoException;
+					err.code = "ENOENT";
+					throw err;
+				}
+			}
+			return realLstat(p, ...rest);
+		}) as never);
+		const realOpen = fs.openSync;
+		const openSpy = spyOn(fs, "openSync").mockImplementation(((p: fs.PathLike, flags: number, mode?: fs.Mode) => {
+			// Skip readPresetsText's O_RDONLY check by pretending file doesn't exist yet.
+			if (String(p) === file) {
+				const err = new Error("ENOENT") as NodeJS.ErrnoException;
+				err.code = "ENOENT";
+				throw err;
+			}
+			return realOpen(p, flags, mode);
+		}) as never);
+
+		try {
+			const res = saveProjectPreset(dir, "dev", basicPreset);
+			expect(res.ok).toBe(false);
+			if (!res.ok) expect(res.error).toContain("symlink");
+			expect(fs.readFileSync(target, "utf8")).toBe("untouched");
+			expect(fs.readdirSync(path.dirname(file))).toEqual(["omp-rex.json"]);
+		} finally {
+			openSpy.mockRestore();
+			spy.mockRestore();
+		}
+	});
+
+	test("enforces MAX_LAYOUT_PRESETS (32) and MAX_PRESETS_FILE_BYTES (256 KiB)", () => {
+		const dir = mkProject();
+		const file = resolveProjectPresetsPath(dir);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+
+		const presets: Record<string, unknown> = {};
+		for (let i = 0; i < MAX_LAYOUT_PRESETS; i++) {
+			presets[`p${i}`] = { layout: { pane: { label: `p${i}` } } };
+		}
+		fs.writeFileSync(file, JSON.stringify({ version: 1, presets }));
+
+		const overCount = saveProjectPreset(dir, "p32", { layout: { pane: { label: "p32" } } });
+		expect(overCount.ok).toBe(false);
+		if (!overCount.ok) expect(overCount.error).toContain(String(MAX_LAYOUT_PRESETS));
+
+		// Updating an existing preset at the 32-preset limit is still allowed.
+		const forceExisting = saveProjectPreset(dir, "p0", { layout: { pane: { label: "updated" } } }, { force: true });
+		expect(forceExisting).toMatchObject({ ok: true, overwritten: true, presetCount: MAX_LAYOUT_PRESETS });
+
+		// Enforce 256 KiB serialized byte limit across presets.
+		const largeDir = mkProject();
+		const largeFile = resolveProjectPresetsPath(largeDir);
+		fs.mkdirSync(path.dirname(largeFile), { recursive: true });
+		const bigPresets: Record<string, unknown> = {};
+		const bigArg = "x".repeat(4000);
+		for (let i = 0; i < 6; i++) {
+			bigPresets[`big-${i}`] = {
+				layout: {
+					pane: {
+						label: `big-${i}`,
+						command: ["echo", bigArg, bigArg, bigArg, bigArg, bigArg, bigArg, bigArg, bigArg, bigArg, bigArg],
+					},
+				},
+			};
+		}
+		fs.writeFileSync(largeFile, JSON.stringify({ version: 1, presets: bigPresets }));
+		const overBytes = saveProjectPreset(largeDir, "extra", {
+			layout: {
+				pane: {
+					label: "extra",
+					command: ["echo", bigArg, bigArg, bigArg, bigArg, bigArg, bigArg, bigArg],
+				},
+			},
+		});
+		expect(overBytes.ok).toBe(false);
+		if (!overBytes.ok) expect(overBytes.error).toContain("256 KiB");
 	});
 });

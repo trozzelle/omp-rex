@@ -3316,7 +3316,7 @@ describe("/rex layout", () => {
 		const { deps, created } = setup();
 		expect(await runRexCommand("layout dev shell", { ...deps, cwd: dir })).toEqual({
 			level: "warning",
-			message: "Usage: /rex layout [list | <preset>]",
+			message: "Usage: /rex layout [list | save <name> [--force] [--description <text>] | <preset>]",
 		});
 		expect(created).toEqual([]);
 	});
@@ -3521,6 +3521,7 @@ describe("/rex layout", () => {
 		expect(getRexArgumentCompletions("la")?.map((c) => c.value)).toEqual(["layout"]);
 		expect(getRexArgumentCompletions("layout ", undefined, undefined, dir)).toEqual([
 			{ value: "layout list", label: "list" },
+			{ value: "layout save", label: "save" },
 			{ value: "layout dev", label: "dev" },
 			{ value: "layout shell", label: "shell" },
 		]);
@@ -3528,21 +3529,36 @@ describe("/rex layout", () => {
 			{ value: "layout dev", label: "dev" },
 		]);
 		expect(getRexArgumentCompletions("layout L", undefined, undefined, dir)?.map((c) => c.label)).toEqual(["list"]);
+		expect(getRexArgumentCompletions("layout save ", undefined, undefined, dir)).toEqual([
+			{ value: "layout save dev", label: "dev" },
+			{ value: "layout save shell", label: "shell" },
+		]);
+		expect(getRexArgumentCompletions("layout save dev ", undefined, undefined, dir)).toEqual([
+			{ value: "layout save dev --force", label: "--force" },
+			{ value: "layout save dev --description", label: "--description" },
+		]);
+		expect(getRexArgumentCompletions("layout save dev --force ", undefined, undefined, dir)).toEqual([
+			{ value: "layout save dev --force --description", label: "--description" },
+		]);
+		expect(getRexArgumentCompletions("layout save dev --description ", undefined, undefined, dir)).toBeNull();
 		expect(getRexArgumentCompletions("layout zzz", undefined, undefined, dir)).toBeNull();
 		expect(getRexArgumentCompletions("layout dev ", undefined, undefined, dir)).toBeNull();
 	});
 
-	test("completions still offer `list` without a project directory, or when the presets file is missing or broken", () => {
-		const listOnly = [{ value: "layout list", label: "list" }];
-		expect(getRexArgumentCompletions("layout ")).toEqual(listOnly);
-		expect(getRexArgumentCompletions("layout ", undefined, undefined, project())).toEqual(listOnly);
-		expect(getRexArgumentCompletions("layout ", undefined, undefined, project("{ nope"))).toEqual(listOnly);
+	test("completions still offer `list` and `save` without a project directory, or when the presets file is missing or broken", () => {
+		const builtins = [
+			{ value: "layout list", label: "list" },
+			{ value: "layout save", label: "save" },
+		];
+		expect(getRexArgumentCompletions("layout ")).toEqual(builtins);
+		expect(getRexArgumentCompletions("layout ", undefined, undefined, project())).toEqual(builtins);
+		expect(getRexArgumentCompletions("layout ", undefined, undefined, project("{ nope"))).toEqual(builtins);
 	});
 
 	test("/rex help names the layout subcommand", async () => {
 		const { deps } = setup();
 		const res = await runRexCommand("bogus", deps);
-		expect(res.message).toContain("layout [list | <preset>]");
+		expect(res.message).toContain("layout [list | save <name> [--force] [--description <text>] | <preset>]");
 	});
 
 	test("a bare /rex layout outside a Rex pane says so without ever opening the picker", async () => {
@@ -4791,5 +4807,320 @@ describe("/rex remote --host and --session commands", () => {
 			registry: trickyReg,
 		});
 		expect(/[\uD800-\uDFFF]/.test(emojiRes.message.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ""))).toBe(false);
+	});
+
+	test("/rex agents opens interactive overlay supporting focus, inline peek, refresh, blocked filter, and unmounted RPC fallback", async () => {
+		const focused: string[] = [];
+		const proc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "session" && args[1] === "inspect") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({ session_id: "session:s1", label: "main", windows: [{}] }),
+					};
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:01a2-self00",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-blk111",
+									label: "reviewer",
+									creator_name: "com.superlogical.terminal",
+									flavor: "shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-wrk222",
+									label: "builder",
+									creator_name: "com.superlogical.terminal",
+									flavor: "shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				if (args[0] === "api" && args[1] === "call" && args[2] === "com.superlogical.terminal.program_status") {
+					const payload = JSON.parse(args[3] ?? "{}");
+					if (payload.block_id === "block:01a2-blk111") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								records: [{ state: "blocked", app: "omp", title: "Approve edit" }],
+							}),
+						};
+					}
+					if (payload.block_id === "block:01a2-wrk222") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								records: [{ state: "working", app: "omp", title: "Running tests" }],
+							}),
+						};
+					}
+					return { ok: true, stdout: JSON.stringify({ records: [] }) };
+				}
+				if (args[0] === "capture" && args[1] === "-b") {
+					return { ok: true, stdout: "peeked output from reviewer\n" };
+				}
+				if (args[0] === "block" && args[1] === "focus" && args[2]) {
+					focused.push(args[2]);
+					return { ok: true, stdout: "" };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+		const rex = createRexClient({ processPort: proc });
+		const registry = createPaneRegistry("block:01a2-self00");
+		const baseDeps = {
+			rex,
+			registry,
+			config: DEFAULT_CONFIG,
+			rexBlock: "block:01a2-self00",
+			ownerPid: 42,
+			watcherStatus: () => "idle" as const,
+			resolveSessionId: async () => "session:s1",
+			onRegistryChanged: () => {},
+		};
+
+		// 1. Focus action from overlay focuses selected agent
+		const focusRes = await runRexCommand("agents", {
+			...baseDeps,
+			openCustomOverlay: async (factory) => {
+				let resolved: unknown;
+				const comp = factory(
+					{ requestRender: () => {}, size: () => ({ columns: 90, rows: 20 }) },
+					undefined,
+					(r) => {
+						resolved = r;
+					},
+				);
+				const view = comp.render(90).join("\n");
+				expect(view).toContain("reviewer");
+				expect(view).toContain("builder");
+				comp.handleInput("\r");
+				comp.dispose();
+				return resolved as never;
+			},
+		});
+		expect(focusRes.level).toBe("info");
+		expect(focusRes.message).toContain("Focused Rex pane");
+		expect(focused).toEqual(["block:01a2-blk111"]);
+
+		// 2. Peek action ('p') chains into inline peek overlay without stealing focus
+		let overlayStep = 0;
+		let peekView = "";
+		const peekRes = await runRexCommand("agents --blocked", {
+			...baseDeps,
+			openCustomOverlay: async (factory) => {
+				overlayStep++;
+				let resolved: unknown;
+				const comp = factory(
+					{ requestRender: () => {}, size: () => ({ columns: 90, rows: 20 }) },
+					undefined,
+					(r) => {
+						resolved = r;
+					},
+				);
+				if (overlayStep === 1) {
+					// Started in --blocked mode: only reviewer visible; press 'p' to peek
+					const view = comp.render(90).join("\n");
+					expect(view).toContain("reviewer");
+					expect(view).not.toContain("builder");
+					comp.handleInput("p");
+				} else {
+					peekView = comp.render(90).join("\n");
+					comp.handleInput("q");
+				}
+				comp.dispose();
+				return resolved as never;
+			},
+		});
+		expect(overlayStep).toBe(2);
+		expect(peekView).toContain("peeked output from reviewer");
+		expect(peekRes.level).toBe("info");
+		expect(peekRes.message).toContain("Closed peek");
+		expect(focused).toEqual(["block:01a2-blk111"]);
+
+		// 3. Unmounted custom() (RPC stub) falls back to formatted Agent Radar text respecting --blocked
+		const rpcRes = await runRexCommand("agents --blocked", {
+			...baseDeps,
+			openCustomOverlay: async () => undefined,
+		});
+		expect(rpcRes.level).toBe("warning");
+		expect(rpcRes.message).toContain("reviewer");
+		expect(rpcRes.message).not.toContain("builder");
+	});
+
+	test("/rex layout browse overlay previews split trees, launches selection, falls back on unmounted custom(), and /rex layout save snapshots current window", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-layout-save-"));
+		const subApi = path.join(dir, "services", "api");
+		fs.mkdirSync(subApi, { recursive: true });
+		try {
+			const launchedLayouts: unknown[] = [];
+			const proc = createMemoryRexProcessAdapter({
+				exec: (_bin, args) => {
+					if (args[0] === "session" && args[1] === "inspect") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								session_id: "session:s1",
+								label: "work",
+								active_window_id: "window:w1",
+								windows: [
+									{
+										window_id: "window:w1",
+										label: "Dev Stack",
+										focused_block_id: "block:01a2-self00",
+										layers: [
+											{
+												layer_id: "layer:t1",
+												kind: "tiled",
+												layout: {
+													split: {
+														direction: "horizontal",
+														ratio: 0.4,
+														before: { block_id: "block:01a2-self00" },
+														after: {
+															split: {
+																direction: "vertical",
+																ratio: 0.5,
+																before: { block_id: "block:01a2-api111" },
+																after: { block_id: "block:01a2-web222" },
+															},
+														},
+													},
+												},
+												blocks: [
+													{
+														block_id: "block:01a2-self00",
+														label: "omp",
+														creator_name: "com.superlogical.terminal",
+														flavor: "com.superlogical.terminal.shell",
+													},
+													{
+														block_id: "block:01a2-api111",
+														label: "api",
+														creator_name: "com.superlogical.terminal",
+														flavor: "com.superlogical.terminal.shell",
+													},
+													{
+														block_id: "block:01a2-web222",
+														label: "docs",
+														creator_name: "com.superlogical.browser",
+														flavor: "browser",
+													},
+												],
+											},
+										],
+									},
+								],
+							}),
+						};
+					}
+					if (args[0] === "block" && args[1] === "call" && args[4] === "process") {
+						if (args[3] === "block:01a2-api111") {
+							return { ok: true, stdout: JSON.stringify({ foreground: { pid: 10, name: "bun", cwd: subApi } }) };
+						}
+						return { ok: true, stdout: JSON.stringify({ foreground: { pid: 11, name: "omp", cwd: dir } }) };
+					}
+					if (args[0] === "api" && args[1] === "call" && args[2] === "session.new_window") {
+						launchedLayouts.push(JSON.parse(args[3] ?? "{}"));
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								window_id: "window:w2",
+								block_ids: ["block:01a2-new001", "block:01a2-new002"],
+							}),
+						};
+					}
+					return { ok: true, stdout: "{}" };
+				},
+			});
+			const rex = createRexClient({ processPort: proc });
+			const registry = createPaneRegistry("block:01a2-self00");
+			const baseDeps = {
+				rex,
+				registry,
+				config: DEFAULT_CONFIG,
+				rexBlock: "block:01a2-self00",
+				ownerPid: 42,
+				cwd: dir,
+				watcherStatus: () => "idle" as const,
+				resolveSessionId: async () => "session:s1",
+				onRegistryChanged: () => {},
+			};
+
+			// 1. /rex layout save creates .omp/omp-rex.json, prunes non-terminal browser with warning, normalizes relative cwd
+			const saveRes = await runRexCommand('layout save dev --description "Dev stack layout"', baseDeps);
+			expect(saveRes.level).toBe("warning");
+			expect(saveRes.message).toContain('Saved layout preset "dev" (2 panes)');
+			expect(saveRes.message).toContain("services/api");
+			expect(saveRes.message).toContain("Skipped 1 non-terminal block");
+
+			const loaded = loadProjectPresets(dir);
+			expect(loaded.ok && loaded.found).toBe(true);
+			if (loaded.ok) {
+				expect(loaded.presets).toHaveLength(1);
+				expect(loaded.presets[0]?.description).toBe("Dev stack layout");
+				expect(loaded.presets[0]?.windowLabel).toBe("Dev Stack");
+			}
+
+			// 2. Duplicate save without --force warns; with --force updates
+			const dupRes = await runRexCommand("layout save dev", baseDeps);
+			expect(dupRes.level).toBe("warning");
+			expect(dupRes.message).toContain("--force");
+
+			const forceRes = await runRexCommand("layout save dev --force", baseDeps);
+			expect(forceRes.message).toContain('Updated layout preset "dev"');
+
+			// 3. Bare /rex layout opens interactive overlay with split-tree preview and launches on Enter
+			let layoutOverlayText = "";
+			const launchRes = await runRexCommand("layout", {
+				...baseDeps,
+				openCustomOverlay: async (factory) => {
+					let resolved: unknown;
+					const comp = factory(
+						{ requestRender: () => {}, size: () => ({ columns: 90, rows: 20 }) },
+						undefined,
+						(r) => {
+							resolved = r;
+						},
+					);
+					layoutOverlayText = comp.render(90).join("\n");
+					comp.handleInput("\r");
+					comp.dispose();
+					return resolved as never;
+				},
+			});
+			expect(layoutOverlayText).toContain("split horizontal (40% / 60%)");
+			expect(layoutOverlayText).toContain("services/api");
+			expect(launchRes.level).toBe("info");
+			expect(launchedLayouts).toHaveLength(1);
+
+			// 4. Unmounted custom() without select falls back to formatted preset list
+			const rpcLayout = await runRexCommand("layout", {
+				...baseDeps,
+				openCustomOverlay: async () => undefined,
+			});
+			expect(rpcLayout.level).toBe("info");
+			expect(rpcLayout.message).toContain("dev");
+
+			// 5. Outside Rex rejects /rex layout save
+			const outsideSave = await runRexCommand("layout save other", { ...baseDeps, rexBlock: null });
+			expect(outsideSave.level).toBe("warning");
+			expect(outsideSave.message).toContain("REX_BLOCK unset");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

@@ -3601,20 +3601,35 @@ describe("omp-rex /rex layout wiring", () => {
 	test("completions follow the working directory the extension last saw", async () => {
 		const dir = projectWithPresets({ dev: DEV, solo: SOLO });
 		const { fake, rexCmd } = setup();
-		// Nothing seen yet: only `list` is known.
-		expect(rexCmd.getArgumentCompletions?.("layout ")).toEqual([{ value: "layout list", label: "list" }]);
+		// Nothing seen yet: only built-in `list` and `save` are known.
+		expect(rexCmd.getArgumentCompletions?.("layout ")).toEqual([
+			{ value: "layout list", label: "list" },
+			{ value: "layout save", label: "save" },
+		]);
 
 		const ui = ctxIn(dir);
 		await fake.handlers.get("session_start")?.({}, ui.ctx);
-		expect(rexCmd.getArgumentCompletions?.("layout ")?.map((c) => c.label)).toEqual(["list", "dev", "solo"]);
-		expect(rexCmd.getArgumentCompletions?.("layout s")?.map((c) => c.value)).toEqual(["layout solo"]);
+		expect(rexCmd.getArgumentCompletions?.("layout ")?.map((c) => c.label)).toEqual([
+			"list",
+			"save",
+			"dev",
+			"solo",
+		]);
+		expect(rexCmd.getArgumentCompletions?.("layout s")?.map((c) => c.value)).toEqual([
+			"layout save",
+			"layout solo",
+		]);
 		await fake.handlers.get("session_shutdown")?.({}, ui.ctx);
 
 		// A command run in another directory moves the completions with it.
 		const other = projectWithPresets({ other: SOLO });
 		const { rexCmd: second } = setup();
 		await second.handler("layout list", ctxIn(other).ctx);
-		expect(second.getArgumentCompletions?.("layout ")?.map((c) => c.label)).toEqual(["list", "other"]);
+		expect(second.getArgumentCompletions?.("layout ")?.map((c) => c.label)).toEqual([
+			"list",
+			"save",
+			"other",
+		]);
 	});
 
 	test("outside a Rex pane a preset is listed but never launched", async () => {
@@ -5124,5 +5139,190 @@ describe("omp-rex Phase 9 server-wide event-driven ambient radar", () => {
 		const noteCountAtShutdown = notes.length;
 		await inside.shortcuts.get("ctrl+alt+w")!.handler(mainCtx);
 		expect(notes.length).toBe(noteCountAtShutdown);
+	});
+
+	test("wires /rex agents and /rex layout overlays through ctx.ui.custom and saves current window layout via /rex layout save", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-ext-p2-"));
+		try {
+			const focused: string[] = [];
+			const proc = createMemoryRexProcessAdapter({
+				exec: (_bin, args) => {
+					if (args[0] === "block" && args[1] === "inspect") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								session_id: "session:s1",
+								block: {
+									block_id: "block:01a2-self00",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "shell",
+									placement: "placed",
+								},
+							}),
+						};
+					}
+					if (args[0] === "session" && args[1] === "inspect") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								session_id: "session:s1",
+								label: "main",
+								active_window_id: "window:w1",
+								windows: [
+									{
+										window_id: "window:w1",
+										label: "Workspace",
+										focused_block_id: "block:01a2-self00",
+										layers: [
+											{
+												layer_id: "layer:t1",
+												kind: "tiled",
+												layout: {
+													split: {
+														direction: "horizontal",
+														ratio: 0.5,
+														before: { block_id: "block:01a2-self00" },
+														after: { block_id: "block:01a2-agt111" },
+													},
+												},
+												blocks: [
+													{
+														block_id: "block:01a2-self00",
+														label: "omp",
+														creator_name: "com.superlogical.terminal",
+														flavor: "shell",
+													},
+													{
+														block_id: "block:01a2-agt111",
+														label: "worker-1",
+														creator_name: "com.superlogical.terminal",
+														flavor: "shell",
+													},
+												],
+											},
+										],
+									},
+								],
+							}),
+						};
+					}
+					if (args[0] === "block" && args[1] === "ls") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								blocks: [
+									{
+										block_id: "block:01a2-self00",
+										label: "omp",
+										creator_name: "com.superlogical.terminal",
+										flavor: "shell",
+										placement: "placed",
+									},
+									{
+										block_id: "block:01a2-agt111",
+										label: "worker-1",
+										creator_name: "com.superlogical.terminal",
+										flavor: "shell",
+										placement: "placed",
+									},
+								],
+							}),
+						};
+					}
+					if (args[0] === "api" && args[1] === "call" && args[2] === "com.superlogical.terminal.program_status") {
+						const payload = JSON.parse(args[3] ?? "{}");
+						if (payload.block_id === "block:01a2-agt111") {
+							return {
+								ok: true,
+								stdout: JSON.stringify({
+									records: [{ state: "blocked", app: "omp", title: "Need approval" }],
+								}),
+							};
+						}
+						return { ok: true, stdout: JSON.stringify({ records: [] }) };
+					}
+					if (args[0] === "block" && args[1] === "focus" && args[2]) {
+						focused.push(args[2]);
+						return { ok: true, stdout: "" };
+					}
+					if (args[0] === "api" && args[1] === "call" && args[2] === "session.new_window") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								window_id: "window:w2",
+								block_ids: ["block:01a2-new001", "block:01a2-new002"],
+							}),
+						};
+					}
+					return { ok: true, stdout: "{}" };
+				},
+			});
+
+			const fake = createFakePi();
+			createOmpRexExtension({
+				config: DEFAULT_CONFIG,
+				env: { REX_BLOCK: "block:01a2-self00" },
+				argv: ["omp", "cli.ts"],
+				rexProcess: proc,
+			})(fake.pi);
+			const rexCmd = fake.commands.get("rex")!;
+			const notes: Array<{ msg: string; level: string }> = [];
+
+			// 1. /rex agents opens custom overlay via ctx.ui.custom and focuses selected agent on Enter
+			await rexCmd.handler("agents", {
+				hasUI: true,
+				cwd: tmpDir,
+				ui: {
+					notify: (msg, level) => notes.push({ msg, level }),
+					custom: async (factory, opts) => {
+						expect(opts?.overlay).toBe(true);
+						let resolved: unknown;
+						const host = { requestRender: () => {}, size: () => ({ columns: 90, rows: 20 }) };
+						const comp = await factory(host, { fg: (_c, t) => t }, {}, (r) => {
+							resolved = r;
+						});
+						expect(comp.render(90).join("\n")).toContain("worker-1");
+						comp.handleInput("\r");
+						comp.dispose();
+						return resolved as never;
+					},
+				},
+			});
+			expect(focused).toEqual(["block:01a2-agt111"]);
+
+			// 2. /rex layout save writes .omp/omp-rex.json, then /rex layout opens preview overlay and launches
+			await rexCmd.handler("layout save saved-dev", {
+				hasUI: true,
+				cwd: tmpDir,
+				ui: { notify: (msg, level) => notes.push({ msg, level }) },
+			});
+			expect(notes.at(-1)?.msg).toContain('Saved layout preset "saved-dev"');
+
+			let previewRendered = "";
+			await rexCmd.handler("layout", {
+				hasUI: true,
+				cwd: tmpDir,
+				ui: {
+					notify: (msg, level) => notes.push({ msg, level }),
+					custom: async (factory) => {
+						let resolved: unknown;
+						const host = { requestRender: () => {}, size: () => ({ columns: 90, rows: 20 }) };
+						const comp = await factory(host, { fg: (_c, t) => t }, {}, (r) => {
+							resolved = r;
+						});
+						previewRendered = comp.render(90).join("\n");
+						comp.handleInput("l");
+						comp.dispose();
+						return resolved as never;
+					},
+				},
+			});
+			expect(previewRendered).toContain("saved-dev");
+			expect(previewRendered).toContain("split horizontal (50% / 50%)");
+			expect(notes.at(-1)?.level).toBe("info");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });

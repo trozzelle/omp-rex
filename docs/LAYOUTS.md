@@ -46,10 +46,11 @@ A project preset is a named window of panes described in `.omp/omp-rex.json` in 
 
 ## Commands
 
-- `/rex layout` opens a picker over the presets in the OMP UI. Without the UI it lists them.
+- `/rex layout` opens an interactive preset browser with live ASCII split-tree previews in the OMP UI (`j`/`k` or `↑`/`↓` to switch presets, `Enter`/`l` to launch, `q`/`Esc` to cancel; falls back to the picker or text list when custom overlays are unavailable).
 - `/rex layout list` lists the presets.
-- `/rex layout <name>` launches one. Names match exactly first, then case-insensitively when that is unambiguous.
+- `/rex layout save <name> [--force] [--description <text>]` snapshots the current Rex window's tiled split tree and terminal working directories into `.omp/omp-rex.json` (preserving sibling presets, refusing to overwrite an existing preset without `--force`, pruning non-terminal blocks with a warning, and omitting running command `argv` so you can add `command`/`ready`/`wakeOnFail` safely).
+- `/rex layout <name>` launches one. Names match exactly first, then case-insensitively when that is unambiguous. The preset names `list` and `save` are reserved.
 
-Tab completion offers `list` and the preset names. Switching or ending the OMP session cancels a launch that is still running: its ready checks stop (panes already created stay open), and a window Rex finishes creating afterwards is not tracked in the new session.
+Tab completion offers `list`, `save`, preset names, and `--force`/`--description` after `save <name>`. Switching or ending the OMP session cancels a launch that is still running: its ready checks stop (panes already created stay open), and a window Rex finishes creating afterwards is not tracked in the new session.
 
 `/rex doctor` checks `.omp/omp-rex.json` along with the rest of the setup.
