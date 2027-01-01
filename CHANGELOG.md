@@ -6,12 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-01
+
 ### Added
-- Git worktree isolation for local `rex_pane worker` panes (`worktree: true | "<name>"`, optional `worktreeBase`) with spawn-failure rollback, `PaneEntry` persistence, tool-card badges, and user-only `/rex worktrees [ls | rm <name> [--force] | prune]` inspection overlay and protected cleanup.
+- Git worktree isolation for local `rex_pane worker` panes (`worktree: true | "<name>"`, optional `worktreeBase`) with spawn-failure rollback, `PaneEntry` persistence, tool-card badges, and user-only `/rex worktrees [ls | rm <name> [--force] | prune]` inspection overlay and protected cleanup (#22).
 - Interactive `ctx.ui.custom()` overlays for `/rex agents` (navigate, blocked-only filter toggle, single-flight refresh, inline peek, focus) and `/rex layout` (preset browser with live ASCII split-tree preview), with unmounted/headless text fallbacks (#21).
-- `/rex layout save <name> [--force] [--description <text>]` to snapshot the current Rex window's tiled split tree and terminal working directories into `.omp/omp-rex.json` via symlink-safe atomic writes.
-- Live above-editor Rex pane widget (`setWidget("omp-rex:panes")`, `paneWidget: "auto" | "always" | "off"` default `"auto"`), `/rex widget [on|off|auto]`, and configurable `shortcuts.widget` (default `"ctrl+alt+w"`). (#20)
-- Scrollable, refreshable inline peek overlay (`/rex peek [<target>] [--lines N]` via `ctx.ui.custom`, with headless fallback) for human-only pane inspection without stealing focus or advancing the agent's read cursor.
+- `/rex layout save <name> [--force] [--description <text>]` to snapshot the current Rex window's tiled split tree and terminal working directories into `.omp/omp-rex.json` via symlink-safe atomic writes (#21).
+- Live above-editor Rex pane widget (`setWidget("omp-rex:panes")`, `paneWidget: "auto" | "always" | "off"` default `"auto"`), `/rex widget [on|off|auto]`, and configurable `shortcuts.widget` (default `"ctrl+alt+w"`) (#20).
+- Scrollable, refreshable inline peek overlay (`/rex peek [<target>] [--lines N]` via `ctx.ui.custom`, with headless fallback) for human-only pane inspection without stealing focus or advancing the agent's read cursor (#20).
 - Three-state `closeOnExit` (`"on_success" | "always" | "never"`) on `rex_pane` (`spawn`, `wait`, `worker`, `handoff`) with backwards-compatible boolean support (#17).
 - Streaming `onUpdate` wait progress reporting elapsed time, live OSC 7501 status or sanitized trailing output lines, and fan-in settled/failed counts (#17).
 - Zero-dependency `renderCall` and `renderResult` tool cards for `rex_pane` and `rex_remote` with partial, collapsed, and expanded views (#17).
@@ -20,6 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Concise `rex_pane` usage and untrusted-output guidance in the injected Rex session context (#17).
 
 ### Changed
+- Aligned contributor documentation, GitHub templates, and CI hygiene checks (`shellcheck`, `actionlint`, PR hygiene) (#18).
 - Restructured `README.md` and moved detailed references into `docs/TOOLS.md`, `docs/LAYOUTS.md`, and `docs/REX-CONFIG.md` (#16).
 
 ## [0.4.0] - 2026-12-12

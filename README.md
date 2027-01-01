@@ -43,7 +43,7 @@ Or straight from git:
 
 ```bash
 omp plugin install github:trozzelle/omp-rex#latest   # follow releases; update with: omp plugin upgrade omp-rex
-omp plugin install github:trozzelle/omp-rex#v0.4.0   # or pin one release
+omp plugin install github:trozzelle/omp-rex#v0.5.0   # or pin one release
 ```
 
 Releases are listed on the [Releases](https://github.com/trozzelle/omp-rex/releases) page. A local checkout also works, with no build step and no runtime dependencies:
