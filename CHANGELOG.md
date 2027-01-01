@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- Live above-editor Rex pane widget (`setWidget("omp-rex:panes")`, `paneWidget: "auto" | "always" | "off"` default `"auto"`), `/rex widget [on|off|auto]`, and configurable `shortcuts.widget` (default `"ctrl+alt+w"`).
+- Scrollable, refreshable inline peek overlay (`/rex peek [<target>] [--lines N]` via `ctx.ui.custom`, with headless fallback) for human-only pane inspection without stealing focus or advancing the agent's read cursor.
 - Three-state `closeOnExit` (`"on_success" | "always" | "never"`) on `rex_pane` (`spawn`, `wait`, `worker`, `handoff`) with backwards-compatible boolean support (#17).
 - Streaming `onUpdate` wait progress reporting elapsed time, live OSC 7501 status or sanitized trailing output lines, and fan-in settled/failed counts (#17).
 - Zero-dependency `renderCall` and `renderResult` tool cards for `rex_pane` and `rex_remote` with partial, collapsed, and expanded views (#17).

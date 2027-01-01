@@ -5,6 +5,7 @@ import path from "node:path";
 import {
 	DEFAULT_CONFIG,
 	DEFAULT_SHORTCUTS,
+	isValidPaneWidgetMode,
 	isValidShortcutKey,
 	loadConfig,
 	resolveConfigPath,
@@ -61,6 +62,7 @@ describe("config v2", () => {
 			wakeCooldownMs: 0,
 			autoRename: "block",
 			statusBar: true,
+			paneWidget: "auto",
 			ambientRadar: "off",
 			ambientRadarIntervalMs: 30_000,
 			shortcuts: DEFAULT_SHORTCUTS,
@@ -195,31 +197,69 @@ describe("config v2", () => {
 		expect(isValidShortcutKey(null)).toBe(false);
 	});
 
+	test("loads valid paneWidget modes and warns on invalid values", () => {
+		expect(DEFAULT_CONFIG.paneWidget).toBe("auto");
+		expect(isValidPaneWidgetMode("auto")).toBe(true);
+		expect(isValidPaneWidgetMode("always")).toBe(true);
+		expect(isValidPaneWidgetMode("off")).toBe(true);
+		expect(isValidPaneWidgetMode("never")).toBe(false);
+		expect(isValidPaneWidgetMode(true)).toBe(false);
+
+		for (const mode of ["auto", "always", "off"] as const) {
+			const file = path.join(mkTmpDir(), `cfg-widget-${mode}.json`);
+			fs.writeFileSync(file, JSON.stringify({ paneWidget: mode }));
+			const res = loadConfig(file);
+			expect(res.config.paneWidget).toBe(mode);
+			expect(res.warning).toBeUndefined();
+		}
+
+		const bad = path.join(mkTmpDir(), "cfg-widget-bad.json");
+		fs.writeFileSync(bad, JSON.stringify({ paneWidget: "floating" }));
+		const badRes = loadConfig(bad);
+		expect(badRes.config.paneWidget).toBe("auto");
+		expect(badRes.warning).toContain("paneWidget");
+	});
+
 	test("loads shortcuts defaults, false, 'off', valid overrides, and warns on invalid entries", () => {
-		expect(DEFAULT_SHORTCUTS).toEqual({ focus: "ctrl+alt+r", blocked: "ctrl+alt+b" });
+		expect(DEFAULT_SHORTCUTS).toEqual({
+			focus: "ctrl+alt+r",
+			blocked: "ctrl+alt+b",
+			widget: "ctrl+alt+w",
+		});
 		expect(DEFAULT_CONFIG.shortcuts).toEqual(DEFAULT_SHORTCUTS);
 
 		const allOff = path.join(mkTmpDir(), "shortcuts-false.json");
 		fs.writeFileSync(allOff, JSON.stringify({ shortcuts: false }));
 		const allOffRes = loadConfig(allOff);
-		expect(allOffRes.config.shortcuts).toEqual({ focus: false, blocked: false });
+		expect(allOffRes.config.shortcuts).toEqual({
+			focus: false,
+			blocked: false,
+			widget: false,
+		});
 		expect(allOffRes.warning).toBeUndefined();
 
 		const mixed = path.join(mkTmpDir(), "shortcuts-mixed.json");
 		fs.writeFileSync(
 			mixed,
-			JSON.stringify({ shortcuts: { focus: "Ctrl+Shift+R", blocked: "OFF" } }),
+			JSON.stringify({
+				shortcuts: { focus: "Ctrl+Shift+R", blocked: "OFF", widget: "Alt+Shift+W" },
+			}),
 		);
 		const mixedRes = loadConfig(mixed);
-		expect(mixedRes.config.shortcuts).toEqual({ focus: "ctrl+shift+r", blocked: false });
+		expect(mixedRes.config.shortcuts).toEqual({
+			focus: "ctrl+shift+r",
+			blocked: false,
+			widget: "alt+shift+w",
+		});
 		expect(mixedRes.warning).toBeUndefined();
 
 		const partialFalse = path.join(mkTmpDir(), "shortcuts-partial-false.json");
-		fs.writeFileSync(partialFalse, JSON.stringify({ shortcuts: { focus: false } }));
+		fs.writeFileSync(partialFalse, JSON.stringify({ shortcuts: { focus: false, widget: "off" } }));
 		const partialFalseRes = loadConfig(partialFalse);
 		expect(partialFalseRes.config.shortcuts).toEqual({
 			focus: false,
 			blocked: DEFAULT_SHORTCUTS.blocked,
+			widget: false,
 		});
 		expect(partialFalseRes.warning).toBeUndefined();
 
@@ -227,33 +267,83 @@ describe("config v2", () => {
 		const reordered = path.join(mkTmpDir(), "shortcuts-reordered.json");
 		fs.writeFileSync(
 			reordered,
-			JSON.stringify({ shortcuts: { focus: "Alt+Ctrl+R", blocked: "Super+Shift+B" } }),
+			JSON.stringify({
+				shortcuts: { focus: "Alt+Ctrl+R", blocked: "Super+Shift+B", widget: "Shift+Ctrl+W" },
+			}),
 		);
 		const reorderedRes = loadConfig(reordered);
 		expect(reorderedRes.config.shortcuts).toEqual({
 			focus: "ctrl+alt+r",
 			blocked: "shift+super+b",
+			widget: "ctrl+shift+w",
 		});
 		expect(reorderedRes.warning).toBeUndefined();
 
-		const colliding = path.join(mkTmpDir(), "shortcuts-colliding.json");
+		const collidingFocusBlocked = path.join(mkTmpDir(), "shortcuts-colliding-fb.json");
 		fs.writeFileSync(
-			colliding,
+			collidingFocusBlocked,
 			JSON.stringify({ shortcuts: { focus: "alt+ctrl+b", blocked: "ctrl+alt+b" } }),
 		);
-		const collidingRes = loadConfig(colliding);
-		expect(collidingRes.config.shortcuts).toEqual({ focus: "ctrl+alt+b", blocked: false });
-		expect(collidingRes.warning).toContain("shortcuts.focus and shortcuts.blocked");
+		const collidingFBRes = loadConfig(collidingFocusBlocked);
+		expect(collidingFBRes.config.shortcuts).toEqual({
+			focus: "ctrl+alt+b",
+			blocked: false,
+			widget: DEFAULT_SHORTCUTS.widget,
+		});
+		expect(collidingFBRes.warning).toContain("shortcuts.focus and shortcuts.blocked");
+
+		const collidingFocusWidget = path.join(mkTmpDir(), "shortcuts-colliding-fw.json");
+		fs.writeFileSync(
+			collidingFocusWidget,
+			JSON.stringify({ shortcuts: { focus: "alt+ctrl+w", widget: "ctrl+alt+w" } }),
+		);
+		const collidingFWRes = loadConfig(collidingFocusWidget);
+		expect(collidingFWRes.config.shortcuts).toEqual({
+			focus: "ctrl+alt+w",
+			blocked: DEFAULT_SHORTCUTS.blocked,
+			widget: false,
+		});
+		expect(collidingFWRes.warning).toContain("shortcuts.focus and shortcuts.widget");
+
+		const collidingBlockedWidget = path.join(mkTmpDir(), "shortcuts-colliding-bw.json");
+		fs.writeFileSync(
+			collidingBlockedWidget,
+			JSON.stringify({ shortcuts: { blocked: "alt+ctrl+w", widget: "ctrl+alt+w" } }),
+		);
+		const collidingBWRes = loadConfig(collidingBlockedWidget);
+		expect(collidingBWRes.config.shortcuts).toEqual({
+			focus: DEFAULT_SHORTCUTS.focus,
+			blocked: "ctrl+alt+w",
+			widget: false,
+		});
+		expect(collidingBWRes.warning).toContain("shortcuts.blocked and shortcuts.widget");
+
+		const collidingAllThree = path.join(mkTmpDir(), "shortcuts-colliding-all.json");
+		fs.writeFileSync(
+			collidingAllThree,
+			JSON.stringify({
+				shortcuts: { focus: "ctrl+alt+x", blocked: "alt+ctrl+x", widget: "ctrl+alt+x" },
+			}),
+		);
+		const collidingAllRes = loadConfig(collidingAllThree);
+		expect(collidingAllRes.config.shortcuts).toEqual({
+			focus: "ctrl+alt+x",
+			blocked: false,
+			widget: false,
+		});
+		expect(collidingAllRes.warning).toContain("shortcuts.focus and shortcuts.blocked");
+		expect(collidingAllRes.warning).toContain("shortcuts.focus and shortcuts.widget");
 
 		const badEntries = path.join(mkTmpDir(), "shortcuts-bad-entries.json");
 		fs.writeFileSync(
 			badEntries,
-			JSON.stringify({ shortcuts: { focus: "cmd+r", blocked: 42 } }),
+			JSON.stringify({ shortcuts: { focus: "cmd+r", blocked: 42, widget: "meta+w" } }),
 		);
 		const badEntriesRes = loadConfig(badEntries);
 		expect(badEntriesRes.config.shortcuts).toEqual(DEFAULT_SHORTCUTS);
 		expect(badEntriesRes.warning).toContain("shortcuts.focus");
 		expect(badEntriesRes.warning).toContain("shortcuts.blocked");
+		expect(badEntriesRes.warning).toContain("shortcuts.widget");
 
 		for (const invalidTop of [true, null, "off", 123, ["ctrl+alt+r"]]) {
 			const badTop = path.join(mkTmpDir(), "shortcuts-bad-top.json");

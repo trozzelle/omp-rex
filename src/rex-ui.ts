@@ -1,3 +1,4 @@
+import type { OmpRexShortcutsConfig, PaneWidgetMode } from "./config.ts";
 import type { AgentRadarEntry } from "./rex-agents.ts";
 import { describeTerminalProgress, paneKey, shortBlockId, type PaneEntry, type PaneRole } from "./pane-registry.ts";
 import type { WatcherStatus } from "./pane-watcher.ts";
@@ -878,4 +879,365 @@ export function renderRexRemoteResult(
 	args?: unknown,
 ): RexUiComponent | undefined {
 	return renderToolResult("rex_remote", result, options, theme, args);
+}
+
+export const MAX_WIDGET_PANES = 5;
+export const DEFAULT_PEEK_VIEWPORT_ROWS = 20;
+
+export interface RexUiHostLike {
+	requestRender(): void;
+	size(): { readonly columns: number; readonly rows: number };
+}
+
+export interface InteractiveRexUiComponent extends RexUiComponent {
+	handleInput(data: string): void;
+	dispose(): void;
+}
+
+export interface PaneWidgetRenderOptions {
+	readonly mode: PaneWidgetMode;
+	readonly ambient?: AmbientRadarSummary;
+	readonly shortcuts?: OmpRexShortcutsConfig;
+}
+
+interface ColoredSegment {
+	readonly text: string;
+	readonly color?: string;
+}
+
+function renderColoredSegments(
+	segments: readonly ColoredSegment[],
+	width: number,
+	theme?: RexUiTheme,
+): string {
+	const merged: ColoredSegment[] = [];
+	for (const seg of segments) {
+		if (!seg.text) continue;
+		const prev = merged[merged.length - 1];
+		if (prev && prev.color === seg.color) {
+			merged[merged.length - 1] = { text: `${prev.text}${seg.text}`, color: prev.color };
+		} else {
+			merged.push(seg);
+		}
+	}
+	const full = merged.map((s) => s.text).join("");
+	const clippedChars = Array.from(clip(full, width));
+	let offset = 0;
+	let out = "";
+	for (const seg of merged) {
+		const segLen = Array.from(seg.text).length;
+		if (segLen === 0) continue;
+		const part = clippedChars.slice(offset, offset + segLen).join("");
+		offset += segLen;
+		if (!part) break;
+		out += seg.color ? paint(theme, seg.color, part) : part;
+	}
+	return out;
+}
+
+function nonNegativeInt(value: number | undefined): number {
+	return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+}
+
+function widgetPaneGlyph(entry: PaneEntry): { readonly glyph: string; readonly color: string } {
+	if (programState(entry) === "blocked") return { glyph: "!", color: "warning" };
+	if (isErrored(entry)) return { glyph: "✗", color: "error" };
+	if (
+		programState(entry) === "working" ||
+		entry.progress?.state === "set" ||
+		entry.progress?.state === "indeterminate"
+	) {
+		return { glyph: "●", color: "accent" };
+	}
+	return { glyph: "○", color: "dim" };
+}
+
+function widgetPaneRowSegments(entry: PaneEntry): readonly ColoredSegment[] {
+	const { glyph, color } = widgetPaneGlyph(entry);
+	const cleanId = sanitizeSingleLine(entry.blockId, MAX_DETAIL_CHARS) || entry.blockId;
+	const name = displayLabel(entry.label, cleanId);
+	const tags: string[] = [];
+	if (entry.role === "owned" && entry.workerMode) {
+		tags.push("worker");
+	} else if (entry.role === "watched") {
+		tags.push("watched");
+	}
+	if (entry.host !== undefined) {
+		const cleanHost = sanitizeSingleLine(entry.host, MAX_HOST_CHARS);
+		if (cleanHost) tags.push(`@${cleanHost}`);
+	}
+	const tagText = tags.length > 0 ? ` ${tags.join(" ")}` : "";
+	const ports = entry.ports
+		.filter((p) => Number.isFinite(p.port))
+		.slice(0, 3)
+		.map((p) => String(Math.trunc(p.port)));
+	const portsText = ports.length > 0 ? ` · ports: ${ports.join(",")}` : "";
+	return [
+		{ text: `  ${glyph} ${name} [${shortBlockId(cleanId)}]${tagText}`, color },
+		{ text: ` · ${paneStateText(entry)}${portsText}`, color: "dim" },
+	];
+}
+
+function widgetFooterText(overflow: number, shortcuts?: OmpRexShortcutsConfig): string {
+	const hints: string[] = [];
+	if (shortcuts?.focus) {
+		const focusKey = sanitizeSingleLine(shortcuts.focus, 32);
+		if (focusKey) hints.push(`${focusKey} focus`);
+	}
+	hints.push("/rex peek <pane>");
+	if (shortcuts?.widget) {
+		const widgetKey = sanitizeSingleLine(shortcuts.widget, 32);
+		if (widgetKey) hints.push(`${widgetKey} hide`);
+	}
+	const joined = hints.join(" · ");
+	return overflow > 0 ? `… +${overflow} more · ${joined}` : joined;
+}
+
+/** Renders the persistent above-editor Rex pane summary widget, or `undefined` when inactive. */
+export function renderRexPaneWidget(
+	entries: readonly PaneEntry[],
+	watcherStatus: WatcherStatus,
+	options: PaneWidgetRenderOptions,
+	theme?: RexUiTheme,
+): RexUiComponent | undefined {
+	if (options.mode === "off") return undefined;
+	const otherBlocked = nonNegativeInt(options.ambient?.otherBlocked);
+	const otherErrored = nonNegativeInt(options.ambient?.otherErrored);
+	const hasAmbient = otherBlocked > 0 || otherErrored > 0;
+
+	if (options.mode === "auto" && entries.length === 0 && !hasAmbient) return undefined;
+	if (options.mode === "always" && entries.length === 0 && !hasAmbient) {
+		return makeLineComponent((w) => [paint(theme, "dim", clip("Rex panes: none tracked (/rex watch)", w))]);
+	}
+
+	const headerSegments: ColoredSegment[] = [
+		{ text: entries.length > 0 ? `Rex panes (${entries.length})` : "Rex panes", color: "accent" },
+	];
+	if (watcherStatus === "reconnecting") {
+		headerSegments.push({ text: " (reconnecting)", color: "warning" });
+	}
+	if (otherBlocked > 0) {
+		headerSegments.push({ text: ` · ${otherBlocked} other blocked!`, color: "warning" });
+	} else if (otherErrored > 0) {
+		headerSegments.push({
+			text: ` · ${otherErrored} other ${otherErrored === 1 ? "error" : "errors"}`,
+			color: "error",
+		});
+	}
+
+	const sorted = [...entries].sort((a, b) => paneRank(a) - paneRank(b));
+	const visible = sorted.slice(0, MAX_WIDGET_PANES);
+	const overflow = Math.max(0, sorted.length - MAX_WIDGET_PANES);
+	const footer = widgetFooterText(overflow, options.shortcuts);
+
+	return makeLineComponent((w) => {
+		const lines = [renderColoredSegments(headerSegments, w, theme)];
+		for (const entry of visible) {
+			lines.push(renderColoredSegments(widgetPaneRowSegments(entry), w, theme));
+		}
+		lines.push(paint(theme, "dim", clip(footer, w)));
+		return lines;
+	});
+}
+
+export type PeekOverlayResult = { readonly action: "close" } | { readonly action: "focus" };
+export type PeekRefreshResult =
+	| { readonly ok: true; readonly lines: readonly string[]; readonly truncated?: boolean }
+	| { readonly ok: false; readonly error: string };
+
+export interface PeekOverlayOptions {
+	readonly title: string;
+	readonly subtitle?: string;
+	readonly initialLines: readonly string[];
+	readonly truncated?: boolean;
+	readonly onRefresh?: (signal: AbortSignal) => Promise<PeekRefreshResult>;
+	readonly host: RexUiHostLike;
+	readonly theme?: RexUiTheme;
+	readonly done: (result: PeekOverlayResult) => void;
+}
+
+function computePeekViewportRows(host: RexUiHostLike): number {
+	const rows = host.size().rows;
+	if (typeof rows !== "number" || !Number.isFinite(rows)) {
+		return DEFAULT_PEEK_VIEWPORT_ROWS;
+	}
+	return Math.max(6, Math.min(30, Math.floor(rows) - 8));
+}
+
+function formatPeekHeader(left: string, right: string, width: number): string {
+	const leftLen = Array.from(left).length;
+	const rightLen = Array.from(right).length;
+	if (leftLen + 2 + rightLen <= width) {
+		return `${left}${" ".repeat(width - leftLen - rightLen)}${right}`;
+	}
+	if (rightLen + 4 <= width) {
+		return `${clip(left, width - rightLen - 2)}  ${right}`;
+	}
+	return clip(`${left}  ${right}`, width);
+}
+
+/** Creates an interactive scrollable inline peek overlay for captured pane output. */
+export function createPeekOverlay(options: PeekOverlayOptions): InteractiveRexUiComponent {
+	const title = sanitizeSingleLine(options.title, MAX_LABEL_CHARS) || "Rex pane";
+	const subtitle = options.subtitle ? sanitizeSingleLine(options.subtitle, MAX_DETAIL_CHARS) : "";
+	const left = subtitle ? `${title} · ${subtitle}` : title;
+	const theme = options.theme;
+
+	let lines = options.initialLines.map((line) => sanitizeBodyLine(line, MAX_LINE_CHARS));
+	let truncated = options.truncated === true;
+	let errorMessage: string | undefined;
+	let refreshing = false;
+	let closed = false;
+	let activeRefreshController: AbortController | undefined;
+
+	const initialViewport = computePeekViewportRows(options.host);
+	let scrollOffset = Math.max(0, lines.length - initialViewport);
+	let pinnedToBottom = true;
+
+	const finish = (result: PeekOverlayResult): void => {
+		if (closed) return;
+		closed = true;
+		activeRefreshController?.abort();
+		activeRefreshController = undefined;
+		refreshing = false;
+		options.done(result);
+	};
+
+	const runRefresh = async (controller: AbortController): Promise<void> => {
+		try {
+			const result = await options.onRefresh!(controller.signal);
+			if (closed || activeRefreshController !== controller) return;
+			if (result.ok) {
+				lines = result.lines.map((line) => sanitizeBodyLine(line, MAX_LINE_CHARS));
+				truncated = result.truncated === true;
+				errorMessage = undefined;
+				const viewport = computePeekViewportRows(options.host);
+				const nextMaxScroll = Math.max(0, lines.length - viewport);
+				if (pinnedToBottom) {
+					scrollOffset = nextMaxScroll;
+				} else {
+					scrollOffset = Math.min(scrollOffset, nextMaxScroll);
+					pinnedToBottom = scrollOffset >= nextMaxScroll;
+				}
+			} else {
+				errorMessage = sanitizeSingleLine(result.error, MAX_REASON_CHARS) || "Refresh failed";
+			}
+		} catch (err) {
+			if (closed || activeRefreshController !== controller) return;
+			const msg = err instanceof Error ? err.message : String(err);
+			errorMessage = sanitizeSingleLine(msg, MAX_REASON_CHARS) || "Refresh failed";
+		} finally {
+			if (!closed && activeRefreshController === controller) {
+				refreshing = false;
+				activeRefreshController = undefined;
+				options.host.requestRender();
+			}
+		}
+	};
+
+	const footerText = options.onRefresh
+		? "j/k ↑/↓ scroll · u/d page · g/G top/end · r refresh · f focus · q/Esc close"
+		: "j/k ↑/↓ scroll · u/d page · g/G top/end · f focus · q/Esc close";
+
+	return {
+		invalidate() {},
+		render(width: number): string[] {
+			const w = Number.isFinite(width) ? Math.max(1, Math.floor(width)) : DEFAULT_CARD_WIDTH;
+			const viewport = computePeekViewportRows(options.host);
+			const maxScroll = Math.max(0, lines.length - viewport);
+			if (pinnedToBottom) {
+				scrollOffset = maxScroll;
+			} else if (scrollOffset > maxScroll) {
+				scrollOffset = maxScroll;
+				pinnedToBottom = scrollOffset >= maxScroll;
+			}
+			const visible = lines.slice(scrollOffset, scrollOffset + viewport);
+			const statusParts: string[] = [
+				lines.length === 0
+					? "empty"
+					: `lines ${scrollOffset + 1}-${scrollOffset + visible.length} of ${lines.length}`,
+			];
+			if (truncated) statusParts.push("(truncated)");
+			if (refreshing) statusParts.push("refreshing…");
+			const out: string[] = [paint(theme, "accent", formatPeekHeader(left, statusParts.join(" "), w))];
+			if (errorMessage !== undefined) {
+				out.push(paint(theme, "error", clip(errorMessage, w)));
+			}
+			if (lines.length === 0) {
+				out.push(paint(theme, "dim", clip("(no output)", w)));
+			} else {
+				for (const line of visible) {
+					out.push(paint(theme, "toolOutput", clip(line, w)));
+				}
+			}
+			out.push(paint(theme, "dim", clip(footerText, w)));
+			return out;
+		},
+		handleInput(data: string): void {
+			if (closed) return;
+			const viewport = computePeekViewportRows(options.host);
+			const maxScroll = Math.max(0, lines.length - viewport);
+			const pageStep = Math.max(1, Math.floor(viewport / 2));
+
+			const setScroll = (next: number): void => {
+				const clamped = Math.max(0, Math.min(maxScroll, next));
+				pinnedToBottom = clamped >= maxScroll;
+				if (clamped !== scrollOffset) {
+					scrollOffset = clamped;
+					options.host.requestRender();
+				}
+			};
+
+			switch (data) {
+				case "j":
+				case "\x1b[B":
+					setScroll(scrollOffset + 1);
+					return;
+				case "k":
+				case "\x1b[A":
+					setScroll(scrollOffset - 1);
+					return;
+				case "d":
+				case "\x1b[6~":
+					setScroll(scrollOffset + pageStep);
+					return;
+				case "u":
+				case "\x1b[5~":
+					setScroll(scrollOffset - pageStep);
+					return;
+				case "g":
+					setScroll(0);
+					return;
+				case "G":
+					setScroll(maxScroll);
+					return;
+				case "r": {
+					if (!options.onRefresh || refreshing) return;
+					const controller = new AbortController();
+					activeRefreshController = controller;
+					refreshing = true;
+					options.host.requestRender();
+					void runRefresh(controller);
+					return;
+				}
+				case "f":
+					finish({ action: "focus" });
+					return;
+				case "q":
+				case "\x1b":
+				case "\x03":
+					finish({ action: "close" });
+					return;
+				default:
+					return;
+			}
+		},
+		dispose(): void {
+			if (closed) return;
+			closed = true;
+			activeRefreshController?.abort();
+			activeRefreshController = undefined;
+			refreshing = false;
+		},
+	};
 }

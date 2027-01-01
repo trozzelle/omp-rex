@@ -70,8 +70,8 @@ function collect(env: Record<string, string>) {
 	return { tools, commands, shortcuts };
 }
 const inside = collect({ REX_BLOCK: "block:01a23398-93af-7eb1-ab9c-538faaaecde3" });
-if (!inside.commands.includes("rex") || !inside.tools.includes("rex_pane") || !inside.tools.includes("rex_remote") || inside.shortcuts.length !== 2) {
-	console.error("FAIL: expected /rex, rex_pane, rex_remote, and 2 shortcuts inside Rex, got:", inside);
+if (!inside.commands.includes("rex") || !inside.tools.includes("rex_pane") || !inside.tools.includes("rex_remote") || inside.shortcuts.length !== 3) {
+	console.error("FAIL: expected /rex, rex_pane, rex_remote, and 3 shortcuts inside Rex, got:", inside);
 	process.exit(1);
 }
 const outside = collect({});

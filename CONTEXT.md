@@ -106,12 +106,20 @@ _Avoid_: Client list, device detection
 The live `omp-rex` indicator (`formatRexStatusBar` in `src/rex-ui.ts`) set through `ctx.ui.setStatus("omp-rex", ...)` and refreshed whenever the **Pane Registry**, **Pane Watcher**, or **Ambient Agent Radar** state changes. It is hidden outside Rex, when `statusBar` is `false`, when no panes are tracked and no ambient issues exist, and on shutdown. It reflects live terminal progress as well as program status: a pane reporting `progress_report` counts as busy (one determinate pane shows its percentage), an errored progress report counts as an error, and a paused one shows as paused.
 _Avoid_: Footer, HUD
 
+**Pane Widget**:
+The live above-editor summary component (`renderRexPaneWidget` in `src/rex-ui.ts`) mounted through `ctx.ui.setWidget("omp-rex:panes", ..., { placement: "aboveEditor" })` and refreshed alongside the **Status Bar**. Controlled by `paneWidget: "auto" | "always" | "off"` (default `"auto"`, session-overridable via `/rex widget [on|off|auto]` and `shortcuts.widget`), it lists up to 5 tracked panes sorted by urgency (`blocked` → `error` → `working` → `idle`), surfaces ambient blocked/errored counts, and stays cleared outside Rex, in subagents, when `"off"`, when `"auto"` has no tracked panes or ambient issues, and on shutdown.
+_Avoid_: Sidebar, split drawer
+
+**Inline Peek Overlay**:
+The human-only scrollable inspection view (`/rex peek [<target>] [--lines N]`, `createPeekOverlay` in `src/rex-ui.ts`) opened through `ctx.ui.custom(..., { overlay: true })` (with a bounded sanitized text fallback when headless). It captures trailing pane output without injecting into conversation context, without advancing the agent's **Read Cursor**, and without stealing Rex focus unless the user explicitly presses `f` inside the overlay. Supports live single-flight refresh (`r`), scrolling (`j`/`k`, arrows, `u`/`d`, PageUp/PageDown, `g`/`G`), and safe abort on `dispose()`.
+_Avoid_: Agent read, tail injection
+
 **Tool Cards & Wait Progress**:
 Custom zero-dependency `renderCall` / `renderResult` renderers (`renderRexPaneCall`, `renderRexPaneResult`, `renderRexRemoteCall`, `renderRexRemoteResult` in `src/rex-ui.ts`) attached to `rex_pane` and `rex_remote`, paired with timer-driven streaming progress (`src/pane-wait-progress.ts`, delivered through `onUpdate`) that reports elapsed wait time, live OSC 7501 status or trailing output line for single-pane waits, and settled/total counts for **Fan-In Waits**.
 _Avoid_: Progress spinner, raw JSON dump
 
 **OMP Shortcuts**:
-Configurable main-session OMP keyboard shortcuts (`shortcuts.focus` default `"ctrl+alt+r"`, `shortcuts.blocked` default `"ctrl+alt+b"`, disableable via `false` or `"off"` in `src/config.ts`) registered via `pi.registerShortcut` only when `REX_BLOCK` is set and guarded against subagent contexts (`extensions/index.ts`).
+Configurable main-session OMP keyboard shortcuts (`shortcuts.focus` default `"ctrl+alt+r"`, `shortcuts.blocked` default `"ctrl+alt+b"`, `shortcuts.widget` default `"ctrl+alt+w"`, disableable via `false` or `"off"` in `src/config.ts`) registered via `pi.registerShortcut` only when `REX_BLOCK` is set and guarded against subagent contexts (`extensions/index.ts`).
 _Avoid_: Global hotkeys, Rex bindings
 
 **Ambient Agent Radar**:
