@@ -2389,7 +2389,7 @@ describe("createLayoutOverlay", () => {
 		expect(backTop.some((l) => stripThemeTags(l).includes("preset-1 tree line 1"))).toBe(true);
 	});
 
-	test("supports launch (Enter/l), cancel (q/Esc/Ctrl+C), Kitty CSI-u, CJK/control sanitization, short terminals, and dispose", () => {
+	test("supports launch (Enter/l), cancel (q/Esc/Ctrl+C), Kitty CSI-u, CJK/control sanitization, short terminals, and dispose", async () => {
 		const presets = [
 			makePreset("dev\x1b[31m\n", { description: "d\u202ee\u0007sc" }),
 			makePreset("中文布局", { description: "中文描述" }),
@@ -2542,6 +2542,33 @@ describe("createLayoutOverlay", () => {
 		expect(threeRowView[2]).toContain("reviewer");
 		threeRowBanner.handleInput("p");
 		expect(threeRowBannerRes[0]?.action).toBe("peek");
+
+		// Round 3 L2: 2-row Agent Radar still indicates refresh failure in header while keeping selected agent visible
+		const twoRowErr = createAgentsOverlay({
+			title: "Rex agents",
+			initialAgents: [
+				{
+					sessionId: "session:s1",
+					sessionLabel: "main",
+					blockId: "block:01a2-ag1",
+					label: "reviewer",
+					state: "blocked",
+					isSelf: false,
+					trackedRole: null,
+					status: { state: "blocked", app: "omp", title: "Approve" },
+				},
+			],
+			onRefresh: async () => ({ ok: false, error: "scan timeout" }),
+			host: makeHost(2, 80),
+			done: () => {},
+		});
+		twoRowErr.handleInput("r");
+		await Promise.resolve();
+		await Promise.resolve();
+		const twoRowErrView = twoRowErr.render(80);
+		expect(twoRowErrView.length).toBe(2);
+		expect(twoRowErrView[0]).toContain("[refresh failed]");
+		expect(twoRowErrView[1]).toContain("reviewer");
 
 		// dispose() is idempotent and suppresses subsequent handleInput/done
 		const disposeResults: LayoutOverlayResult[] = [];

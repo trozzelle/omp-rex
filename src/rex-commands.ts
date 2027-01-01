@@ -1033,15 +1033,24 @@ async function handleAgents(
 		}
 	}
 
-	const textResult =
-		hasOverlay && hasBlocked
+	const failedProbes = res.failedProbes ?? 0;
+	const extraWarnings =
+		failedProbes > 0
+			? [...res.warnings, `${failedProbes} pane ${failedProbes === 1 ? "probe" : "probes"} failed.`]
+			: res.warnings;
+	const textResult = {
+		...res,
+		warnings: extraWarnings,
+		...(hasOverlay && hasBlocked
 			? {
-					...res,
 					stateFilter: "blocked" as const,
 					agents: res.agents.filter((agent) => agent.state === "blocked"),
 				}
-			: res;
-	const hasAlert = textResult.agents.some((agent) => agent.state === "blocked" || agent.state === "error");
+			: {}),
+	};
+	const hasAlert =
+		failedProbes > 0 ||
+		textResult.agents.some((agent) => agent.state === "blocked" || agent.state === "error");
 	const formatted = formatAgentRadar(textResult, nowMs());
 	return {
 		level: hasAlert ? "warning" : "info",

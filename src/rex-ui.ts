@@ -1806,6 +1806,7 @@ export function createAgentsOverlay(options: AgentsOverlayOptions): InteractiveR
 			const statusParts = [countParts.join(" · ")];
 			if (filterBlocked) statusParts.push("[blocked only]");
 			if (incomplete) statusParts.push("(incomplete)");
+			if (errorMessage !== undefined) statusParts.push("[refresh failed]");
 			if (refreshing) statusParts.push("refreshing…");
 
 			const headerLine = paint(theme, "accent", formatOverlayHeader(title, statusParts.join(" "), w));

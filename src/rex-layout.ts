@@ -1228,6 +1228,7 @@ interface FileIdentity {
 interface ExistingFileSnapshot extends FileIdentity {
 	readonly size: number;
 	readonly mtimeMs: number;
+	readonly ctimeMs: number;
 	readonly mode: number;
 }
 
@@ -1357,14 +1358,14 @@ function acquirePresetsLock(
 	}
 
 	let lockIdentity: FileIdentity | null = null;
-	const releaseLock = (): void => {
-		if (!lockIdentity) return;
+	const releaseLock = (allowUnidentified = false): void => {
+		if (!lockIdentity && !allowUnidentified) return;
 		if (verifyPinnedDirUnchanged(dirPath, pinned) !== undefined) return;
 		try {
 			const st = fs.lstatSync(lockPath);
-			if (!st.isSymbolicLink() && st.isFile() && sameIdentity(st, lockIdentity)) {
-				fs.unlinkSync(lockPath);
-			}
+			if (st.isSymbolicLink() || !st.isFile()) return;
+			if (lockIdentity && !sameIdentity(st, lockIdentity)) return;
+			fs.unlinkSync(lockPath);
 		} catch {
 			// Best-effort cleanup of our own lock file only.
 		}
@@ -1391,12 +1392,15 @@ function acquirePresetsLock(
 	}
 
 	if (initError !== undefined) {
-		releaseLock();
+		// We created lockPath exclusively with O_CREAT|O_EXCL; if fstatSync failed before capturing
+		// lockIdentity, allow safe cleanup inside the still-verified pinned directory.
+		releaseLock(true);
 		return { ok: false, error: `Failed to initialize presets lock: ${describeError(initError)}` };
 	}
 
 	const afterErr = verifyPinnedDirUnchanged(dirPath, pinned);
 	if (afterErr) {
+		releaseLock();
 		return { ok: false, error: afterErr };
 	}
 
@@ -1449,6 +1453,7 @@ function readExistingRawPresetsForSave(
 			ino: stat.ino,
 			size: stat.size,
 			mtimeMs: stat.mtimeMs,
+			ctimeMs: stat.ctimeMs,
 			mode: stat.mode & 0o777,
 		};
 		const buf = Buffer.allocUnsafe(MAX_PRESETS_FILE_BYTES + 1);
@@ -1463,7 +1468,11 @@ function readExistingRawPresetsForSave(
 	} catch (err) {
 		return { ok: false, error: `Failed to read the presets file: ${describeError(err)}` };
 	} finally {
-		fs.closeSync(fd);
+		try {
+			fs.closeSync(fd);
+		} catch {
+			// Never escape saveProjectPreset's non-throwing result contract.
+		}
 	}
 
 	let rawDoc: unknown;
@@ -1536,7 +1545,11 @@ function writePresetsAtomically(
 			}
 			fs.fsyncSync(fd);
 		} finally {
-			fs.closeSync(fd);
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Never mask write errors or escape non-throwing contract.
+			}
 		}
 
 		const dirErr = verifyPinnedDirUnchanged(dirPath, pinned);
@@ -1555,7 +1568,9 @@ function writePresetsAtomically(
 				existingSnapshot === null ||
 				!sameIdentity(targetStat, existingSnapshot) ||
 				targetStat.size !== existingSnapshot.size ||
-				targetStat.mtimeMs !== existingSnapshot.mtimeMs
+				targetStat.mtimeMs !== existingSnapshot.mtimeMs ||
+				targetStat.ctimeMs !== existingSnapshot.ctimeMs ||
+				(targetStat.mode & 0o777) !== existingSnapshot.mode
 			) {
 				return PRESETS_CONCURRENT_MODIFY_ERROR;
 			}

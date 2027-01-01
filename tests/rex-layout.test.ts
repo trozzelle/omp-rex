@@ -2343,5 +2343,40 @@ describe("saveProjectPreset", () => {
 		// Subsequent save succeeds cleanly because the lockfile was removed
 		const recovered = saveProjectPreset(dir, "after-enospc", { layout: { pane: { label: "y" } } });
 		expect(recovered.ok).toBe(true);
+
+		// Round 3 M1: fstatSync failure right after exclusive lock creation still cleans up lockfile without throwing
+		const realFstat = fs.fstatSync.bind(fs);
+		let fstatCount = 0;
+		const fstatSpy = spyOn(fs, "fstatSync").mockImplementation(((fd: number, opts?: Parameters<typeof fs.fstatSync>[1]) => {
+			fstatCount++;
+			// Call 1 is pinPresetsDir(dirFd); call 2 is acquirePresetsLock(lockFd)
+			if (fstatCount === 2) {
+				throw Object.assign(new Error("fstat boom"), { code: "EIO" });
+			}
+			return realFstat(fd, opts as never);
+		}) as typeof fs.fstatSync);
+		try {
+			const failedFstat = saveProjectPreset(dir, "fstat-fail", { layout: { pane: { label: "z" } } });
+			expect(failedFstat.ok).toBe(false);
+			expect(fs.existsSync(lockPath)).toBe(false);
+		} finally {
+			fstatSpy.mockRestore();
+		}
+
+		// Round 3 M2: concurrent chmod on target presets file is detected and aborts without undoing tighter permissions
+		fs.chmodSync(file, 0o644);
+		const realFsync = fs.fsyncSync.bind(fs);
+		const fsyncSpy = spyOn(fs, "fsyncSync").mockImplementationOnce((fd: number) => {
+			realFsync(fd);
+			fs.chmodSync(file, 0o600);
+		});
+		try {
+			const concurrentChmod = saveProjectPreset(dir, "after-chmod", { layout: { pane: { label: "m" } } });
+			expect(concurrentChmod.ok).toBe(false);
+			if (!concurrentChmod.ok) expect(concurrentChmod.error).toContain("changed while saving");
+			expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+		} finally {
+			fsyncSpy.mockRestore();
+		}
 	});
 });

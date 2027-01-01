@@ -4959,6 +4959,49 @@ describe("/rex remote --host and --session commands", () => {
 		expect(rpcRes.level).toBe("warning");
 		expect(rpcRes.message).toContain("reviewer");
 		expect(rpcRes.message).not.toContain("builder");
+
+		// 4. Round 3 M3: unmounted fallback surfaces failedProbes warning when probes fail
+		const failProbeProc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "session" && args[1] === "inspect") {
+					return { ok: true, stdout: JSON.stringify({ session_id: "session:s1", label: "main", windows: [{}] }) };
+				}
+				if (args[0] === "block" && args[1] === "ls") {
+					return {
+						ok: true,
+						stdout: JSON.stringify({
+							blocks: [
+								{
+									block_id: "block:01a2-self00",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "shell",
+									placement: "placed",
+								},
+								{
+									block_id: "block:01a2-flk999",
+									label: "flaky",
+									creator_name: "com.superlogical.terminal",
+									flavor: "shell",
+									placement: "placed",
+								},
+							],
+						}),
+					};
+				}
+				if (args[0] === "api" && args[1] === "call" && args[2] === "com.superlogical.terminal.program_status") {
+					return { ok: false, error: "probe timed out" };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+		const failProbeRes = await runRexCommand("agents", {
+			...baseDeps,
+			rex: createRexClient({ processPort: failProbeProc }),
+			openCustomOverlay: async () => undefined,
+		});
+		expect(failProbeRes.level).toBe("warning");
+		expect(failProbeRes.message).toContain("1 pane probe failed.");
 	});
 
 	test("/rex layout browse overlay previews split trees, launches selection, falls back on unmounted custom(), and /rex layout save snapshots current window", async () => {
