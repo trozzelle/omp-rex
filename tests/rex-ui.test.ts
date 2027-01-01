@@ -1866,5 +1866,58 @@ describe("createPeekOverlay", () => {
 		// Ctrl+Up (rawMods = 5) is ignored
 		lockOverlay.handleInput("\x1b[1;5A");
 		expect(lockOverlay.render(60)[0]!).toBe(bottomHeader);
+
+		// Round 3 M1: picker labels sanitize malformed blockIds containing escape/control sequences
+		const evilPickerItems = buildFocusPickerItems(
+			[pane("\x1b[31m\n\x07", { label: "tracked-evil" })],
+			[
+				{
+					blockId: "\x1b[32m\n\u202e",
+					label: "sib-evil",
+					creatorName: "com.superlogical.terminal",
+					flavor: "shell",
+					placement: "tiled",
+				},
+			],
+		);
+		for (const item of evilPickerItems) {
+			expect(item.label).not.toContain("\x1b");
+			expect(item.label).not.toContain("\n");
+			expect(item.label).not.toContain("\x07");
+			expect(item.label).not.toContain("\u202e");
+			expect(item.label).toContain("[pane]");
+		}
+
+		// Round 3 L4: ultra-short terminals (1, 2, and 3 rows with error) never exceed host height
+		for (const rows of [1, 2, 3]) {
+			const tinyHost: RexUiHostLike = { requestRender: () => {}, size: () => ({ columns: 60, rows }) };
+			const tinyOverlay = createPeekOverlay({
+				title: "tiny",
+				initialLines: ["l1", "l2", "l3"],
+				onRefresh: async () => ({ ok: false, error: "err" }),
+				host: tinyHost,
+				done: () => {},
+			});
+			expect(tinyOverlay.render(60).length).toBeLessThanOrEqual(rows);
+			tinyOverlay.handleInput("r");
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(tinyOverlay.render(60).length).toBeLessThanOrEqual(rows);
+		}
+
+		// Round 3 L5: Unicode supplementary kana (U+1B000) has display cell width 2
+		expect(displayCellWidth("\u{1B000}\u{1B000}")).toBe(4);
+		expect(clipCells("\u{1B000}\u{1B000}\u{1B000}", 5)).toBe("\u{1B000}\u{1B000}…");
+
+		// Round 3 L6: Kitty CSI-u with empty shifted-key subfield (ESC[102::102;129u) triggers focus
+		const emptySubfieldResults: PeekOverlayResult[] = [];
+		const emptySubfieldOverlay = createPeekOverlay({
+			title: "kitty-empty",
+			initialLines: ["a"],
+			host: lockHost,
+			done: (r) => emptySubfieldResults.push(r),
+		});
+		emptySubfieldOverlay.handleInput("\x1b[102::102;129u");
+		expect(emptySubfieldResults).toEqual([{ action: "focus" }]);
 	});
 });

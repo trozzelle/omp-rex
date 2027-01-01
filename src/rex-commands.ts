@@ -314,6 +314,7 @@ function completePanes(
 	entries: readonly PaneEntry[],
 	current: string,
 	withPrefix: (candidate: string) => string,
+	allTracked: readonly PaneEntry[] = entries,
 ): Array<{ value: string; label: string }> {
 	const out: Array<{ value: string; label: string }> = [];
 	for (const e of entries) {
@@ -330,7 +331,7 @@ function completePanes(
 		let targetToken: string | null = null;
 		for (const candidate of [shortId, e.label, e.blockId]) {
 			if (!isUnambiguousCompletionToken(candidate)) continue;
-			const resolved = resolveBlockTarget(candidate, entries, () => "");
+			const resolved = resolveBlockTarget(candidate, allTracked, () => "");
 			if (resolved.ok && resolved.item.blockId === e.blockId && resolved.item.host === e.host) {
 				targetToken = candidate;
 				break;
@@ -477,7 +478,7 @@ export function getRexArgumentCompletions(
 		}
 		const tracked = registry?.list() ?? [];
 		const entries = sub === "unwatch" ? tracked.filter((e) => e.role === "watched") : tracked;
-		out.push(...completePanes(entries, current, withPrefix));
+		out.push(...completePanes(entries, current, withPrefix, tracked));
 		return out.length > 0 ? out : null;
 	}
 

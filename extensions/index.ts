@@ -569,7 +569,10 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			return pruned;
 		}
 
-		async function reconcileSession(ctx: OmpExtensionContext): Promise<void> {
+		async function reconcileSession(
+			ctx: OmpExtensionContext,
+			eventName?: (typeof RECONCILE_EVENTS)[number],
+		): Promise<void> {
 			if (isSubagent(ctx)) return;
 			const generation = ++reconcileGeneration;
 			reconcileAbort?.abort();
@@ -579,7 +582,9 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 			reconcileAbort = abortController;
 			rememberUi(ctx);
 			activeGoalObjective = null;
-			widgetModeOverride = null;
+			if (eventName !== "session_tree") {
+				widgetModeOverride = null;
+			}
 			watcher.resetSession();
 			ambientRadar?.resetSession();
 			clientCache.clear();
@@ -657,7 +662,7 @@ export function createOmpRexExtension(options: ExtensionOptions = {}): (pi: OmpE
 
 		for (const eventName of RECONCILE_EVENTS) {
 			pi.on(eventName, async (_event, ctx) => {
-				await reconcileSession(ctx);
+				await reconcileSession(ctx, eventName);
 			});
 		}
 

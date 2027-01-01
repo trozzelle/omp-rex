@@ -4757,5 +4757,39 @@ describe("/rex remote --host and --session commands", () => {
 		// Cross-colliding shortId "worker" falls back to unambiguous label "api-svc"
 		expect(trickyComps.find((c) => c.label.includes("api-svc"))?.value).toBe("peek api-svc");
 		expect(trickyComps.find((c) => c.label.includes("other9"))?.value).toBe("peek other9");
+
+		// Round 3 L2: /rex unwatch validates completion candidates against ALL tracked panes (including owned)
+		const unwatchReg = createPaneRegistry("block:self");
+		unwatchReg.addOwned({
+			blockId: "block:01a2-own888",
+			label: "watch1",
+			placement: "split-right",
+			createdAt: 1,
+		});
+		unwatchReg.upsertWatched({
+			blockId: "block:01a2-watch1",
+			label: "logs-watcher",
+			createdAt: 2,
+		});
+		const unwatchComps = getRexArgumentCompletions("unwatch ", unwatchReg) ?? [];
+		expect(unwatchComps).toEqual([
+			{ value: "unwatch logs-watcher", label: "logs-watcher [watch1]" },
+		]);
+
+		// Round 3 L1: surrogate-safe truncation in fallback output never leaves unpaired surrogates
+		const emojiProc = createMemoryRexProcessAdapter({
+			exec: (_bin, args) => {
+				if (args[0] === "capture" && args[1] === "-b") {
+					return { ok: true, stdout: `${"a".repeat(239)}🚀tail\n` };
+				}
+				return { ok: true, stdout: "{}" };
+			},
+		});
+		const emojiRes = await runRexCommand("peek api-svc", {
+			...baseDeps,
+			rex: createRexClient({ processPort: emojiProc }),
+			registry: trickyReg,
+		});
+		expect(/[\uD800-\uDFFF]/.test(emojiRes.message.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ""))).toBe(false);
 	});
 });

@@ -5101,8 +5101,10 @@ describe("omp-rex Phase 9 server-wide event-driven ambient radar", () => {
 		expect(rpcNotes.at(-1)?.msg).toContain("listening on :3000");
 		expect(rpcNotes.at(-1)?.msg).not.toContain("Closed peek");
 
-		// Session switch resets widgetModeOverride back to configured default ("auto")
+		// session_tree preserves widgetModeOverride within the same session; session_switch resets it
 		await rexCmd.handler("widget on", mainCtx);
+		expect(widgetUpdates.at(-1)?.lines).toBeDefined();
+		await inside.handlers.get("session_tree")?.({}, mainCtx);
 		expect(widgetUpdates.at(-1)?.lines).toBeDefined();
 		await inside.handlers.get("session_switch")?.({}, mainCtx);
 		// With 0 panes in new session and override reset to "auto", widget clears to undefined

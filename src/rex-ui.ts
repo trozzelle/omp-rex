@@ -5,7 +5,7 @@ import type { WatcherStatus } from "./pane-watcher.ts";
 import { formatProgramState, formatStatusDetail, normalizeProgramState } from "./program-status.ts";
 import type { LayoutPreset } from "./rex-layout.ts";
 import { asRecord, type RexBlockInfo } from "./rex.ts";
-import { sanitizeBodyLine, sanitizeSingleLine } from "./text.ts";
+import { sanitizeBodyLine, sanitizeSingleLine, stripUnpairedSurrogates } from "./text.ts";
 
 export interface RexUiTheme {
 	fg?(color: string, text: string): string;
@@ -230,8 +230,13 @@ export function renderPaneEventCard(
 	};
 }
 
+function safeShortBlockId(blockId: string): string {
+	const clean = sanitizeSingleLine(blockId, MAX_DETAIL_CHARS);
+	return (clean ? sanitizeSingleLine(shortBlockId(clean), 32) : "") || "pane";
+}
+
 function displayLabel(label: string, blockId: string): string {
-	return sanitizeSingleLine(label, MAX_LABEL_CHARS) || shortBlockId(blockId);
+	return sanitizeSingleLine(label, MAX_LABEL_CHARS) || safeShortBlockId(blockId);
 }
 
 type LabelAllocator = (label: string, blockId: string) => string;
@@ -240,12 +245,13 @@ type LabelAllocator = (label: string, blockId: string) => string;
 function createLabelAllocator(): LabelAllocator {
 	const used = new Set<string>();
 	return (label, blockId) => {
+		const safeId = sanitizeSingleLine(blockId, MAX_DETAIL_CHARS) || "pane";
 		let candidate = label;
 		if (used.has(candidate)) {
-			candidate = `${label} (${sanitizeSingleLine(blockId, MAX_DETAIL_CHARS)})`;
+			candidate = `${label} (${safeId})`;
 		}
 		for (let n = 2; used.has(candidate); n++) {
-			candidate = `${label} (${sanitizeSingleLine(blockId, MAX_DETAIL_CHARS)} #${n})`;
+			candidate = `${label} (${safeId} #${n})`;
 		}
 		used.add(candidate);
 		return candidate;
@@ -278,12 +284,12 @@ function paneStateText(entry: PaneEntry): string {
 function trackedPaneLabel(entry: PaneEntry): string {
 	const name = displayLabel(entry.label, entry.blockId);
 	const where = entry.host !== undefined ? `, host: ${sanitizeSingleLine(entry.host, MAX_HOST_CHARS)}` : "";
-	return `${name} [${shortBlockId(entry.blockId)}] (${paneRoleTag(entry)}, ${paneStateText(entry)}${where})`;
+	return `${name} [${safeShortBlockId(entry.blockId)}] (${paneRoleTag(entry)}, ${paneStateText(entry)}${where})`;
 }
 
 function siblingLabel(block: RexBlockInfo): string {
 	const name = sanitizeSingleLine(block.label, MAX_LABEL_CHARS) || "(unlabeled)";
-	return `${name} [${shortBlockId(block.blockId)}] (untracked)`;
+	return `${name} [${safeShortBlockId(block.blockId)}] (untracked)`;
 }
 
 /** Keeps the first of the items that name one pane: a block ID is only unique within one Rex host. */
@@ -913,24 +919,6 @@ const ZERO_WIDTH_ONLY_RE = /^[\p{Mn}\p{Me}\p{Cf}\uFE00-\uFE0F\u200D]+$/u;
 const EXTENDED_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
 const REGIONAL_INDICATOR_RE = /^[\u{1F1E6}-\u{1F1FF}]/u;
 
-function stripUnpairedSurrogates(text: string): string {
-	let out = "";
-	for (let i = 0; i < text.length; i++) {
-		const code = text.charCodeAt(i);
-		if (code >= 0xd800 && code <= 0xdbff) {
-			const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
-			if (next >= 0xdc00 && next <= 0xdfff) {
-				out += text[i]! + text[i + 1]!;
-				i++;
-			}
-			continue;
-		}
-		if (code >= 0xdc00 && code <= 0xdfff) continue;
-		out += text[i]!;
-	}
-	return out;
-}
-
 function splitGraphemes(text: string): string[] {
 	const safe = stripUnpairedSurrogates(text);
 	if (!safe) return [];
@@ -957,6 +945,7 @@ function isWideCodePoint(cp: number): boolean {
 		(cp >= 0xfe30 && cp <= 0xfe6f) ||
 		(cp >= 0xff00 && cp <= 0xff60) ||
 		(cp >= 0xffe0 && cp <= 0xffe6) ||
+		(cp >= 0x1b000 && cp <= 0x1b2ff) ||
 		(cp >= 0x1f300 && cp <= 0x1faff) ||
 		(cp >= 0x20000 && cp <= 0x3fffd)
 	);
@@ -1095,9 +1084,8 @@ function widgetPaneGlyph(entry: PaneEntry): { readonly glyph: string; readonly c
 
 function widgetPaneRowSegments(entry: PaneEntry): readonly ColoredSegment[] {
 	const { glyph, color } = widgetPaneGlyph(entry);
-	const cleanBlockId = sanitizeSingleLine(entry.blockId, MAX_DETAIL_CHARS);
-	const cleanShortId = (cleanBlockId ? sanitizeSingleLine(shortBlockId(cleanBlockId), 32) : "") || "pane";
-	const name = displayLabel(entry.label, cleanShortId);
+	const cleanShortId = safeShortBlockId(entry.blockId);
+	const name = displayLabel(entry.label, entry.blockId);
 	const tags: string[] = [];
 	if (entry.role === "owned" && entry.workerMode) {
 		tags.push("worker");
@@ -1211,7 +1199,7 @@ type PeekAction =
 	| "focus"
 	| "close";
 
-const KITTY_CSI_U_RE = /^\x1b\[(\d+)(?::\d+)*(?:;(\d+)(?::(\d+))?)?u$/;
+const KITTY_CSI_U_RE = /^\x1b\[(\d+)(?::\d*)*(?:;(\d+)(?::(\d+))?)?u$/;
 const KITTY_CSI_ARROW_RE = /^\x1b\[1;(\d+)(?::(\d+))?([AB])$/;
 const KITTY_CSI_TILDE_RE = /^\x1b\[([56]);(\d+)(?::(\d+))?~$/;
 const KITTY_LOCK_BITS = 64 | 128; // CapsLock=64, NumLock=128
@@ -1395,34 +1383,54 @@ export function createPeekOverlay(options: PeekOverlayOptions): InteractiveRexUi
 		invalidate() {},
 		render(width: number): string[] {
 			const w = Number.isFinite(width) ? Math.max(1, Math.floor(width)) : DEFAULT_CARD_WIDTH;
-			const viewport = computePeekViewportRows(options.host, currentChromeRows());
-			const maxScroll = Math.max(0, lines.length - viewport);
+			const rawRows = options.host.size().rows;
+			const hostRows =
+				typeof rawRows === "number" && Number.isFinite(rawRows)
+					? Math.max(1, Math.floor(rawRows))
+					: DEFAULT_PEEK_VIEWPORT_ROWS + currentChromeRows();
+			const chromeRows = currentChromeRows();
+			const bodyCapacity = Math.max(0, hostRows - chromeRows);
+			const viewport = bodyCapacity === 0 ? 0 : computePeekViewportRows(options.host, chromeRows);
+			const maxScroll = Math.max(0, lines.length - Math.max(1, viewport));
 			if (pinnedToBottom) {
 				scrollOffset = maxScroll;
 			} else if (scrollOffset > maxScroll) {
 				scrollOffset = maxScroll;
 				pinnedToBottom = scrollOffset >= maxScroll;
 			}
-			const visible = lines.slice(scrollOffset, scrollOffset + viewport);
+			const visible = viewport > 0 ? lines.slice(scrollOffset, scrollOffset + viewport) : [];
 			const statusParts: string[] = [
 				lines.length === 0
 					? "empty"
-					: `lines ${scrollOffset + 1}-${scrollOffset + visible.length} of ${lines.length}`,
+					: visible.length === 0
+						? `${lines.length} lines`
+						: `lines ${scrollOffset + 1}-${scrollOffset + visible.length} of ${lines.length}`,
 			];
 			if (truncated) statusParts.push("(truncated)");
 			if (refreshing) statusParts.push("refreshing…");
-			const out: string[] = [paint(theme, "accent", formatPeekHeader(left, statusParts.join(" "), w))];
+			const headerLine = paint(theme, "accent", formatPeekHeader(left, statusParts.join(" "), w));
+			if (hostRows <= 1) return [headerLine];
+			const footerLine = paint(theme, "dim", clipCells(footerText, w));
+			if (hostRows === 2) {
+				return [
+					headerLine,
+					errorMessage !== undefined ? paint(theme, "error", clipCells(errorMessage, w)) : footerLine,
+				];
+			}
+			const out: string[] = [headerLine];
 			if (errorMessage !== undefined) {
 				out.push(paint(theme, "error", clipCells(errorMessage, w)));
 			}
-			if (lines.length === 0) {
-				out.push(paint(theme, "dim", clipCells("(no output)", w)));
-			} else {
-				for (const line of visible) {
-					out.push(paint(theme, "toolOutput", clipCells(line, w)));
+			if (bodyCapacity > 0) {
+				if (lines.length === 0) {
+					out.push(paint(theme, "dim", clipCells("(no output)", w)));
+				} else {
+					for (const line of visible) {
+						out.push(paint(theme, "toolOutput", clipCells(line, w)));
+					}
 				}
 			}
-			out.push(paint(theme, "dim", clipCells(footerText, w)));
+			out.push(footerLine);
 			return out;
 		},
 		handleInput(data: string): void {
