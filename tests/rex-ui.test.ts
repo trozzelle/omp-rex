@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import os from "node:os";
+import path from "node:path";
 import type { PaneEntry } from "../src/pane-registry.ts";
 import type { AgentRadarEntry } from "../src/rex-agents.ts";
 import type { LayoutPreset } from "../src/rex-layout.ts";
+import type { ManagedWorktreeStatus } from "../src/rex-worktrees.ts";
 import {
 	buildFocusPickerItems,
 	buildLayoutPresetPickerItems,
@@ -13,6 +16,7 @@ import {
 	createAgentsOverlay,
 	createLayoutOverlay,
 	createPeekOverlay,
+	createWorktreesOverlay,
 	DEFAULT_PEEK_VIEWPORT_ROWS,
 	displayCellWidth,
 	formatRexStatusBar,
@@ -31,6 +35,8 @@ import {
 	type RexUiHostLike,
 	type RexUiTheme,
 	type ToolResultLike,
+	type WorktreesOverlayResult,
+	type WorktreesRefreshResult,
 } from "../src/rex-ui.ts";
 import { REX_TERMINAL_CREATOR, type RexBlockInfo, type RexProgramStatus } from "../src/rex.ts";
 
@@ -873,6 +879,53 @@ describe("renderRexPaneCall", () => {
 		expect(
 			renderRexPaneCall(
 				{
+					action: "worker",
+					label: "fixer",
+					mode: "print",
+					placement: "split-right",
+					worktree: true,
+				},
+				undefined,
+			)?.render(200),
+		).toEqual(['rex_pane worker "fixer" (print) [split-right] wt']);
+
+		expect(
+			renderRexPaneCall(
+				{
+					action: "worker",
+					label: "auth",
+					worktree: "fix\u001b[31m-auth\u202e\n",
+					wait: true,
+				},
+				undefined,
+			)?.render(200),
+		).toEqual(['rex_pane worker "auth" wt:fix -auth (wait)']);
+
+		expect(
+			renderRexPaneCall(
+				{
+					action: "worker",
+					label: "clean",
+					worktree: "   \u001b[0m",
+				},
+				undefined,
+			)?.render(200),
+		).toEqual(['rex_pane worker "clean"']);
+
+		expect(
+			renderRexPaneCall(
+				{
+					action: "worker",
+					label: "no-wt",
+					worktree: false,
+				},
+				undefined,
+			)?.render(200),
+		).toEqual(['rex_pane worker "no-wt"']);
+
+		expect(
+			renderRexPaneCall(
+				{
 					action: "handoff",
 					label: "auth",
 					command: ["gh", "auth", "login"],
@@ -1110,6 +1163,74 @@ describe("renderRexPaneResult", () => {
 				expect(plain).not.toContain("\u001b");
 			}
 		}
+	});
+
+	test("includes sanitized wt:<branch> badge in collapsed and expanded summaries when details.worktree.branch is present", () => {
+		const workerResult: ToolResultLike = {
+			content: [
+				{
+					type: "text",
+					text: 'Started worker "auth" [abc123] (interactive)\nworktree: /tmp/wt/auth (branch omp-rex/auth)',
+				},
+			],
+			details: {
+				worktree: {
+					branch: "omp-rex/\x1b[31mauth\u202e\n",
+					path: "/tmp/wt/auth",
+				},
+			},
+		};
+
+		expect(renderRexPaneResult(workerResult, { expanded: false }, markerTheme)?.render(200)).toEqual([
+			'<success>✓ Started worker "auth" [abc123] (interactive) · wt:omp-rex/ auth</success><dim> (expand for 1 line)</dim>',
+		]);
+		expect(renderRexPaneResult(workerResult, { expanded: true }, markerTheme)?.render(200)).toEqual([
+			'<success>✓ Started worker "auth" [abc123] (interactive) · wt:omp-rex/ auth</success>',
+			'<toolOutput>  worktree: /tmp/wt/auth (branch omp-rex/auth)</toolOutput>',
+		]);
+
+		// Ignores null/blank/non-string branches and non-record details.worktree
+		expect(
+			renderRexPaneResult(
+				{
+					content: [{ type: "text", text: "Started worker" }],
+					details: { worktree: { branch: null } },
+				},
+				{ expanded: false },
+				markerTheme,
+			)?.render(200),
+		).toEqual(["<success>✓ Started worker</success>"]);
+		expect(
+			renderRexPaneResult(
+				{
+					content: [{ type: "text", text: "Started worker" }],
+					details: { worktree: "omp-rex/ignored" },
+				},
+				{ expanded: false },
+				markerTheme,
+			)?.render(200),
+		).toEqual(["<success>✓ Started worker</success>"]);
+		expect(
+			renderRexPaneResult(
+				{
+					content: [{ type: "text", text: "Started worker" }],
+					details: { worktree: { branch: "   \x1b[0m" } },
+				},
+				{ expanded: false },
+				markerTheme,
+			)?.render(200),
+		).toEqual(["<success>✓ Started worker</success>"]);
+		// Does not attach rex_pane worktree badge to rex_remote results
+		expect(
+			renderRexRemoteResult(
+				{
+					content: [{ type: "text", text: "Remote ok" }],
+					details: { worktree: { branch: "omp-rex/auth" } },
+				},
+				{ expanded: false },
+				markerTheme,
+			)?.render(200),
+		).toEqual(["<success>✓ Remote ok</success>"]);
 	});
 });
 
@@ -2584,6 +2705,469 @@ describe("createLayoutOverlay", () => {
 		const rendersBefore = disposeHost.renderCount;
 		disposable.handleInput("j");
 		disposable.handleInput("l");
+		expect(disposeHost.renderCount).toBe(rendersBefore);
+		expect(disposeResults).toEqual([]);
+	});
+});
+
+describe("createWorktreesOverlay", () => {
+	function makeHost(rows = 24, columns = 100): RexUiHostLike & { renderCount: number; rows: number } {
+		return {
+			renderCount: 0,
+			rows,
+			requestRender() {
+				this.renderCount++;
+			},
+			size() {
+				return { columns, rows: this.rows };
+			},
+		};
+	}
+
+	function wt(slug: string, overrides: Partial<ManagedWorktreeStatus> = {}): ManagedWorktreeStatus {
+		return {
+			slug,
+			path: `/tmp/worktrees/${slug}`,
+			branch: `omp-rex/${slug}`,
+			headCommit: "abc1234",
+			repoRoot: "/tmp/repo",
+			locked: false,
+			modifiedCount: 0,
+			untrackedCount: 0,
+			ignoredCount: 0,
+			hasSubmodules: false,
+			unmergedCommits: 0,
+			activePanes: [],
+			protectedReasons: [],
+			safeToRemove: true,
+			...overrides,
+		};
+	}
+
+	test("renders empty state, warnings, glyphs, counts, shortened homedir paths, and sanitizes untrusted text", () => {
+		const host = makeHost(24, 120);
+		const emptyOverlay = createWorktreesOverlay({
+			title: "Rex \x1b[31mworktrees\n\u202e",
+			initialWorktrees: [],
+			initialWarnings: ["warn \x1b[33mone\x1b[0m\nline", "warn two"],
+			host,
+			theme: markerTheme,
+			done: () => {},
+		});
+		const emptyLines = emptyOverlay.render(120);
+		expect(stripThemeTags(emptyLines[0]!)).toContain("Rex worktrees");
+		expect(stripThemeTags(emptyLines[0]!)).toContain("0 worktrees · 0 clean · 0 protected");
+		expect(emptyLines[1]).toBe("<warning>Warning: warn one line (+1 more)</warning>");
+		expect(emptyLines[2]).toBe("<dim>No managed worktrees found.</dim>");
+		expect(emptyLines[3]).toBe("<dim>j/k ↑/↓ move · Enter/f focus · x remove clean · q/Esc close</dim>");
+
+		const homePath = path.join(os.homedir(), ".omp", "agent", "omp-rex", "worktrees", "repo-1", "active-wt");
+		const active = wt("active-\x1b[31mwt\u202e\n", {
+			path: homePath,
+			branch: "omp-rex/active\u0007",
+			activePanes: [{ blockId: "block:a1", label: "worker-1" }],
+			protectedReasons: ["active pane (worker-1)"],
+			safeToRemove: false,
+		});
+		const dirty = wt("dirty-wt", {
+			path: "/tmp/worktrees/dirty\x1b[31m-wt\n",
+			branch: null,
+			modifiedCount: 2,
+			untrackedCount: 1,
+			unmergedCommits: 3,
+			protectedReasons: ["uncommitted changes (2 modified, 1 untracked)", "3 unmerged commits"],
+			safeToRemove: false,
+		});
+		const clean = wt("clean-wt", {
+			path: "/tmp/worktrees/clean-wt",
+			safeToRemove: true,
+		});
+
+		const overlay = createWorktreesOverlay({
+			title: "Worktrees",
+			initialWorktrees: [active, dirty, clean],
+			onRefresh: async () => ({ ok: true, worktrees: [] }),
+			host,
+			theme: markerTheme,
+			done: () => {},
+		});
+
+		const lines = overlay.render(140);
+		expect(lines).toHaveLength(5);
+		expect(stripThemeTags(lines[0]!)).toContain("3 worktrees · 1 clean · 2 protected");
+		expect(lines[1]).toBe(
+			`<accent>▸ ● active- wt [omp-rex/active]</accent><dim> · active pane (worker-1) · ~/.omp/agent/omp-rex/worktrees/repo-1/active-wt</dim>`,
+		);
+		expect(lines[2]).toBe(
+			"<warning>  △ dirty-wt [(detached)]</warning><dim> · uncommitted changes (2 modified, 1 untracked); 3 unmerged commits · /tmp/worktrees/dirty -wt</dim>",
+		);
+		expect(lines[3]).toBe(
+			"<dim>  ○ clean-wt [omp-rex/clean-wt] · clean · /tmp/worktrees/clean-wt</dim>",
+		);
+		expect(lines[4]).toBe(
+			"<dim>j/k ↑/↓ move · Enter/f focus · x remove clean · r refresh · q/Esc close</dim>",
+		);
+	});
+
+	test("navigates with j/k/arrows/u/d/PgUp/PgDn/g/G and clears inline notice when selection moves", () => {
+		const host = makeHost(14, 100); // 14 rows => viewport = 6
+		const items = Array.from({ length: 15 }, (_, i) => wt(`wt-${i + 1}`, { safeToRemove: false, protectedReasons: ["dirty"] }));
+		const results: WorktreesOverlayResult[] = [];
+		const overlay = createWorktreesOverlay({
+			title: "Worktrees",
+			initialWorktrees: items,
+			host,
+			done: (r) => results.push(r),
+		});
+
+		const body = () => overlay.render(100).slice(1, -1);
+		expect(body()).toHaveLength(6);
+		expect(body()[0]).toStartWith("▸ △ wt-1 ");
+
+		// d pages down and NEVER triggers removal even on clean items
+		const cleanHost = makeHost(14, 100);
+		const cleanResults: WorktreesOverlayResult[] = [];
+		const cleanItems = Array.from({ length: 10 }, (_, i) => wt(`clean-${i + 1}`));
+		const cleanOverlay = createWorktreesOverlay({
+			title: "Worktrees",
+			initialWorktrees: cleanItems,
+			host: cleanHost,
+			done: (r) => cleanResults.push(r),
+		});
+		cleanOverlay.handleInput("d");
+		expect(cleanResults).toEqual([]);
+		expect(cleanOverlay.render(100).slice(1, -1).some((l) => l.startsWith("▸ ○ clean-4 "))).toBe(true);
+
+		// Down navigation variants
+		overlay.handleInput("j");
+		overlay.handleInput("\x1b[B");
+		overlay.handleInput("\x1bOB");
+		expect(body()[3]).toStartWith("▸ △ wt-4 ");
+
+		// Set an inline notice on wt-4, then move -> notice disappears
+		overlay.handleInput("x");
+		expect(overlay.render(100)[1]).toContain("Protected: dirty. Use /rex worktrees rm wt-4 --force");
+		overlay.handleInput("j");
+		expect(overlay.render(100)[1]).not.toContain("Protected:");
+
+		// Page down, G, u, PgUp, k, Up, g
+		overlay.handleInput("d");
+		overlay.handleInput("\x1b[6~");
+		overlay.handleInput("G");
+		expect(body()[5]).toStartWith("▸ △ wt-15 ");
+		expect(body()[0]).toStartWith("  △ wt-10 ");
+
+		overlay.handleInput("u");
+		overlay.handleInput("\x1b[5~");
+		overlay.handleInput("k");
+		overlay.handleInput("\x1b[A");
+		overlay.handleInput("\x1bOA");
+		overlay.handleInput("g");
+		expect(body()[0]).toStartWith("▸ △ wt-1 ");
+		expect(results).toEqual([]);
+	});
+
+	test("handles f/Enter focus, inactive pane inline notice, x safe remove vs protected warning, and close keys", () => {
+		const host = makeHost(20, 120);
+		const active = wt("active-wt", {
+			activePanes: [{ blockId: "block:a1", label: "worker-1" }],
+			protectedReasons: ["active pane (worker-1)"],
+			safeToRemove: false,
+		});
+		const prot = wt("prot-wt", {
+			modifiedCount: 1,
+			protectedReasons: ["uncommitted changes (1 modified)"],
+			safeToRemove: false,
+		});
+		const clean = wt("clean-wt", { safeToRemove: true });
+
+		// Focus active pane via f, \r, \n, Kitty Enter
+		for (const key of ["f", "\r", "\n", "\x1b[13u"]) {
+			const out: WorktreesOverlayResult[] = [];
+			const ov = createWorktreesOverlay({
+				title: "Worktrees",
+				initialWorktrees: [active],
+				host: makeHost(),
+				done: (r) => out.push(r),
+			});
+			ov.handleInput(key);
+			expect(out).toEqual([{ action: "focus", blockId: "block:a1", label: "worker-1" }]);
+		}
+
+		// f/Enter on worktree with no active pane sets inline notice without closing
+		const inactiveResults: WorktreesOverlayResult[] = [];
+		const inactiveOv = createWorktreesOverlay({
+			title: "Worktrees",
+			initialWorktrees: [prot, clean],
+			initialWarnings: ["stale warning"],
+			host,
+			theme: markerTheme,
+			done: (r) => inactiveResults.push(r),
+		});
+		const rendersBeforeFocus = host.renderCount;
+		inactiveOv.handleInput("f");
+		expect(inactiveResults).toEqual([]);
+		expect(host.renderCount).toBe(rendersBeforeFocus + 1);
+		expect(inactiveOv.render(120)[1]).toBe("<warning>No active pane in prot-wt.</warning>");
+
+		// x on protected worktree sets inline warning notice and stays open
+		inactiveOv.handleInput("x");
+		expect(inactiveResults).toEqual([]);
+		expect(host.renderCount).toBe(rendersBeforeFocus + 2);
+		expect(inactiveOv.render(120)[1]).toBe(
+			"<warning>Protected: uncommitted changes (1 modified). Use /rex worktrees rm prot-wt --force</warning>",
+		);
+
+		// Move to clean-wt and press x -> remove
+		inactiveOv.handleInput("j");
+		inactiveOv.handleInput("x");
+		expect(inactiveResults).toEqual([{ action: "remove", worktree: clean }]);
+
+		// Unmodified Kitty CSI-u x (codepoint 120) works with lock bits
+		const kittyRemoveOut: WorktreesOverlayResult[] = [];
+		const kittyOv = createWorktreesOverlay({
+			title: "Worktrees",
+			initialWorktrees: [clean],
+			host: makeHost(),
+			done: (r) => kittyRemoveOut.push(r),
+		});
+		kittyOv.handleInput("\x1b[120::120;129u");
+		expect(kittyRemoveOut).toEqual([{ action: "remove", worktree: clean }]);
+
+		// Close keys: q, Esc, Ctrl+C, Kitty Esc, Kitty Ctrl+C
+		for (const closeKey of ["q", "\x1b", "\x03", "\x1b[27u", "\x1b[99;5u"]) {
+			const out: WorktreesOverlayResult[] = [];
+			const ov = createWorktreesOverlay({
+				title: "Worktrees",
+				initialWorktrees: [clean],
+				host: makeHost(),
+				done: (r) => out.push(r),
+			});
+			ov.handleInput(closeKey);
+			expect(out).toEqual([{ action: "close" }]);
+		}
+	});
+
+	test("runs single-flight refresh preserving selection by path and handles errors", async () => {
+		const host = makeHost(20, 120);
+		const w1 = wt("one", { path: "/tmp/wt/one" });
+		const w2 = wt("two", { path: "/tmp/wt/two" });
+		let calls = 0;
+		let resolveNext: ((res: WorktreesRefreshResult) => void) | undefined;
+
+		const overlay = createWorktreesOverlay({
+			title: "Worktrees",
+			initialWorktrees: [w1, w2],
+			onRefresh: () => {
+				calls++;
+				return new Promise((resolve) => {
+					resolveNext = resolve;
+				});
+			},
+			host,
+			theme: markerTheme,
+			done: () => {},
+		});
+
+		// Select second worktree
+		overlay.handleInput("j");
+		expect(stripThemeTags(overlay.render(120)[2]!)).toContain("two");
+
+		// Single-flight guard
+		overlay.handleInput("r");
+		overlay.handleInput("r");
+		expect(calls).toBe(1);
+		expect(stripThemeTags(overlay.render(120)[0]!)).toContain("refreshing…");
+
+		// Reordered list keeps selection by path on /tmp/wt/two
+		const w2Updated = wt("two-renamed", { path: "/tmp/wt/two", safeToRemove: false, protectedReasons: ["dirty"] });
+		resolveNext!({ ok: true, worktrees: [w2Updated, w1], warnings: ["scan partial"] });
+		await Promise.resolve();
+		await Promise.resolve();
+		const afterOk = overlay.render(120);
+		expect(stripThemeTags(afterOk[0]!)).not.toContain("refreshing…");
+		expect(stripThemeTags(afterOk[0]!)).toContain("2 worktrees · 1 clean · 1 protected");
+		expect(afterOk[1]).toBe("<warning>Warning: scan partial</warning>");
+		expect(stripThemeTags(afterOk[2]!)).toStartWith("▸ △ two-renamed");
+
+		// Failed refresh renders error banner and [refresh failed] header
+		overlay.handleInput("r");
+		resolveNext!({ ok: false, error: "git \x1b[31mfailed\x1b[0m\nnow" });
+		await Promise.resolve();
+		await Promise.resolve();
+		const afterErr = overlay.render(120);
+		expect(stripThemeTags(afterErr[0]!)).toContain("[refresh failed]");
+		expect(afterErr[1]).toBe("<error>git failed now</error>");
+
+		// Subsequent successful refresh clears error and clamps if selected path disappeared
+		overlay.handleInput("r");
+		resolveNext!({ ok: true, worktrees: [w1] });
+		await Promise.resolve();
+		await Promise.resolve();
+		const afterRecover = overlay.render(120);
+		expect(stripThemeTags(afterRecover[0]!)).not.toContain("[refresh failed]");
+		expect(stripThemeTags(afterRecover[1]!)).toStartWith("▸ ○ one");
+
+		// Rejected promise also turns into sanitized error banner
+		const rejectOverlay = createWorktreesOverlay({
+			title: "Worktrees",
+			initialWorktrees: [w1],
+			onRefresh: async () => {
+				throw new Error("boom\u0007\u202e!");
+			},
+			host: makeHost(),
+			theme: markerTheme,
+			done: () => {},
+		});
+		rejectOverlay.handleInput("r");
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(rejectOverlay.render(120)[1]).toBe("<error>boom !</error>");
+	});
+
+	test("rejects bracketed paste, Kitty release, and modified chords; enforces CJK clipping, short 1-3 row terminals, and idempotent dispose", async () => {
+		const cjkWt = wt("中文工作树", {
+			path: "/tmp/工作树/中文路径",
+			branch: "omp-rex/中文分支",
+			activePanes: [{ blockId: "block:cjk1", label: "中文" }],
+			protectedReasons: ["active pane (中文)"],
+			safeToRemove: false,
+		});
+		const cleanWt = wt("clean-2");
+		const guardResults: WorktreesOverlayResult[] = [];
+		const ansiTheme: RexUiTheme = { fg: (_c, t) => `\x1b[36m${t}\x1b[0m` };
+		const stripAnsi = (s: string): string => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+		const overlay = createWorktreesOverlay({
+			title: "中文工作树",
+			initialWorktrees: [cleanWt, cjkWt],
+			host: makeHost(16, 40),
+			theme: ansiTheme,
+			done: (r) => guardResults.push(r),
+		});
+
+		for (const width of [1, 10, 25, 40]) {
+			for (const line of overlay.render(width)) {
+				expect(displayCellWidth(stripAnsi(line))).toBeLessThanOrEqual(width);
+			}
+		}
+
+		// Bracketed paste, Kitty key release, and modified chords are rejected
+		overlay.handleInput("\x1b[200~xfq\x1b[201~");
+		overlay.handleInput("\x1b[120;1:3u"); // x release
+		overlay.handleInput("\x1b[120;5u"); // Ctrl+x
+		overlay.handleInput("\x1b[120;2u"); // Shift+x
+		overlay.handleInput("\x1b[13;5u"); // Ctrl+Enter
+		overlay.handleInput("\x1b[102;5u"); // Ctrl+f
+		expect(guardResults).toEqual([]);
+
+		// 1-row terminal renders [headerLine] only and disables selection actions
+		const oneRowResults: WorktreesOverlayResult[] = [];
+		const oneRow = createWorktreesOverlay({
+			title: "Worktrees",
+			initialWorktrees: [cleanWt],
+			host: makeHost(1, 80),
+			done: (r) => oneRowResults.push(r),
+		});
+		expect(oneRow.render(80)).toHaveLength(1);
+		oneRow.handleInput("j");
+		oneRow.handleInput("\r");
+		oneRow.handleInput("f");
+		oneRow.handleInput("x");
+		expect(oneRowResults).toEqual([]);
+		oneRow.handleInput("q");
+		expect(oneRowResults).toEqual([{ action: "close" }]);
+
+		// 2-row terminal renders [headerLine, selectedRow] and prioritizes [refresh failed] even at narrow widths
+		const twoRowErr = createWorktreesOverlay({
+			title: "Very Long Worktrees Title",
+			initialWorktrees: [cleanWt],
+			onRefresh: async () => ({ ok: false, error: "git timeout" }),
+			host: makeHost(2, 24),
+			done: () => {},
+		});
+		twoRowErr.handleInput("r");
+		await Promise.resolve();
+		await Promise.resolve();
+		const twoRowView = twoRowErr.render(24);
+		expect(twoRowView).toHaveLength(2);
+		expect(twoRowView[0]).toStartWith("[refresh failed]");
+		expect(twoRowView[1]).toContain("clean-2");
+
+		// Narrow terminal (< 12 cols) disables x/Enter/f so users never act on unreadable clipped rows
+		const narrowResults: WorktreesOverlayResult[] = [];
+		const narrowOv = createWorktreesOverlay({
+			title: "Worktrees",
+			initialWorktrees: [cleanWt],
+			host: makeHost(10, 6),
+			done: (r) => narrowResults.push(r),
+		});
+		narrowOv.render(6);
+		narrowOv.handleInput("x");
+		narrowOv.handleInput("\r");
+		narrowOv.handleInput("f");
+		narrowOv.handleInput("j");
+		expect(narrowResults).toEqual([]);
+		narrowOv.handleInput("q");
+		expect(narrowResults).toEqual([{ action: "close" }]);
+
+		// 2-row empty with banner renders [headerLine, banner]
+		const twoRowEmptyBanner = createWorktreesOverlay({
+			title: "Worktrees",
+			initialWorktrees: [],
+			initialWarnings: ["warn empty"],
+			host: makeHost(2, 80),
+			done: () => {},
+		});
+		const twoRowEmptyView = twoRowEmptyBanner.render(80);
+		expect(twoRowEmptyView).toHaveLength(2);
+		expect(twoRowEmptyView[1]).toBe("Warning: warn empty");
+
+		// 3-row terminal with banner renders [headerLine, banner, selectedRow]
+		const threeRowBannerOut: WorktreesOverlayResult[] = [];
+		const threeRowBanner = createWorktreesOverlay({
+			title: "Worktrees",
+			initialWorktrees: [cleanWt],
+			initialWarnings: ["1 warning"],
+			host: makeHost(3, 80),
+			done: (r) => threeRowBannerOut.push(r),
+		});
+		const threeRowView = threeRowBanner.render(80);
+		expect(threeRowView).toHaveLength(3);
+		expect(threeRowView[1]).toBe("Warning: 1 warning");
+		expect(threeRowView[2]).toContain("clean-2");
+		threeRowBanner.handleInput("x");
+		expect(threeRowBannerOut).toEqual([{ action: "remove", worktree: cleanWt }]);
+
+		// dispose() is idempotent, aborts in-flight refresh, and suppresses late callbacks
+		const disposeHost = makeHost();
+		const disposeResults: WorktreesOverlayResult[] = [];
+		let aborted = false;
+		let rejectRefresh: ((err: unknown) => void) | undefined;
+		const disposable = createWorktreesOverlay({
+			title: "Worktrees",
+			initialWorktrees: [cleanWt],
+			onRefresh: (signal) => {
+				signal.addEventListener("abort", () => {
+					aborted = true;
+				});
+				return new Promise((_, reject) => {
+					rejectRefresh = reject;
+				});
+			},
+			host: disposeHost,
+			done: (r) => disposeResults.push(r),
+		});
+		disposable.handleInput("r");
+		const rendersBefore = disposeHost.renderCount;
+		disposable.dispose();
+		disposable.dispose();
+		expect(aborted).toBe(true);
+		rejectRefresh!(new Error("aborted"));
+		await Promise.resolve();
+		await Promise.resolve();
+		disposable.handleInput("x");
+		disposable.handleInput("q");
 		expect(disposeHost.renderCount).toBe(rendersBefore);
 		expect(disposeResults).toEqual([]);
 	});

@@ -58,6 +58,7 @@ import {
 	createAgentsOverlay,
 	createLayoutOverlay,
 	createPeekOverlay,
+	createWorktreesOverlay,
 	type AgentsOverlayResult,
 	type AgentsRefreshResult,
 	type InteractiveRexUiComponent,
@@ -67,7 +68,18 @@ import {
 	type PickerItem,
 	type RexUiHostLike,
 	type RexUiTheme,
+	type WorktreesOverlayResult,
+	type WorktreesRefreshResult,
 } from "./rex-ui.ts";
+import {
+	WORKTREE_BRANCH_PREFIX,
+	createDefaultGitProcessPort,
+	formatManagedWorktreesList,
+	listManagedWorktrees,
+	pruneManagedWorktrees,
+	removeManagedWorktree,
+	type GitProcessPort,
+} from "./rex-worktrees.ts";
 import {
 	MAX_PRESET_NAME_CHARS,
 	collectSnapshotTerminalBlockIds,
@@ -200,6 +212,7 @@ export interface RexCommandDeps {
 		readonly path: string;
 		readonly initLuaPath: string;
 	};
+	readonly git?: GitProcessPort;
 	readonly env?: Readonly<NodeJS.ProcessEnv>;
 	readonly homeDir?: string;
 }
@@ -220,6 +233,7 @@ const SUBCOMMANDS = [
 	"open",
 	"forward",
 	"layout",
+	"worktrees",
 	"doctor",
 	"setup",
 ] as const;
@@ -257,6 +271,9 @@ const FOCUS_USAGE = "Usage: /rex focus <target> | /rex focus [--all]";
 const LAYOUT_USAGE = "Usage: /rex layout [list | save <name> [--force] [--description <text>] | <preset>]";
 const LAYOUT_SAVE_USAGE = "/rex layout save <name> [--force] [--description <text>]";
 const LAYOUT_SAVE_FLAGS = ["--force", "--description"] as const;
+const WORKTREES_USAGE = "/rex worktrees [ls | rm <name> [--force] | prune]";
+const WORKTREES_RM_USAGE = "/rex worktrees rm <name> [--force]";
+const WORKTREES_OPS = ["ls", "rm", "prune"] as const;
 const WATCH_USAGE =
 	"Usage: /rex watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake]";
 const PANES_USAGE = "/rex panes [--host <host> [--session <session>]]";
@@ -593,6 +610,42 @@ export function getRexArgumentCompletions(
 					if (flag === "--description" && hasDescription) continue;
 					if (flag.startsWith(currentLower)) {
 						out.push({ value: withSavePrefix(flag), label: flag });
+					}
+				}
+			}
+			return out.length > 0 ? out : null;
+		}
+		return null;
+	}
+
+	if (sub === "worktrees") {
+		if (leadingTokens.length === 1) {
+			const ops = WORKTREES_OPS.filter((op) => op.startsWith(current));
+			return ops.length > 0 ? ops.map((op) => ({ value: withPrefix(op), label: op })) : null;
+		}
+		if (leadingTokens[1]?.toLowerCase() === "rm") {
+			const afterRm = leadingTokens.slice(2);
+			const hasForce = afterRm.some((t) => t.toLowerCase() === "--force");
+			const hasTarget = afterRm.some((t) => !t.startsWith("-"));
+			const out: Array<{ value: string; label: string }> = [];
+			if (!hasForce && "--force".startsWith(current)) {
+				out.push({ value: withPrefix("--force"), label: "--force" });
+			}
+			if (!hasTarget && !current.startsWith("-")) {
+				const seen = new Set<string>();
+				for (const entry of registry?.list() ?? []) {
+					if (entry.host !== undefined || !entry.worktree) continue;
+					const branch = entry.worktree.branch;
+					const slug = branch.startsWith(WORKTREE_BRANCH_PREFIX)
+						? branch.slice(WORKTREE_BRANCH_PREFIX.length)
+						: branch;
+					if (!isUnambiguousCompletionToken(slug) || seen.has(slug.toLowerCase())) continue;
+					if (slug.toLowerCase().startsWith(current) || branch.toLowerCase().startsWith(current)) {
+						seen.add(slug.toLowerCase());
+						out.push({
+							value: withPrefix(slug),
+							label: `${display(slug, 64)} [${display(branch, 80)}]`,
+						});
 					}
 				}
 			}
@@ -3014,6 +3067,206 @@ async function handleLayout(
 	return { level, message: launched.summary };
 }
 
+async function handleWorktrees(
+	tokens: readonly string[],
+	deps: RexCommandDeps,
+): Promise<RexCommandResult> {
+	if (deps.signal?.aborted) return CANCELLED;
+	const op = (tokens[1] ?? "ls").toLowerCase();
+	const rest = tokens.slice(2);
+	const git = deps.git ?? createDefaultGitProcessPort();
+	const cwd = deps.cwd || process.cwd();
+	const baseOpts = {
+		cwd,
+		getTrackedPanes: () => deps.registry.list(),
+		env: deps.env,
+		homeDir: deps.homeDir,
+		signal: deps.signal,
+	};
+
+	if (op === "ls") {
+		if (rest.length > 0) {
+			return { level: "warning", message: `Usage: ${WORKTREES_USAGE}` };
+		}
+		const listed = await listManagedWorktrees(git, baseOpts);
+		if (deps.signal?.aborted) return CANCELLED;
+		if (!listed.ok) {
+			return {
+				level: listed.error === "aborted" ? "info" : "error",
+				message: listed.error === "aborted" ? "Cancelled." : display(listed.error, MAX_ERROR_CHARS),
+			};
+		}
+
+		if (deps.openCustomOverlay) {
+			let mounted = false;
+			try {
+				const outcome = await deps.openCustomOverlay<WorktreesOverlayResult>(
+					(hostUi, theme, done) => {
+						mounted = true;
+						return createWorktreesOverlay({
+							title: "Rex worktrees",
+							initialWorktrees: listed.worktrees,
+							initialWarnings: listed.warnings,
+							onRefresh: async (refreshSignal): Promise<WorktreesRefreshResult> => {
+								const refreshed = await listManagedWorktrees(git, {
+									...baseOpts,
+									signal: refreshSignal,
+								});
+								if (!refreshed.ok) return { ok: false, error: refreshed.error };
+								return {
+									ok: true,
+									worktrees: refreshed.worktrees,
+									warnings: refreshed.warnings,
+								};
+							},
+							host: hostUi,
+							theme,
+							done,
+						});
+					},
+					{ overlay: true, signal: deps.signal },
+				);
+				if (deps.signal?.aborted) return CANCELLED;
+				if (mounted) {
+					if (outcome?.action === "focus") {
+						return focusBlockById(outcome.blockId, outcome.label, deps);
+					}
+					if (outcome?.action === "remove") {
+						const removed = await removeManagedWorktree(git, {
+							...baseOpts,
+							target: outcome.worktree.slug,
+							expectedPath: outcome.worktree.path,
+							expectedBranch: outcome.worktree.branch,
+							expectedHead: outcome.worktree.headCommit,
+							force: false,
+						});
+						if (deps.signal?.aborted) return CANCELLED;
+						if (!removed.ok) {
+							return {
+								level: removed.protected ? "warning" : "error",
+								message: display(removed.error, MAX_ERROR_CHARS),
+							};
+						}
+						const branchNote = removed.branchDeleted && removed.removed.branch
+							? ` and deleted branch ${display(removed.removed.branch, 80)}`
+							: "";
+						const msg = `Removed managed worktree ${display(removed.removed.slug, 64)}${branchNote}.`;
+						return {
+							level: removed.warning ? "warning" : "info",
+							message: removed.warning
+								? `${msg}\nWarning: ${display(removed.warning, MAX_ERROR_CHARS)}`
+								: msg,
+						};
+					}
+					return { level: "info", message: "Closed managed worktrees." };
+				}
+				// Host exposes `custom()` without mounting (e.g. RPC mode): fall through to formatted text.
+			} catch (err) {
+				if (deps.signal?.aborted) return CANCELLED;
+				return {
+					level: "error",
+					message: `Worktrees overlay failed: ${display(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS)}`,
+				};
+			}
+		}
+
+		return {
+			level: listed.warnings.length > 0 ? "warning" : "info",
+			message: formatManagedWorktreesList(listed),
+		};
+	}
+
+	if (op === "rm") {
+		let target: string | undefined;
+		let force = false;
+		for (const token of rest) {
+			const lower = token.toLowerCase();
+			if (lower === "--force") {
+				if (force) return { level: "warning", message: `Duplicate --force option. Usage: ${WORKTREES_RM_USAGE}` };
+				force = true;
+				continue;
+			}
+			if (token.startsWith("-")) {
+				return {
+					level: "warning",
+					message: `Unknown /rex worktrees rm option "${display(token, 40)}". Usage: ${WORKTREES_RM_USAGE}`,
+				};
+			}
+			if (target !== undefined) {
+				return {
+					level: "warning",
+					message: `Unexpected argument "${display(token, 40)}". Usage: ${WORKTREES_RM_USAGE}`,
+				};
+			}
+			target = token;
+		}
+		if (!target) {
+			return { level: "warning", message: `Usage: ${WORKTREES_RM_USAGE}` };
+		}
+		const removed = await removeManagedWorktree(git, { ...baseOpts, target, force });
+		if (deps.signal?.aborted) return CANCELLED;
+		if (!removed.ok) {
+			return {
+				level: removed.protected ? "warning" : "error",
+				message: display(removed.error, MAX_ERROR_CHARS),
+			};
+		}
+		const branchNote =
+			removed.branchDeleted && removed.removed.branch
+				? ` and deleted branch ${display(removed.removed.branch, 80)}`
+				: "";
+		const msg = `Removed managed worktree ${display(removed.removed.slug, 64)}${branchNote}.`;
+		return {
+			level: removed.warning ? "warning" : "info",
+			message: removed.warning
+				? `${msg}\nWarning: ${display(removed.warning, MAX_ERROR_CHARS)}`
+				: msg,
+		};
+	}
+
+	if (op === "prune") {
+		if (rest.length > 0) {
+			return { level: "warning", message: `Usage: ${WORKTREES_USAGE}` };
+		}
+		const pruned = await pruneManagedWorktrees(git, baseOpts);
+		if (deps.signal?.aborted) return CANCELLED;
+		if (!pruned.ok) {
+			return {
+				level: pruned.error === "aborted" ? "info" : "error",
+				message: pruned.error === "aborted" ? "Cancelled." : display(pruned.error, MAX_ERROR_CHARS),
+			};
+		}
+		const lines: string[] = [];
+		if (pruned.removed.length > 0) {
+			lines.push(
+				`Removed ${pruned.removed.length} clean managed ${pruned.removed.length === 1 ? "worktree" : "worktrees"}: ${pruned.removed.map((w) => display(w.slug, 64)).join(", ")}.`,
+			);
+		} else {
+			lines.push("No clean managed worktrees to remove.");
+		}
+		if (pruned.skippedProtected.length > 0) {
+			lines.push(
+				`Kept ${pruned.skippedProtected.length} protected ${pruned.skippedProtected.length === 1 ? "worktree" : "worktrees"}:`,
+			);
+			for (const wt of pruned.skippedProtected) {
+				lines.push(`  - ${display(wt.slug, 64)} (${wt.protectedReasons.join("; ")})`);
+			}
+		}
+		for (const warning of pruned.warnings) {
+			lines.push(`Warning: ${display(warning, MAX_ERROR_CHARS)}`);
+		}
+		return {
+			level: pruned.warnings.length > 0 ? "warning" : "info",
+			message: lines.join("\n"),
+		};
+	}
+
+	return {
+		level: "warning",
+		message: `Unknown /rex worktrees subcommand "${display(op, 40)}". Usage: ${WORKTREES_USAGE}`,
+	};
+}
+
 function buildDoctorDeps(deps: RexCommandDeps) {
 	return {
 		rex: deps.rex,
@@ -3112,6 +3365,8 @@ export async function runRexCommand(
 			return handleForward(tokens, deps);
 		case "layout":
 			return handleLayout(tokens, rawArgs, deps);
+		case "worktrees":
+			return handleWorktrees(tokens, deps);
 		case "doctor":
 			return handleDoctor(tokens, deps);
 		case "setup":
@@ -3121,7 +3376,7 @@ export async function runRexCommand(
 		default:
 			return {
 				level: "warning",
-				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | doctor | setup [--dry-run|--apply] | panes [--host <host> [--session <session>]] | agents [--all] [--blocked] [--self] [--host <host> [--session <session>]] | focus <target> | focus [--all] | peek [<target>] [--lines N] | widget [on|off|auto] | watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | layout [list | save <name> [--force] [--description <text>] | <preset>] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
+				message: `Unknown /rex subcommand "${sub}". Usage: /rex [status | doctor | setup [--dry-run|--apply] | panes [--host <host> [--session <session>]] | agents [--all] [--blocked] [--self] [--host <host> [--session <session>]] | focus <target> | focus [--all] | peek [<target>] [--lines N] | widget [on|off|auto] | watch [--host <host> [--session <session>]] <target> [--writable|--readonly] [--wake|--no-wake] | unwatch <target> | clean | hosts [--check] | open [<target|url|path>] [--url-only] | forward [ls | close [<id> | --all | --orphaned]] | layout [list | save <name> [--force] [--description <text>] | <preset>] | worktrees [ls | rm <name> [--force] | prune] | rule [full|minimal] [--write] [--env|--no-env] | lua [full|minimal] [--write] [--env|--no-env] [--no-actions]]`,
 			};
 	}
 }

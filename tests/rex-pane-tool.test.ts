@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -18,6 +19,7 @@ import {
 	type SessionClientSummary,
 } from "../src/rex-clients.ts";
 import { createRexPaneTool, type RexPaneToolDefinition } from "../src/rex-pane-tool.ts";
+import { createDefaultGitProcessPort } from "../src/rex-worktrees.ts";
 import {
 	REX_TERMINAL_CREATOR,
 	createRexClient,
@@ -5549,5 +5551,443 @@ describe("rex_pane Phase 7 terminal safety and introspection (send guard, inspec
 		const inspectNoSess = await tool.execute("6", { action: "inspect", target: "orphan-remote" });
 		expect(inspectNoSess.isError).toBeFalsy();
 		expect(inspectNoSess.content[0]!.text).toContain("no recorded Rex session on host studio");
+	});
+
+	describe("worker worktrees", () => {
+		const wtTmpDirs: string[] = [];
+		const mkTmp = (prefix: string): string => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+			wtTmpDirs.push(dir);
+			return dir;
+		};
+		const initRepo = (): { repoRoot: string; firstCommit: string } => {
+			const dir = mkTmp("omp-rex-tool-repo-");
+			execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+			execFileSync("git", ["config", "user.email", "test@example.com"], {
+				cwd: dir,
+				stdio: "ignore",
+			});
+			execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
+			fs.writeFileSync(path.join(dir, "README.md"), "# v1\n");
+			execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
+			execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+			const firstCommit = execFileSync("git", ["rev-parse", "HEAD"], {
+				cwd: dir,
+				encoding: "utf8",
+			}).trim();
+			fs.writeFileSync(path.join(dir, "README.md"), "# v2\n");
+			execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
+			execFileSync("git", ["commit", "-m", "second"], { cwd: dir, stdio: "ignore" });
+			return { repoRoot: fs.realpathSync(dir), firstCommit };
+		};
+
+		afterEach(() => {
+			while (wtTmpDirs.length > 0) {
+				fs.rmSync(wtTmpDirs.pop()!, { recursive: true, force: true });
+			}
+		});
+
+		test("schema uses anyOf (never oneOf) for worktree and defines worktreeBase", () => {
+			const proc = createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout: "" }) });
+			const tool = createRexPaneTool({
+				rex: createRexClient({ processPort: proc }),
+				registry: createPaneRegistry("block:self"),
+				config: DEFAULT_CONFIG,
+				rexBlock: "block:self",
+				subscribeBlockEvents: noEventTap,
+				recordProbedStatus: noProbeSink,
+				resolveSessionId: async () => "session:s1",
+				onRegistryChanged: () => {},
+			});
+			const props = tool.parameters.properties as Record<string, Record<string, unknown>>;
+			expect(props.worktree).toBeDefined();
+			expect(props.worktree!.anyOf).toEqual([{ type: "boolean" }, { type: "string" }]);
+			expect(props.worktree!.oneOf).toBeUndefined();
+			expect(props.worktreeBase).toMatchObject({ type: "string" });
+			expect(JSON.stringify(tool.parameters)).not.toContain('"oneOf"');
+		});
+
+		test("rejects worktree and worktreeBase on non-worker actions and rejects remote host", async () => {
+			const proc = createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout: "" }) });
+			const registry = createPaneRegistry("block:self");
+			registry.addOwned({ blockId: "block:01a2-p1", label: "p1", placement: "split-right", createdAt: 1 });
+			const tool = createRexPaneTool({
+				rex: createRexClient({ processPort: proc }),
+				registry,
+				config: DEFAULT_CONFIG,
+				rexBlock: "block:self",
+				subscribeBlockEvents: noEventTap,
+				recordProbedStatus: noProbeSink,
+				resolveSessionId: async () => "session:s1",
+				onRegistryChanged: () => {},
+			});
+
+			for (const action of ["spawn", "list", "read", "send", "close", "wait", "inspect"] as const) {
+				const resWt = await tool.execute("nw1", {
+					action,
+					target: "p1",
+					command: ["echo", "hi"],
+					worktree: true,
+				});
+				expect(resWt.isError).toBe(true);
+				expect(resWt.content[0]!.text).toContain("only to worker");
+
+				const resWtFalse = await tool.execute("nw2", {
+					action,
+					target: "p1",
+					command: ["echo", "hi"],
+					worktree: false,
+				});
+				expect(resWtFalse.isError).toBe(true);
+				expect(resWtFalse.content[0]!.text).toContain("only to worker");
+
+				const resBase = await tool.execute("nw3", {
+					action,
+					target: "p1",
+					command: ["echo", "hi"],
+					worktreeBase: "main",
+				});
+				expect(resBase.isError).toBe(true);
+				expect(resBase.content[0]!.text).toContain("only to worker");
+			}
+
+			const remoteWt = await tool.execute("rw1", {
+				action: "worker",
+				prompt: "Fix tests",
+				host: "studio",
+				worktree: "fix-tests",
+			});
+			expect(remoteWt.isError).toBe(true);
+			expect(remoteWt.content[0]!.text).toContain("local workers, not remote hosts");
+			expect(proc.calls).toEqual([]);
+		});
+
+		test("spawns worker in isolated worktree (non-wait and wait+closeOnExit) without deleting worktree on pane close", async () => {
+			const { repoRoot, firstCommit } = initRepo();
+			const homeDir = mkTmp("omp-rex-tool-home-");
+			let n = 0;
+			const closed: string[] = [];
+			const proc = createMemoryRexProcessAdapter({
+				exec: (_bin, args) => {
+					if (args[0] === "split") {
+						return { ok: true, stdout: JSON.stringify({ block_ids: [`block:01a2-wt00${++n}`] }) };
+					}
+					if (args[0] === "wait") {
+						return { ok: true, stdout: JSON.stringify({ exit_code: 0 }) };
+					}
+					if (args[0] === "capture") {
+						return { ok: true, stdout: "worker done\n" };
+					}
+					if (args[0] === "block" && args[1] === "close") {
+						closed.push(...args.slice(2));
+						return { ok: true, stdout: "" };
+					}
+					return { ok: true, stdout: "" };
+				},
+			});
+
+			const registry = createPaneRegistry("block:self");
+			const tool = createRexPaneTool({
+				rex: createRexClient({ processPort: proc }),
+				registry,
+				config: DEFAULT_CONFIG,
+				rexBlock: "block:self",
+				subscribeBlockEvents: noEventTap,
+				recordProbedStatus: noProbeSink,
+				ompBinPath: "/usr/local/bin/omp",
+				env: {},
+				git: createDefaultGitProcessPort(),
+				homeDir,
+				resolveSessionId: async () => "session:s1",
+				onRegistryChanged: () => {},
+				nowMs: () => 1000,
+			});
+
+			// 1. Non-wait worker with named worktree and worktreeBase
+			const res = await tool.execute(
+				"wt-nw",
+				{
+					action: "worker",
+					prompt: "Implement feature",
+					label: "feat-worker",
+					worktree: "feat-x",
+					worktreeBase: firstCommit,
+				},
+				undefined,
+				undefined,
+				{ cwd: repoRoot },
+			);
+			expect(res.isError).toBeFalsy();
+			const details = res.details as {
+				worktree?: { path: string; branch: string; repoRoot: string };
+			};
+			expect(details.worktree).toBeDefined();
+			expect(details.worktree!.branch).toBe("omp-rex/feat-x");
+			expect(details.worktree!.repoRoot).toBe(repoRoot);
+			expect(fs.existsSync(details.worktree!.path)).toBe(true);
+			expect(fs.readFileSync(path.join(details.worktree!.path, "README.md"), "utf8")).toBe("# v1\n");
+			expect(res.content[0]!.text).toContain(
+				`worktree: ${details.worktree!.path} (branch omp-rex/feat-x)`,
+			);
+
+			const splitCall = proc.calls.find((c) => c.args[0] === "split");
+			expect(splitCall!.args).toContain(`--cwd=${details.worktree!.path}`);
+			expect(registry.get("block:01a2-wt001")?.worktree).toEqual(details.worktree);
+
+			// 2. Auto-named worktree with wait=true and closeOnExit=true preserves worktree on exit
+			const waitRes = await tool.execute(
+				"wt-w",
+				{
+					action: "worker",
+					mode: "print",
+					prompt: "Run checks",
+					label: "check-worker",
+					worktree: true,
+					wait: true,
+					closeOnExit: true,
+				},
+				undefined,
+				undefined,
+				{ cwd: repoRoot },
+			);
+			expect(waitRes.isError).toBeFalsy();
+			const waitDetails = waitRes.details as {
+				closed?: boolean;
+				worktree?: { path: string; branch: string; repoRoot: string };
+			};
+			expect(waitDetails.closed).toBe(true);
+			expect(waitDetails.worktree).toBeDefined();
+			expect(waitDetails.worktree!.branch).toMatch(/^omp-rex\/check-worker-[0-9a-f]{6}$/);
+			expect(waitDetails.worktree!.repoRoot).toBe(repoRoot);
+			expect(closed).toEqual(["block:01a2-wt002"]);
+			expect(registry.has("block:01a2-wt002")).toBe(false);
+			// Closing the pane MUST NOT delete the worktree or its branch.
+			expect(fs.existsSync(waitDetails.worktree!.path)).toBe(true);
+			const wtList = execFileSync("git", ["worktree", "list", "--porcelain"], {
+				cwd: repoRoot,
+				encoding: "utf8",
+			});
+			expect(wtList).toContain(waitDetails.worktree!.path);
+		});
+
+		test("rolls back created worktree and branch when spawnBlock fails", async () => {
+			const { repoRoot } = initRepo();
+			const homeDir = mkTmp("omp-rex-tool-home-rb-");
+			const proc = createMemoryRexProcessAdapter({
+				exec: (_bin, args) => {
+					if (args[0] === "split") {
+						return { ok: false, error: "rex_split_failed" };
+					}
+					return { ok: true, stdout: "" };
+				},
+			});
+			const registry = createPaneRegistry("block:self");
+			const tool = createRexPaneTool({
+				rex: createRexClient({ processPort: proc }),
+				registry,
+				config: DEFAULT_CONFIG,
+				rexBlock: "block:self",
+				subscribeBlockEvents: noEventTap,
+				recordProbedStatus: noProbeSink,
+				env: {},
+				git: createDefaultGitProcessPort(),
+				homeDir,
+				resolveSessionId: async () => "session:s1",
+				onRegistryChanged: () => {},
+			});
+
+			const res = await tool.execute(
+				"wt-rb",
+				{
+					action: "worker",
+					prompt: "Should roll back",
+					worktree: "rollback-me",
+				},
+				undefined,
+				undefined,
+				{ cwd: repoRoot },
+			);
+			expect(res.isError).toBe(true);
+			expect(res.content[0]!.text).toContain("Failed to spawn omp worker pane");
+			expect(registry.list()).toEqual([]);
+
+			const branches = execFileSync("git", ["branch", "--list", "omp-rex/rollback-me"], {
+				cwd: repoRoot,
+				encoding: "utf8",
+			}).trim();
+			expect(branches).toBe("");
+			const wtList = execFileSync("git", ["worktree", "list", "--porcelain"], {
+				cwd: repoRoot,
+				encoding: "utf8",
+			});
+			expect(wtList).not.toContain("rollback-me");
+
+			// Ambiguous spawn outcome (e.g. invalid_rex_json after pane may have started) retains worktree instead of rolling back
+			const ambiguousProc = createMemoryRexProcessAdapter({
+				exec: (_bin, args) => {
+					if (args[0] === "split") {
+						return { ok: true, stdout: "not-json" };
+					}
+					return { ok: true, stdout: "" };
+				},
+			});
+			const ambiguousTool = createRexPaneTool({
+				rex: createRexClient({ processPort: ambiguousProc }),
+				registry,
+				config: DEFAULT_CONFIG,
+				rexBlock: "block:self",
+				subscribeBlockEvents: noEventTap,
+				recordProbedStatus: noProbeSink,
+				env: {},
+				git: createDefaultGitProcessPort(),
+				homeDir,
+				resolveSessionId: async () => "session:s1",
+				onRegistryChanged: () => {},
+			});
+			const ambiguousRes = await ambiguousTool.execute(
+				"wt-amb",
+				{ action: "worker", prompt: "Ambiguous spawn", worktree: "keep-on-ambiguous" },
+				undefined,
+				undefined,
+				{ cwd: repoRoot },
+			);
+			expect(ambiguousRes.isError).toBe(true);
+			expect(ambiguousRes.content[0]!.text).toContain("Retained worktree");
+			expect(ambiguousRes.content[0]!.text).toContain("omp-rex/keep-on-ambiguous");
+			expect(ambiguousRes.content[0]!.text).toContain("ambiguous");
+			const keptBranches = execFileSync("git", ["branch", "--list", "omp-rex/keep-on-ambiguous"], {
+				cwd: repoRoot,
+				encoding: "utf8",
+			}).trim();
+			expect(keptBranches).toContain("omp-rex/keep-on-ambiguous");
+			const keptWtList = execFileSync("git", ["worktree", "list", "--porcelain"], {
+				cwd: repoRoot,
+				encoding: "utf8",
+			});
+			expect(keptWtList).toContain("keep-on-ambiguous");
+
+			// Retained ambiguous worktree MUST be protected against same-session prune, and context deadline / output_too_large also retain
+			const { pruneManagedWorktrees } = await import("../src/rex-worktrees.ts");
+			const pruneAfterAmbiguous = await pruneManagedWorktrees(createDefaultGitProcessPort(), {
+				cwd: repoRoot,
+				trackedPanes: registry.list(),
+				homeDir,
+				env: {},
+			});
+			expect(pruneAfterAmbiguous.ok).toBe(true);
+			if (pruneAfterAmbiguous.ok) {
+				expect(pruneAfterAmbiguous.removed).toEqual([]);
+				expect(pruneAfterAmbiguous.skippedProtected.some((w) => w.slug === "keep-on-ambiguous")).toBe(true);
+			}
+
+			for (const [slug, errStr] of [
+				["keep-deadline", "rpc error: context deadline exceeded"],
+				["keep-large", "rex_output_too_large"],
+			] as const) {
+				const errProc = createMemoryRexProcessAdapter({
+					exec: (_bin, args) => (args[0] === "split" ? { ok: false, error: errStr } : { ok: true, stdout: "" }),
+				});
+				const errTool = createRexPaneTool({
+					rex: createRexClient({ processPort: errProc }),
+					registry,
+					config: DEFAULT_CONFIG,
+					rexBlock: "block:self",
+					subscribeBlockEvents: noEventTap,
+					recordProbedStatus: noProbeSink,
+					env: {},
+					git: createDefaultGitProcessPort(),
+					homeDir,
+					resolveSessionId: async () => "session:s1",
+					onRegistryChanged: () => {},
+				});
+				const errRes = await errTool.execute(
+					`wt-${slug}`,
+					{ action: "worker", prompt: "Ambiguous", worktree: slug },
+					undefined,
+					undefined,
+					{ cwd: repoRoot },
+				);
+				expect(errRes.isError).toBe(true);
+				expect(errRes.content[0]!.text).toContain("Retained worktree");
+				const br = execFileSync("git", ["branch", "--list", `omp-rex/${slug}`], {
+					cwd: repoRoot,
+					encoding: "utf8",
+				}).trim();
+				expect(br).toContain(`omp-rex/${slug}`);
+			}
+		});
+
+		test("returns error without spawning when worktree creation fails or signal aborts before spawn", async () => {
+			const nonGitDir = mkTmp("omp-rex-nongit-");
+			const homeDir = mkTmp("omp-rex-home-fail-");
+			const proc = createMemoryRexProcessAdapter({ exec: () => ({ ok: true, stdout: "" }) });
+			const registry = createPaneRegistry("block:self");
+			const tool = createRexPaneTool({
+				rex: createRexClient({ processPort: proc }),
+				registry,
+				config: DEFAULT_CONFIG,
+				rexBlock: "block:self",
+				subscribeBlockEvents: noEventTap,
+				recordProbedStatus: noProbeSink,
+				env: {},
+				git: createDefaultGitProcessPort(),
+				homeDir,
+				resolveSessionId: async () => "session:s1",
+				onRegistryChanged: () => {},
+			});
+
+			const nonGitRes = await tool.execute(
+				"wt-ng",
+				{ action: "worker", prompt: "Work", worktree: "feat-ng" },
+				undefined,
+				undefined,
+				{ cwd: nonGitDir },
+			);
+			expect(nonGitRes.isError).toBe(true);
+			expect(nonGitRes.content[0]!.text).toContain("Not inside a Git repository");
+			expect(proc.calls.some((c) => c.args[0] === "split")).toBe(false);
+
+			// Signal aborted during git worktree add rolls back / aborts without calling spawnBlock
+			const { repoRoot } = initRepo();
+			const ac = new AbortController();
+			const realGit = createDefaultGitProcessPort();
+			const abortingGit: typeof realGit = {
+				async exec(args, cwd, timeoutMs, signal) {
+					const res = await realGit.exec(args, cwd, timeoutMs, signal);
+					if (args[0] === "worktree" && args[1] === "add") {
+						ac.abort();
+					}
+					return res;
+				},
+			};
+			const abortTool = createRexPaneTool({
+				rex: createRexClient({ processPort: proc }),
+				registry,
+				config: DEFAULT_CONFIG,
+				rexBlock: "block:self",
+				subscribeBlockEvents: noEventTap,
+				recordProbedStatus: noProbeSink,
+				env: {},
+				git: abortingGit,
+				homeDir,
+				resolveSessionId: async () => "session:s1",
+				onRegistryChanged: () => {},
+			});
+			const abortRes = await abortTool.execute(
+				"wt-ab",
+				{ action: "worker", prompt: "Abort test", worktree: "abort-me" },
+				ac.signal,
+				undefined,
+				{ cwd: repoRoot },
+			);
+			expect(abortRes.isError).toBe(true);
+			expect(abortRes.content[0]!.text).toContain("aborted");
+			expect(proc.calls.some((c) => c.args[0] === "split")).toBe(false);
+			const branches = execFileSync("git", ["branch", "--list", "omp-rex/abort-me"], {
+				cwd: repoRoot,
+				encoding: "utf8",
+			}).trim();
+			expect(branches).toBe("");
+		});
 	});
 });

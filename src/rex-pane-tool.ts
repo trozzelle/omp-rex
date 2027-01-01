@@ -113,6 +113,14 @@ import {
 	type RexUiTheme,
 	type ToolRenderOptions,
 } from "./rex-ui.ts";
+import {
+	createDefaultGitProcessPort,
+	createWorkerWorktree,
+	rollbackWorkerWorktree,
+	updateWorkerWorktreeLeaseState,
+	type CreatedWorkerWorktree,
+	type GitProcessPort,
+} from "./rex-worktrees.ts";
 import { sanitizeSingleLine } from "./text.ts";
 import { clearUnrefTimer, setUnrefTimer } from "./timers.ts";
 
@@ -147,6 +155,7 @@ const VALID_ACTIONS: ReadonlySet<string> = new Set(REX_PANE_ACTIONS);
 /** Actions that take `host`/`session` themselves (handoff rejects them); every other action follows a tracked pane to its host. */
 const HOST_OPTION_ACTIONS: Readonly<Record<string, true>> = { spawn: true, worker: true, agents: true, handoff: true };
 const CLIPBOARD_ONLY_PARAMS = ["clipboardId", "offset", "maxBytes"] as const;
+const WORKER_WORKTREE_ONLY_PARAMS = ["worktree", "worktreeBase"] as const;
 
 export interface RexPaneToolParams {
 	readonly action: RexPaneAction;
@@ -179,6 +188,10 @@ export interface RexPaneToolParams {
 	readonly noSession?: boolean;
 	readonly maxTime?: string;
 	readonly maxCost?: number;
+	/** For worker (local only): run in an isolated Git worktree (true for auto-named branch, or a branch suffix). */
+	readonly worktree?: boolean | string;
+	/** For worker with worktree: Git ref/commit to branch from (default HEAD). */
+	readonly worktreeBase?: string;
 	readonly wait?: boolean;
 	readonly waitFor?: WaitForMode;
 	readonly stopOnBlocked?: boolean;
@@ -311,6 +324,8 @@ export interface RexPaneToolDeps {
 	readonly ompBinPath?: string;
 	/** Source for the omp profile variables forwarded to workers (defaults to process.env). */
 	readonly env?: Readonly<Record<string, string | undefined>>;
+	readonly git?: GitProcessPort;
+	readonly homeDir?: string;
 	readonly nowMs?: () => number;
 	readonly setTimer?: (fn: () => void, delayMs: number) => unknown;
 	readonly clearTimer?: (handle: unknown) => void;
@@ -2093,6 +2108,21 @@ async function handleAgents(
 	});
 }
 
+function isAmbiguousSpawnFailure(error: string, signal?: AbortSignal): boolean {
+	if (signal?.aborted === true) return true;
+	if (
+		error === "aborted" ||
+		error === "rex_timeout" ||
+		error === "rex_output_too_large" ||
+		error === "invalid_rex_json"
+	) {
+		return true;
+	}
+	return /timed?\s*out|context deadline exceeded|context canceled|broken pipe|connection reset|\bEOF\b|exited with signal/i.test(
+		error,
+	);
+}
+
 async function handleWorker(
 	raw: Record<string, unknown>,
 	deps: RexPaneToolDeps,
@@ -2113,6 +2143,9 @@ async function handleWorker(
 	const remote = validateRemoteArgs(raw, "worker");
 	if (!remote.ok) return remote.result;
 	const { host } = remote.value;
+	if (worker.options.worktree !== undefined && host !== undefined) {
+		return errorResult("worker worktree isolation is supported only for local workers, not remote hosts.");
+	}
 
 	const { mode } = worker.options;
 	// A remote host runs omp from its own PATH, never this machine's path.
@@ -2131,13 +2164,49 @@ async function handleWorker(
 
 	const placement = await resolveSpawnPlacement(deps, layout.value.placement, host, session.sessionId, signal);
 	if (placement === null) return errorResult("rex_pane worker aborted.");
-	const { label, cwd } = resolveSpawnLabelAndCwd(
+	const { label, cwd: resolvedCwd } = resolveSpawnLabelAndCwd(
 		{ command, ...labelCwd.value },
 		deps.registry,
 		ctx,
 		"omp-worker",
 		host !== undefined,
 	);
+
+	let cwd = resolvedCwd;
+	let createdWorktree: CreatedWorkerWorktree | undefined;
+	const git =
+		worker.options.worktree !== undefined
+			? (deps.git ?? createDefaultGitProcessPort())
+			: undefined;
+	if (worker.options.worktree !== undefined && git) {
+		const sourceCwd = resolvedCwd ?? ctx?.cwd ?? process.cwd();
+		const created = await createWorkerWorktree(git, {
+			sourceCwd,
+			worktree: worker.options.worktree,
+			label,
+			baseRef: worker.options.worktreeBase,
+			initialLeaseState: "pending",
+			env: deps.env,
+			homeDir: deps.homeDir,
+			signal,
+		});
+		if (!created.ok) {
+			return errorResult(created.error);
+		}
+		createdWorktree = created.worktree;
+		cwd = createdWorktree.path;
+		if (signal?.aborted) {
+			try {
+				await rollbackWorkerWorktree(git, createdWorktree, {
+					env: deps.env,
+					homeDir: deps.homeDir,
+				});
+			} catch {
+				// Best-effort rollback on abort.
+			}
+			return errorResult("rex_pane worker aborted.");
+		}
+	}
 
 	const spawned = await deps.rex.spawnBlock(
 		{
@@ -2157,9 +2226,52 @@ async function handleWorker(
 		signal,
 	);
 	if (!spawned.ok) {
-		return errorResult(`Failed to spawn omp worker pane: ${display(spawned.error)}`);
+		let worktreeNote = "";
+		if (createdWorktree && git) {
+			// Retain the checkout whenever server-side pane creation cannot be ruled out.
+			const ambiguous = isAmbiguousSpawnFailure(spawned.error, signal);
+			if (ambiguous) {
+				updateWorkerWorktreeLeaseState(createdWorktree, "ambiguous", {
+					env: deps.env,
+					homeDir: deps.homeDir,
+				});
+				worktreeNote = ` Retained worktree ${display(createdWorktree.path, MAX_CWD_DISPLAY_CHARS)} (branch ${createdWorktree.branch}) because spawn outcome was ambiguous; clean up via /rex worktrees if unused.`;
+			} else {
+				try {
+					const rolled = await rollbackWorkerWorktree(git, createdWorktree, {
+						env: deps.env,
+						homeDir: deps.homeDir,
+					});
+					if (!rolled.ok) {
+						updateWorkerWorktreeLeaseState(createdWorktree, "ambiguous", {
+							env: deps.env,
+							homeDir: deps.homeDir,
+						});
+						worktreeNote = ` Worktree ${display(createdWorktree.path, MAX_CWD_DISPLAY_CHARS)} (branch ${createdWorktree.branch}) was retained (${display(rolled.error)}).`;
+					} else if (!rolled.branchDeleted) {
+						worktreeNote = ` Worktree was rolled back, but branch ${createdWorktree.branch} could not be deleted.`;
+					}
+				} catch (err) {
+					updateWorkerWorktreeLeaseState(createdWorktree, "ambiguous", {
+						env: deps.env,
+						homeDir: deps.homeDir,
+					});
+					const msg = err instanceof Error ? err.message : String(err);
+					worktreeNote = ` Worktree ${display(createdWorktree.path, MAX_CWD_DISPLAY_CHARS)} (branch ${createdWorktree.branch}) was retained (${display(msg)}).`;
+				}
+			}
+		}
+		return errorResult(`Failed to spawn omp worker pane: ${display(spawned.error)}${worktreeNote}`);
 	}
 	if (spawned.warning) warnings.push(display(spawned.warning));
+
+	const worktreeInfo = createdWorktree
+		? {
+				path: createdWorktree.path,
+				branch: createdWorktree.branch,
+				repoRoot: createdWorktree.repoRoot,
+			}
+		: undefined;
 
 	const entry = deps.registry.addOwned({
 		blockId: spawned.blockId,
@@ -2167,11 +2279,18 @@ async function handleWorker(
 		placement: spawned.placement,
 		command,
 		cwd,
+		...(worktreeInfo ? { worktree: worktreeInfo } : {}),
 		...location,
 		wakeOnFail: layout.value.wakeOnFail === true,
 		workerMode: mode,
 		createdAt: timers.nowMs(),
 	});
+	if (createdWorktree) {
+		updateWorkerWorktreeLeaseState(createdWorktree, "registered", {
+			env: deps.env,
+			homeDir: deps.homeDir,
+		});
+	}
 	deps.onRegistryChanged();
 
 	const paneRef = formatPaneRef(entry.label, entry.blockId);
@@ -2187,6 +2306,11 @@ async function handleWorker(
 			`  blockId: ${entry.blockId}`,
 			...describeLocation(host, session.sessionId),
 			...(cwd !== undefined ? [`  cwd: ${display(cwd, MAX_CWD_DISPLAY_CHARS)}`] : []),
+			...(worktreeInfo
+				? [
+						`  worktree: ${display(worktreeInfo.path, MAX_CWD_DISPLAY_CHARS)} (branch ${display(worktreeInfo.branch, 128)})`,
+					]
+				: []),
 			`Use rex_pane wait/read/send/close with target "${entry.label}" to manage it.`,
 		];
 		for (const warning of warnings) lines.push(`  warning: ${warning}`);
@@ -2197,6 +2321,7 @@ async function handleWorker(
 			mode,
 			placement: entry.placement,
 			waited: false,
+			...(worktreeInfo ? { worktree: worktreeInfo } : {}),
 			...location,
 		});
 	}
@@ -2217,6 +2342,7 @@ async function handleWorker(
 				mode,
 				placement: entry.placement,
 				waited: true,
+				...(worktreeInfo ? { worktree: worktreeInfo } : {}),
 				...location,
 			},
 			timers,
@@ -2418,6 +2544,16 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 					type: "number",
 					description: "For worker: optional --max-cost limit (> 0) passed to the omp worker.",
 				},
+				worktree: {
+					anyOf: [{ type: "boolean" }, { type: "string" }],
+					description:
+						"For worker (local only): run in an isolated Git worktree (true for an auto-named omp-rex/* branch, or a branch suffix string).",
+				},
+				worktreeBase: {
+					type: "string",
+					description:
+						"For worker with worktree: Git ref/commit to branch from (default HEAD).",
+				},
 				wait: {
 					type: "boolean",
 					description:
@@ -2583,6 +2719,14 @@ export function createRexPaneTool(deps: RexPaneToolDeps): RexPaneToolDefinition 
 				if (misplaced.length > 0) {
 					const verb = misplaced.length === 1 ? "it applies" : "they apply";
 					return errorResult(`${raw.action} does not accept ${misplaced.join(", ")}; ${verb} only to clipboard.`);
+				}
+			}
+
+			if (typeof raw.action === "string" && VALID_ACTIONS.has(raw.action) && raw.action !== "worker") {
+				const misplaced = WORKER_WORKTREE_ONLY_PARAMS.filter((key) => raw[key] !== undefined);
+				if (misplaced.length > 0) {
+					const verb = misplaced.length === 1 ? "it applies" : "they apply";
+					return errorResult(`${raw.action} does not accept ${misplaced.join(", ")}; ${verb} only to worker.`);
 				}
 			}
 

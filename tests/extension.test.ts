@@ -5325,4 +5325,93 @@ describe("omp-rex Phase 9 server-wide event-driven ambient radar", () => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	test("spawns isolated worker worktree via rex_pane worker and manages it via /rex worktrees", async () => {
+		const { execFileSync } = await import("node:child_process");
+		const repo = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-ext-wt-repo-"));
+		const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-ext-wt-home-"));
+		try {
+			execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "ignore" });
+			execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo, stdio: "ignore" });
+			execFileSync("git", ["config", "user.name", "Test User"], { cwd: repo, stdio: "ignore" });
+			fs.writeFileSync(path.join(repo, "README.md"), "# ext\n");
+			execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "ignore" });
+			execFileSync("git", ["commit", "-m", "init"], { cwd: repo, stdio: "ignore" });
+
+			let spawnedCwd = "";
+			const proc = createMemoryRexProcessAdapter({
+				exec: (_bin, args) => {
+					if (args[0] === "block" && args[1] === "inspect") {
+						return {
+							ok: true,
+							stdout: JSON.stringify({
+								session_id: "session:s1",
+								block: {
+									block_id: "block:01a2-self00",
+									label: "omp",
+									creator_name: "com.superlogical.terminal",
+									flavor: "shell",
+									placement: "placed",
+								},
+							}),
+						};
+					}
+					if (args[0] === "split") {
+						const cwdArg = args.find((a) => a.startsWith("--cwd="));
+						spawnedCwd = cwdArg ? cwdArg.slice("--cwd=".length) : "";
+						return { ok: true, stdout: JSON.stringify({ block_ids: ["block:01a2-wt0001"] }) };
+					}
+					if (args[0] === "block" && args[1] === "close") {
+						return { ok: true, stdout: "" };
+					}
+					return { ok: true, stdout: "{}" };
+				},
+			});
+
+			const fake = createFakePi();
+			createOmpRexExtension({
+				config: DEFAULT_CONFIG,
+				env: { REX_BLOCK: "block:01a2-self00" },
+				homeDir,
+				argv: ["omp", "cli.ts"],
+				rexProcess: proc,
+			})(fake.pi);
+
+			const paneTool = fake.tools.get("rex_pane")!;
+			const spawned = await paneTool.execute(
+				"call-wt",
+				{
+					action: "worker",
+					prompt: "Implement feature",
+					label: "feat-worker",
+					worktree: "feat-x",
+				},
+				undefined,
+				undefined,
+				{ cwd: repo },
+			);
+			expect(spawned.isError).not.toBe(true);
+			expect(spawnedCwd).toContain("feat-x");
+			expect(fs.existsSync(spawnedCwd)).toBe(true);
+
+			// Closing worker pane preserves its worktree on disk
+			await paneTool.execute("call-close", { action: "close", target: "feat-worker" });
+			expect(fs.existsSync(spawnedCwd)).toBe(true);
+
+			// /rex worktrees prune cleanly removes the now-inactive clean worktree
+			const rexCmd = fake.commands.get("rex")!;
+			const notes: Array<{ msg: string; level: string }> = [];
+			await rexCmd.handler("worktrees prune", {
+				hasUI: true,
+				cwd: repo,
+				ui: { notify: (msg, level) => notes.push({ msg, level }) },
+			});
+			expect(notes.at(-1)?.level).toBe("info");
+			expect(notes.at(-1)?.msg).toContain("Removed 1 clean managed worktree: feat-x");
+			expect(fs.existsSync(spawnedCwd)).toBe(false);
+		} finally {
+			fs.rmSync(repo, { recursive: true, force: true });
+			fs.rmSync(homeDir, { recursive: true, force: true });
+		}
+	});
 });

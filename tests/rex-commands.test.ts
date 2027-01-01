@@ -606,6 +606,7 @@ describe("/rex commands", () => {
 			"open",
 			"forward",
 			"layout",
+			"worktrees",
 			"doctor",
 			"setup",
 		]);
@@ -5323,6 +5324,161 @@ describe("/rex remote --host and --session commands", () => {
 			).toContain("dev");
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("/rex worktrees supports interactive overlay, unmounted fallback, protected rm/--force, prune, and completions", async () => {
+		const { execFileSync } = await import("node:child_process");
+		const repo = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-cmd-wt-repo-"));
+		const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rex-cmd-wt-home-"));
+		try {
+			execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "ignore" });
+			execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo, stdio: "ignore" });
+			execFileSync("git", ["config", "user.name", "Test User"], { cwd: repo, stdio: "ignore" });
+			fs.writeFileSync(path.join(repo, "README.md"), "# demo\n");
+			execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "ignore" });
+			execFileSync("git", ["commit", "-m", "init"], { cwd: repo, stdio: "ignore" });
+
+			const { createDefaultGitProcessPort, createWorkerWorktree } = await import("../src/rex-worktrees.ts");
+			const git = createDefaultGitProcessPort();
+			const env: NodeJS.ProcessEnv = {};
+
+			const wtClean = await createWorkerWorktree(git, { sourceCwd: repo, worktree: "clean-one", homeDir, env });
+			expect(wtClean.ok).toBe(true);
+			const wtDirty = await createWorkerWorktree(git, { sourceCwd: repo, worktree: "dirty-one", homeDir, env });
+			expect(wtDirty.ok).toBe(true);
+			if (!wtClean.ok || !wtDirty.ok) return;
+			fs.writeFileSync(path.join(wtDirty.worktree.path, "wip.txt"), "changes\n");
+
+			const focused: string[] = [];
+			const proc = createMemoryRexProcessAdapter({
+				exec: (_bin, args) => {
+					if (args[0] === "block" && args[1] === "focus" && args[2]) {
+						focused.push(args[2]);
+						return { ok: true, stdout: "" };
+					}
+					return { ok: true, stdout: "{}" };
+				},
+			});
+			const rex = createRexClient({ processPort: proc });
+			const registry = createPaneRegistry("block:self");
+			registry.addOwned({
+				blockId: "block:01a2-wtpane",
+				label: "dirty-worker",
+				placement: "split-right",
+				workerMode: "interactive",
+				cwd: wtDirty.worktree.path,
+				worktree: {
+					path: wtDirty.worktree.path,
+					branch: wtDirty.worktree.branch,
+					repoRoot: wtDirty.worktree.repoRoot,
+				},
+				createdAt: 1,
+			});
+
+			// Completions offer ls/rm/prune and tracked worktree slug + --force
+			expect(getRexArgumentCompletions("worktrees ", registry)?.map((c) => c.label)).toEqual([
+				"ls",
+				"rm",
+				"prune",
+			]);
+			const rmComps = getRexArgumentCompletions("worktrees rm ", registry) ?? [];
+			expect(rmComps.map((c) => c.value)).toContain("worktrees rm --force");
+			expect(rmComps.map((c) => c.value)).toContain("worktrees rm dirty-one");
+
+			const baseDeps = {
+				rex,
+				registry,
+				config: DEFAULT_CONFIG,
+				rexBlock: "block:self",
+				ownerPid: 42,
+				cwd: repo,
+				git,
+				env,
+				homeDir,
+				watcherStatus: () => "idle" as const,
+				resolveSessionId: async () => "session:s1",
+				onRegistryChanged: () => {},
+			};
+
+			// 1. Unmounted custom() falls back to formatted list
+			const rpcList = await runRexCommand("worktrees", {
+				...baseDeps,
+				openCustomOverlay: async () => undefined,
+			});
+			expect(rpcList.level).toBe("info");
+			expect(rpcList.message).toContain("clean-one");
+			expect(rpcList.message).toContain("dirty-one");
+
+			// 2. Interactive overlay: press 'x' on clean-one removes it safely
+			const overlayRm = await runRexCommand("worktrees ls", {
+				...baseDeps,
+				openCustomOverlay: async (factory) => {
+					let resolved: unknown;
+					const comp = factory(
+						{ requestRender: () => {}, size: () => ({ columns: 90, rows: 20 }) },
+						undefined,
+						(r) => {
+							resolved = r;
+						},
+					);
+					const view = comp.render(90).join("\n");
+					expect(view).toContain("clean-one");
+					// Navigate to clean-one if not first
+					if (!comp.render(90).some((l) => l.includes("▸") && l.includes("clean-one"))) {
+						comp.handleInput("j");
+					}
+					comp.handleInput("x");
+					comp.dispose();
+					return resolved as never;
+				},
+			});
+			expect(overlayRm.level).toBe("info");
+			expect(overlayRm.message).toContain("Removed managed worktree clean-one");
+			expect(fs.existsSync(wtClean.worktree.path)).toBe(false);
+
+			// 3. Interactive overlay: Enter focuses active pane in dirty-one
+			const overlayFocus = await runRexCommand("worktrees", {
+				...baseDeps,
+				openCustomOverlay: async (factory) => {
+					let resolved: unknown;
+					const comp = factory(
+						{ requestRender: () => {}, size: () => ({ columns: 90, rows: 20 }) },
+						undefined,
+						(r) => {
+							resolved = r;
+						},
+					);
+					comp.handleInput("\r");
+					comp.dispose();
+					return resolved as never;
+				},
+			});
+			expect(overlayFocus.level).toBe("info");
+			expect(focused).toEqual(["block:01a2-wtpane"]);
+
+			// 4. /rex worktrees rm requires exact match (rejects prefix) and refuses protected dirty-one without --force
+			const prefixMiss = await runRexCommand("worktrees rm dirty", baseDeps);
+			expect(prefixMiss.level).toBe("error");
+			expect(prefixMiss.message).toContain("exact name");
+
+			const refused = await runRexCommand("worktrees rm dirty-one", baseDeps);
+			expect(refused.level).toBe("warning");
+			expect(refused.message).toContain("--force");
+
+			// 5. /rex worktrees prune keeps dirty-one protected
+			const pruned = await runRexCommand("worktrees prune", baseDeps);
+			expect(pruned.level).toBe("info");
+			expect(pruned.message).toContain("Kept 1 protected worktree");
+			expect(pruned.message).toContain("dirty-one");
+
+			const forced = await runRexCommand("worktrees rm dirty-one --force", baseDeps);
+			expect(forced.level).toBe("info");
+			expect(forced.message).toContain("Removed managed worktree dirty-one");
+			expect(fs.existsSync(wtDirty.worktree.path)).toBe(false);
+		} finally {
+			fs.rmSync(repo, { recursive: true, force: true });
+			fs.rmSync(homeDir, { recursive: true, force: true });
 		}
 	});
 });
